@@ -21,6 +21,8 @@ pulldown-cmark = { workspace = true }
 syntect        = { workspace = true }
 two-face       = { workspace = true }
 tempfile       = { workspace = true }
+# 启动时查询终端背景色，等待应答用 poll 限时。
+rustix         = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 lattice-local = { workspace = true, features = ["test-utils"] }

@@ -1880,6 +1880,8 @@ pub(crate) async fn run_app(
     ctx: SessionContext,
     client: LocalClient,
 ) -> anyhow::Result<()> {
+    // 背景色查询要读终端应答，须在 crossterm 开始读取事件、进入备用屏幕之前完成。
+    crate::theme::select(crate::theme::detect());
     // try_init 可能在 raw/备用屏幕已改变后失败，恢复 guard 必须先于初始化。
     let mut cleanup = TerminalCleanup { kitty: false };
     let mut terminal = ratatui::try_init()?;

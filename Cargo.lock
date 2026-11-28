@@ -2506,6 +2506,7 @@ dependencies = [
  "lattice-local",
  "pulldown-cmark",
  "ratatui",
+ "rustix",
  "serde_json",
  "syntect",
  "tempfile",

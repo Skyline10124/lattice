@@ -117,15 +117,16 @@ pub(crate) enum Role {
     DimMeta,
 }
 
-#[rustfmt::skip]
+/// 前景角色按启动时选定的配色取值；正文（Assistant）用终端默认前景色。
 fn role_color(role: Role) -> Color {
+    let palette = crate::theme::palette();
     match role {
-        Role::User => Color::Rgb(0x86, 0x95, 0xe3),
-        Role::Assistant => Color::Rgb(0xf5, 0xf3, 0xef),
-        Role::ToolOk => Color::Rgb(0x2a, 0xb0, 0xb0),
-        Role::ToolErr => Color::Rgb(0xcb, 0x2b, 0x31),
-        Role::Warn => Color::Rgb(0xd3, 0x89, 0x26),
-        Role::DimMeta => Color::Rgb(0x85, 0x7f, 0x78),
+        Role::User => palette.user,
+        Role::Assistant => Color::Reset,
+        Role::ToolOk => palette.tool_ok,
+        Role::ToolErr => palette.tool_err,
+        Role::Warn => palette.warn,
+        Role::DimMeta => palette.dim,
     }
 }
 
@@ -133,16 +134,11 @@ pub(crate) fn role_style(role: Role) -> Style {
     Style::default().fg(role_color(role))
 }
 
+/// statusline 底色上的文字；phase 另按 `phase_style` 着色。
 fn status_surface_style() -> Style {
-    role_style(Role::DimMeta).bg(Color::Rgb(0x2c, 0x42, 0x67))
+    let palette = crate::theme::palette();
+    Style::default().fg(palette.status_fg).bg(palette.status_bg)
 }
-
-/// 挂着草稿或已发送评论的锚点元素底色（iris-12）。
-pub(crate) const COMMENT_ANCHOR_BG: Color = Color::Rgb(0x1f, 0x25, 0x4b);
-/// 评论卡片底色（warm-gray-12）。
-pub(crate) const COMMENT_CARD_BG: Color = Color::Rgb(0x2b, 0x28, 0x25);
-/// COMMENT 标签底色（iris-9）。
-const COMMENT_TAG_BG: Color = Color::Rgb(0x59, 0x65, 0xca);
 
 /// Status symbols.
 #[rustfmt::skip]
@@ -837,12 +833,15 @@ fn phase_text(phase: TurnPhase) -> &'static str {
     }
 }
 
-fn phase_role(phase: TurnPhase) -> Role {
-    match phase {
-        TurnPhase::Streaming => Role::User,
-        TurnPhase::Cancelling => Role::ToolErr,
-        TurnPhase::Idle => Role::DimMeta,
-    }
+/// statusline 上的 phase：运行中与取消中各有一色，空闲与 statusline 文字同色。
+fn phase_style(phase: TurnPhase) -> Style {
+    let palette = crate::theme::palette();
+    let color = match phase {
+        TurnPhase::Streaming => palette.status_running,
+        TurnPhase::Cancelling => palette.status_cancel,
+        TurnPhase::Idle => palette.status_fg,
+    };
+    Style::default().fg(color)
 }
 
 fn ctrl_c_visible(app: &App) -> bool {
@@ -961,7 +960,7 @@ mod tests {
         assert_eq!(buffer[(0, 7)].symbol(), "─", "输入区标题线应从第 0 列开始");
         assert_eq!(buffer[(175, 7)].symbol(), "─", "输入区标题线应铺满终端宽度");
         // 底部 statusline 占满整行并铺 navy-11 底色。
-        let surface_bg = Color::Rgb(0x2c, 0x42, 0x67);
+        let surface_bg = crate::theme::DARK.status_bg;
         assert_eq!(buffer[(0, 49)].bg, surface_bg, "statusline 左端应铺底色");
         assert_eq!(
             buffer[(175, 49)].bg,

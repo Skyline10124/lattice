@@ -12,6 +12,7 @@ mod drafts;
 mod input;
 mod markdown;
 mod session;
+mod theme;
 mod view;
 mod wrapping;
 
