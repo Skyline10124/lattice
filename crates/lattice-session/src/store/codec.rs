@@ -51,11 +51,19 @@ pub(super) fn encode<T: Serialize + DeserializeOwned>(value: &T) -> Result<Vec<u
         .map_err(|_| invalid("record", "encoded record exceeds decoding conditions"))?;
     Ok(out)
 }
-pub(super) fn payload<'a>(table: &str, key: &str, bytes: &'a [u8]) -> Result<&'a [u8]> {
+pub(super) fn split_version_header<'a>(
+    table: &str,
+    key: &str,
+    bytes: &'a [u8],
+) -> Result<(u32, &'a [u8])> {
     let head = bytes
         .get(..4)
-        .ok_or_else(|| corrupt(table, key, "missing value version"))?;
-    let version = u32::from_be_bytes(head.try_into().expect("four bytes"));
+        .ok_or_else(|| corrupt(table, key, "缺少记录版本头"))?;
+    let version = u32::from_be_bytes(head.try_into().expect("版本头为四字节"));
+    Ok((version, &bytes[4..]))
+}
+
+fn check_version(table: &str, key: &str, version: u32) -> Result<()> {
     if version != VERSION {
         return Err(StoreError::UnsupportedVersion {
             path: PathBuf::new(),
@@ -65,7 +73,13 @@ pub(super) fn payload<'a>(table: &str, key: &str, bytes: &'a [u8]) -> Result<&'a
             supported: VERSION,
         });
     }
-    Ok(&bytes[4..])
+    Ok(())
+}
+
+pub(super) fn payload<'a>(table: &str, key: &str, bytes: &'a [u8]) -> Result<&'a [u8]> {
+    let (version, payload) = split_version_header(table, key, bytes)?;
+    check_version(table, key, version)?;
+    Ok(payload)
 }
 
 pub(super) fn decode<T: DeserializeOwned + Serialize>(
@@ -73,9 +87,16 @@ pub(super) fn decode<T: DeserializeOwned + Serialize>(
     key: &str,
     bytes: &[u8],
 ) -> Result<T> {
-    let bytes = payload(table, key, bytes)?;
-    // 不回显 serde 错误：错误消息可能包含完整的未知枚举值或字段。
-    let error = || corrupt(table, key, "invalid record encoding");
+    decode_json(table, key, payload(table, key, bytes)?)
+}
+
+pub(super) fn decode_json<T: DeserializeOwned + Serialize>(
+    table: &str,
+    key: &str,
+    bytes: &[u8],
+) -> Result<T> {
+    // 不回显 serde 错误，避免未知字段或枚举值泄露记录正文。
+    let error = || corrupt(table, key, "记录编码无效");
     let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| error())?;
     let record: T = serde_json::from_slice(bytes).map_err(|_| error())?;
     let known = serde_json::to_value(&record).map_err(|_| error())?;
@@ -83,6 +104,36 @@ pub(super) fn decode<T: DeserializeOwned + Serialize>(
         return Err(error());
     }
     Ok(record)
+}
+
+pub(super) struct MetaVersion {
+    pub kind_header: u32,
+    pub version_header: u32,
+    pub format_version: u32,
+}
+
+pub(super) fn read_meta_version(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<MetaVersion> {
+    let kind = meta
+        .get("store_kind")?
+        .ok_or_else(|| corrupt("meta", "store_kind", "缺少元信息"))?;
+    let (kind_header, payload) = split_version_header("meta", "store_kind", kind.value())?;
+    let kind: String = decode_json("meta", "store_kind", payload)?;
+    if kind != "lattice-session" {
+        return Err(corrupt("meta", "store_kind", "会话库身份不符"));
+    }
+    let version = meta
+        .get("store_format_version")?
+        .ok_or_else(|| corrupt("meta", "store_format_version", "缺少元信息"))?;
+    let (version_header, payload) =
+        split_version_header("meta", "store_format_version", version.value())?;
+    let format_version = decode_json("meta", "store_format_version", payload)?;
+    Ok(MetaVersion {
+        kind_header,
+        version_header,
+        format_version,
+    })
 }
 
 pub(super) fn decode_session_settings(key: &str, bytes: &[u8]) -> Result<SessionSettings> {
@@ -190,31 +241,10 @@ pub(super) struct Records {
 macro_rules! load_records {
     ($tx:expr) => {{
         let meta = $tx.open_table(META).map_err(table_error)?;
-        let read_meta = |key: &str| -> Result<Vec<u8>> {
-            Ok(meta
-                .get(key)?
-                .ok_or_else(|| corrupt("meta", key, "missing metadata"))?
-                .value()
-                .to_vec())
-        };
-        let kind: String = decode("meta", "store_kind", &read_meta("store_kind")?)?;
-        if kind != "lattice-session" {
-            return Err(corrupt("meta", "store_kind", "wrong store identity"));
-        }
-        let version: u32 = decode(
-            "meta",
-            "store_format_version",
-            &read_meta("store_format_version")?,
-        )?;
-        if version != VERSION {
-            return Err(StoreError::UnsupportedVersion {
-                path: PathBuf::new(),
-                table: "meta".into(),
-                key: "store_format_version".into(),
-                found: version,
-                supported: VERSION,
-            });
-        }
+        let version = read_meta_version(&meta)?;
+        check_version("meta", "store_kind", version.kind_header)?;
+        check_version("meta", "store_format_version", version.version_header)?;
+        check_version("meta", "store_format_version", version.format_version)?;
         let mut r = Records::default();
         for entry in $tx.open_table(SESSIONS).map_err(table_error)?.iter()? {
             let (k, v) = entry?;
@@ -286,7 +316,6 @@ macro_rules! load_records {
 pub(super) fn load_read(tx: &redb::ReadTransaction) -> Result<Records> {
     load_records!(tx)
 }
-#[cfg(test)]
 pub(super) fn load_write(tx: &redb::WriteTransaction) -> Result<Records> {
     load_records!(tx)
 }

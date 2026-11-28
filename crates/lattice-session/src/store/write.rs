@@ -274,33 +274,7 @@ impl SessionStore {
     ) -> Result<T> {
         #[cfg(test)]
         write_probe(WriteStage::BeforeCommit);
-        #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
-        let injected = if hit(FaultPoint::Poisoned) {
-            Some(redb::CommitError::TransactionPoisoned)
-        } else if hit(FaultPoint::UnknownBefore) {
-            Some(redb::CommitError::Storage(redb::StorageError::Io(
-                injected_io(),
-            )))
-        } else {
-            None
-        };
-        #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
-        let committed = if let Some(error) = injected {
-            drop(tx);
-            Err(error)
-        } else {
-            tx.commit()
-        };
-        #[cfg(not(any(test, feature = "test-utils", feature = "test-crash-barriers")))]
-        let committed = tx.commit();
-        #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
-        let committed = if committed.is_ok() && hit(FaultPoint::UnknownAfter) {
-            Err(redb::CommitError::Storage(redb::StorageError::Io(
-                injected_io(),
-            )))
-        } else {
-            committed
-        };
+        let committed = commit_transaction(tx);
         #[cfg(test)]
         write_probe(WriteStage::CommitReturned);
         match committed {
