@@ -23,7 +23,7 @@ pub(crate) use dock::{Dock, DockIntent, DockState, ModelQuery, Panel, PanelChoic
 
 #[cfg(test)]
 pub(crate) fn statusline_text(app: &App, width: usize) -> String {
-    statusline::line(app, width).to_string()
+    statusline::line(app, None, width).to_string()
 }
 
 const CTRL_C_HINT: &str = "Ctrl+C to quit";
@@ -199,8 +199,25 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         statusline::render(
             frame,
             app,
+            browse_hint(app, &transcript),
             Rect::new(area.x, bottom_y, area.width, bottom_h),
         );
+    }
+}
+
+/// 焦点在对话记录且不在编辑时，光标所在位置能做什么；显示在 statusline 的翻看提示位置。
+fn browse_hint(app: &App, transcript: &Transcript) -> Option<&'static str> {
+    let Focus::Transcript(cursor) = app.focus else {
+        return None;
+    };
+    if app.drafts.is_editing() {
+        None
+    } else if transcript.comment_navigation(cursor).is_some() {
+        Some("Enter 评论")
+    } else if app.drafts.has_draft(cursor.block.id) {
+        Some("Enter 编辑 · Delete 删除")
+    } else {
+        Some("此处不可评论")
     }
 }
 

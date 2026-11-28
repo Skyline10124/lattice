@@ -88,6 +88,11 @@ impl Drafts {
         self.drafts.len().saturating_add(usize::from(saved))
     }
 
+    /// 是否有这个块身份的已保存草稿（不含正在编辑的那一条）。
+    pub(crate) fn has_draft(&self, id: BlockId) -> bool {
+        self.drafts.iter().any(|draft| draft.id == id)
+    }
+
     pub(crate) fn editor(&self, id: BlockId) -> Option<&InputBuffer> {
         self.editor
             .as_ref()

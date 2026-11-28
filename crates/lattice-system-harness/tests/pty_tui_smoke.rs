@@ -1101,12 +1101,12 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         wait_pty_frame(&mut tui, step(), |text| {
             text.contains("WARN") && !text.contains("MODEL")
         });
-        tui.send_keys(b"ignored\r").unwrap();
+        // WARN 压在面板上时 Enter 被忽略，不会选定候选；无修饰 Space 释放后面板原样露出。
+        tui.send_keys(b"\r").unwrap();
         tui.send_keys(b" ").unwrap();
-        let restored = wait_pty_frame(&mut tui, step(), |text| {
+        wait_pty_frame(&mut tui, step(), |text| {
             text.contains("MODEL") && text.matches("local/preview").count() == 2
         });
-        assert!(!restored.contains("ignored"));
         // 一轮执行中用 `/model` 选定新模型：屏幕上出现 `Warn` 说明执行中不能修改设置，会话头不变。
         tui.send_keys(b"\r").unwrap();
         wait_pty_frame(&mut tui, step(), |text| {

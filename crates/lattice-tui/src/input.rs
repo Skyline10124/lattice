@@ -459,29 +459,25 @@ pub(crate) enum KeyAction {
     Clear,
     /// First Ctrl+C.
     CancelOrClear,
-    /// Second Ctrl+C within `CTRL_C_WINDOW`, or Ctrl+D on an empty buffer.
+    /// 输入为空时的 Ctrl+D：有未发送的评论草稿时要求再按一次确认。
     Quit,
+    /// `CTRL_C_WINDOW` 内的第二次 Ctrl+C：连按本身就是确认，直接退出。
+    ForceQuit,
     Ignored,
 }
 
 pub(crate) const CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 
-/// Pure key → action resolution. `kitty` selects whether `Shift+Enter` is
-/// distinguishable from `Enter` (§8).
-pub(crate) fn resolve_key(key: KeyEvent, kitty: bool, buffer_empty: bool) -> KeyAction {
+/// 按键到动作的纯映射。带 Shift 修饰的 Enter 一律换行；终端只在启用 kitty keyboard protocol
+/// 等能区分修饰键的模式下才会报出这个修饰，其余终端的 Shift+Enter 与 Enter 相同。
+pub(crate) fn resolve_key(key: KeyEvent, buffer_empty: bool) -> KeyAction {
     if key.kind != KeyEventKind::Press {
         return KeyAction::Ignored;
     }
     let mods = key.modifiers;
     match key.code {
         KeyCode::Enter if mods.contains(KeyModifiers::ALT) => KeyAction::Newline,
-        KeyCode::Enter if mods.contains(KeyModifiers::SHIFT) => {
-            if kitty {
-                KeyAction::Newline
-            } else {
-                KeyAction::Submit
-            }
-        }
+        KeyCode::Enter if mods.contains(KeyModifiers::SHIFT) => KeyAction::Newline,
         KeyCode::Enter => KeyAction::Submit,
         KeyCode::Char('\u{3}') => KeyAction::CancelOrClear,
         KeyCode::Char('\u{4}') => ctrl_d(buffer_empty),
@@ -627,7 +623,7 @@ mod tests {
         for code in [KeyCode::Char('\n'), KeyCode::Char('\r')] {
             assert!(
                 !matches!(
-                    resolve_key(key(code, KeyModifiers::NONE), false, false),
+                    resolve_key(key(code, KeyModifiers::NONE), false),
                     KeyAction::Submit
                 ),
                 "{code:?} inside a paste must not submit"
@@ -637,37 +633,17 @@ mod tests {
 
     #[test]
     fn enter_modifiers_resolve_submit_or_newline() {
-        for (name, modifiers, kitty, buffer_empty, expected) in [
+        for (name, modifiers, expected) in [
+            ("plain_enter_submits", KeyModifiers::NONE, KeyAction::Submit),
+            ("alt_enter_newlines", KeyModifiers::ALT, KeyAction::Newline),
+            // 终端报出 Shift 修饰即换行，不论是否启用了 kitty keyboard protocol。
             (
-                "plain_enter_submits",
-                KeyModifiers::NONE,
-                false,
-                true,
-                KeyAction::Submit,
-            ),
-            (
-                "alt_enter_newlines",
-                KeyModifiers::ALT,
-                false,
-                true,
-                KeyAction::Newline,
-            ),
-            (
-                "shift_enter_without_kitty_submits",
+                "shift_enter_newlines",
                 KeyModifiers::SHIFT,
-                false,
-                true,
-                KeyAction::Submit,
-            ),
-            (
-                "shift_enter_with_kitty_newlines",
-                KeyModifiers::SHIFT,
-                true,
-                true,
                 KeyAction::Newline,
             ),
         ] {
-            let actual = resolve_key(key(KeyCode::Enter, modifiers), kitty, buffer_empty);
+            let actual = resolve_key(key(KeyCode::Enter, modifiers), true);
             assert!(
                 matches!(
                     (actual, expected),
@@ -686,7 +662,7 @@ mod tests {
             key(KeyCode::Char('\u{16}'), KeyModifiers::NONE),
         ] {
             assert!(
-                matches!(resolve_key(event, false, false), KeyAction::ClipboardPaste),
+                matches!(resolve_key(event, false), KeyAction::ClipboardPaste),
                 "Ctrl+V 应解析为读取剪贴板"
             );
         }

@@ -348,14 +348,8 @@ fn own_submission_stays_busy_until_its_head_is_confirmed() {
     app.input.set_text("next");
     assert!(app.submit().is_none(), "运行中 Enter 不能提交");
     assert_eq!(app.input.text(), "next", "运行中阻止提交应保留输入");
-    assert_eq!(
-        app.dock.message().map(|s| (&s.level, s.text.as_str())),
-        Some((
-            &NoticeLevel::Warn,
-            "当前有一轮正在执行，请等本轮结束后再提交"
-        ))
-    );
-    app.dock.release();
+    assert_eq!(app.dock.message(), None, "挡下提交不弹出 Dock 消息");
+    assert_eq!(app.submit_blocked, Some(crate::app::SubmitBlock::Running));
     app.apply_submission(receipt(b, accepted_at(b, &[3], 4)));
     let busy = |app: &mut App, when: &str| {
         assert_eq!(app.phase, TurnPhase::Streaming, "{when}");

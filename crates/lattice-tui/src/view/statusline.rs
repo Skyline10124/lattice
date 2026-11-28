@@ -3,14 +3,24 @@
 
 use super::*;
 
-pub(super) fn render(frame: &mut Frame, app: &App, area: Rect) {
+pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: Rect) {
     frame.render_widget(
-        Paragraph::new(line(app, usize::from(area.width))).style(status_surface_style()),
+        Paragraph::new(line(app, browse, usize::from(area.width))).style(status_surface_style()),
         area,
     );
 }
 
-pub(super) fn line(app: &App, width: usize) -> Line<'static> {
+/// `browse` 是焦点在对话记录时光标处的操作提示，与翻看提示同占一个字段。
+/// 翻看提示与浏览时的操作提示合为一个字段。
+fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String> {
+    let scrolled = (!app.viewport.following()).then(|| format!("↓ {below} 行"));
+    match (scrolled, browse) {
+        (Some(scrolled), Some(browse)) => Some(format!("{scrolled} · {browse}")),
+        (scrolled, browse) => scrolled.or_else(|| browse.map(str::to_owned)),
+    }
+}
+
+pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'static> {
     let dim = role_style(Role::DimMeta);
     if width < 2 {
         return Line::from(Span::styled(" ".repeat(width), dim));
@@ -27,7 +37,7 @@ pub(super) fn line(app: &App, width: usize) -> Line<'static> {
         effort.as_deref(),
     ];
     let mut right = [
-        (!app.viewport.following()).then(|| format!("↓ {below} 行")),
+        browse_field(app, below, browse),
         ctrl_c_visible(app).then(|| CTRL_C_HINT.into()),
         (app.drafts.is_editing() || (matches!(app.focus, Focus::Dock) && app.dock.shows_input()))
             .then(|| {
@@ -262,8 +272,8 @@ mod tests {
             Some("ppp"),
             Some(lattice_local::Effort::Low),
         )));
-        assert!(line(&app, 200).to_string().contains("low"));
-        let narrow = line(&app, 20).to_string();
+        assert!(line(&app, None, 200).to_string().contains("low"));
+        let narrow = line(&app, None, 20).to_string();
         assert!(
             narrow.contains("ppp") && narrow.contains("mmm") && !narrow.contains("low"),
             "{narrow}"
@@ -274,7 +284,7 @@ mod tests {
             Some("ppp"),
             None,
         )));
-        assert!(!line(&app, 200).to_string().contains("low"));
+        assert!(!line(&app, None, 200).to_string().contains("low"));
     }
 
     #[test]
@@ -467,7 +477,7 @@ mod tests {
                 Partial,
                 Some((123.45, false)),
             )]));
-            let equal_width = line(&app, 50).to_string();
+            let equal_width = line(&app, None, 50).to_string();
             assert!(equal_width.contains("≈$123.45"), "{equal_width}");
             assert!(!equal_width.contains("上下文"), "{equal_width}");
 
@@ -486,7 +496,7 @@ mod tests {
             app.phase = TurnPhase::Cancelling;
             app.connected = false;
             app.last_ctrl_c = Some(tokio::time::Instant::now());
-            let wide = line(&app, 200);
+            let wide = line(&app, None, 200);
             assert!(wide.to_string().contains("Ctrl+C to quit"));
             assert!(wide.to_string().contains("↑12.3k ↓1.2k 缓存 80% $0.04"));
             assert!(
@@ -500,7 +510,7 @@ mod tests {
                     .any(|span| span.content.contains("offline")
                         && span.style == role_style(Role::DimMeta))
             );
-            let without_newline_hint = line(&app, 140).to_string();
+            let without_newline_hint = line(&app, None, 140).to_string();
             assert!(
                 !without_newline_hint.contains("Alt+Enter 换行"),
                 "{without_newline_hint}"
@@ -513,7 +523,7 @@ mod tests {
                 without_newline_hint.contains("↑12.3k ↓1.2k 缓存 80% $0.04"),
                 "{without_newline_hint}"
             );
-            let without_key_hints = line(&app, 120).to_string();
+            let without_key_hints = line(&app, None, 120).to_string();
             assert!(
                 !without_key_hints.contains("Alt+Enter 换行"),
                 "{without_key_hints}"
@@ -526,21 +536,21 @@ mod tests {
                 without_key_hints.contains("↑12.3k ↓1.2k 缓存 80% $0.04"),
                 "{without_key_hints}"
             );
-            let without_usage = line(&app, 100).to_string();
+            let without_usage = line(&app, None, 100).to_string();
             for field in ["↑12.3k", "↓1.2k", "缓存", "$"] {
                 assert!(!without_usage.contains(field), "{without_usage}");
             }
             for width in 0..=120 {
-                let text = line(&app, width).to_string();
+                let text = line(&app, None, width).to_string();
                 assert_eq!(display_width(&text), width, "{width}: {text}");
                 if text.contains("↑12.3k") {
                     assert!(text.contains("↓1.2k 缓存 80% $0.04"), "{text}");
                 }
             }
             tokio::time::advance(CTRL_C_WINDOW).await;
-            assert!(line(&app, 200).to_string().contains("Ctrl+C to quit"));
+            assert!(line(&app, None, 200).to_string().contains("Ctrl+C to quit"));
             tokio::time::advance(std::time::Duration::from_millis(1)).await;
-            let expired = line(&app, 200).to_string();
+            let expired = line(&app, None, 200).to_string();
             assert!(!expired.contains("Ctrl+C to quit"), "{expired}");
             assert!(expired.contains("Alt+Enter 换行"), "{expired}");
             assert!(expired.contains("↑12.3k ↓1.2k 缓存 80% $0.04"), "{expired}");
