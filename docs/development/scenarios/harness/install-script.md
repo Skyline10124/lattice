@@ -6,7 +6,7 @@ status: active
 
 | 项 | 内容 |
 | --- | --- |
-| 目标 | 根目录 `install.sh` 下载并校验 nightly，安装同包的两个二进制，再经最终安装路径调用 `lattice daemon install`；安装与升级的用户入口见 [README](../../../../README.md#从-nightly-安装) |
+| 目标 | 根目录 `install.sh` 下载并校验 nightly，安装同包的两个二进制，再经最终安装路径调用 `lattice daemon install`；安装与升级的用户入口见 [README](../../../../README.md#安装) |
 | 前提 | 用 `LATTICE_BIN`、`LATTICE_DAEMON_BIN` 指定的真实二进制生成 tar.gz 与 SHA-256 清单；隔离 HOME/XDG、下载目录与安装目录，假 `curl` 只交付场景产物，假 `systemctl` 只记录调用；成功场景预先启动同批真实后台供 CLI 核验协议，不验证真实 systemd 启动、重启与通知机制，相关人工验证见[后台与升级](../manual/daemon-and-upgrade.md) |
 | 相关测试 | `fast_install_script`：`fast_install_script_installs_and_upgrades_both_binaries`、`fast_install_script_rejects_failed_downloads_without_replacing_installation`、`fast_install_script_restores_both_binaries_if_replacement_is_interrupted` |
 
