@@ -1,11 +1,9 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 启动时按终端深浅选定配色，渲染只按角色查表。
+//! 深色与浅色两套配色及启动时的选定规则；渲染只按角色查表。
 
-use std::io::{Read, Write};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
 use ratatui::style::Color;
 
@@ -122,26 +120,20 @@ pub(crate) fn palette() -> &'static Palette {
     }
 }
 
-/// 背景色查询的等待上限；终端不应答时启动只多等这么久。
-const QUERY_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// 按 `LATTICE_THEME` → OSC 11 查询 → `COLORFGBG` → 深色的顺序判定。
-/// 须在进入 raw 模式与开始读取终端事件之前调用：查询自己临时进入 raw 模式并在返回前复原。
-pub(crate) fn detect() -> Theme {
-    if let Some(theme) = std::env::var("LATTICE_THEME")
+/// 按 `LATTICE_THEME` → 终端应答的背景色 → `COLORFGBG` → 深色的顺序选定配色。
+/// `background` 是启动探测从 OSC 11 应答得出的深浅，见 `crate::probe`。
+pub(crate) fn choose(background: Option<Theme>) -> Theme {
+    std::env::var("LATTICE_THEME")
         .ok()
         .as_deref()
         .and_then(parse_name)
-    {
-        return theme;
-    }
-    if let Some(theme) = query_background() {
-        return theme;
-    }
-    std::env::var("COLORFGBG")
-        .ok()
-        .as_deref()
-        .and_then(parse_colorfgbg)
+        .or(background)
+        .or_else(|| {
+            std::env::var("COLORFGBG")
+                .ok()
+                .as_deref()
+                .and_then(parse_colorfgbg)
+        })
         .unwrap_or(Theme::Dark)
 }
 
@@ -163,108 +155,16 @@ fn parse_colorfgbg(value: &str) -> Option<Theme> {
     }
 }
 
-/// 发出 OSC 11 背景色查询，后接 DA1 设备属性查询。终端按顺序应答，且都会应答 DA1：
-/// 读到 DA1 应答即停止等待，不支持 OSC 11 的终端不必等到超时，迟到的应答也不会落进按键事件。
-fn query_background() -> Option<Theme> {
-    let mut tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok()?;
-    let was_raw = crossterm::terminal::is_raw_mode_enabled().ok()?;
-    if !was_raw {
-        crossterm::terminal::enable_raw_mode().ok()?;
-    }
-    let reply = exchange(&mut tty);
-    if !was_raw {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-    parse_osc11(&reply?)
-}
-
-fn exchange(tty: &mut std::fs::File) -> Option<Vec<u8>> {
-    tty.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
-    tty.flush().ok()?;
-    let deadline = Instant::now() + QUERY_TIMEOUT;
-    let mut reply = Vec::new();
-    let mut chunk = [0u8; 256];
-    while !has_da1_reply(&reply) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
+/// sRGB 分量（0–1）的 WCAG 相对亮度。
+pub(crate) fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
+    let linear = |value: f64| {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
         }
-        let timeout = rustix::event::Timespec::try_from(left).ok()?;
-        let mut fds = [rustix::event::PollFd::new(
-            &*tty,
-            rustix::event::PollFlags::IN,
-        )];
-        match rustix::event::poll(&mut fds, Some(&timeout)) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => break,
-        }
-        match tty.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => reply.extend_from_slice(&chunk[..n]),
-        }
-    }
-    Some(reply)
-}
-
-/// DA1 应答形如 `ESC [ ? … c`。
-fn has_da1_reply(bytes: &[u8]) -> bool {
-    bytes.windows(3).enumerate().any(|(start, window)| {
-        window == b"\x1b[?"
-            && bytes[start + 3..]
-                .iter()
-                .find(|byte| !(byte.is_ascii_digit() || **byte == b';'))
-                == Some(&b'c')
-    })
-}
-
-/// 解析 `ESC ] 11 ; rgb:RRRR/GGGG/BBBB` 后接 BEL 或 `ESC \`；每个分量 1–4 位十六进制。
-/// 感知亮度 L* 高于 50 时判为浅色。
-fn parse_osc11(bytes: &[u8]) -> Option<Theme> {
-    const PREFIX: &[u8] = b"\x1b]11;rgb:";
-    let start = bytes
-        .windows(PREFIX.len())
-        .position(|window| window == PREFIX)?
-        + PREFIX.len();
-    let body = &bytes[start..];
-    let end = body
-        .iter()
-        .position(|byte| *byte == 0x07 || *byte == 0x1b)?;
-    let text = std::str::from_utf8(&body[..end]).ok()?;
-    let mut channels = text.split('/').map(channel);
-    let (r, g, b) = (channels.next()??, channels.next()??, channels.next()??);
-    if channels.next().is_some() {
-        return None;
-    }
-    let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
-    // L* = 50 对应相对亮度约 0.184。
-    Some(if luminance > 0.184 {
-        Theme::Light
-    } else {
-        Theme::Dark
-    })
-}
-
-fn channel(hex: &str) -> Option<f64> {
-    if hex.is_empty() || hex.len() > 4 {
-        return None;
-    }
-    let value = u32::from_str_radix(hex, 16).ok()?;
-    let max = (1u32 << (4 * hex.len())) - 1;
-    Some(f64::from(value) / f64::from(max))
-}
-
-fn linear(value: f64) -> f64 {
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
 #[cfg(test)]
@@ -278,8 +178,8 @@ mod tests {
     fn contrast(a: Color, b: Color) -> f64 {
         let luminance = |color: Color| match color {
             Color::Rgb(r, g, b) => {
-                let [r, g, b] = [r, g, b].map(|c| linear(f64::from(c) / 255.0));
-                0.2126 * r + 0.7152 * g + 0.0722 * b
+                let [r, g, b] = [r, g, b].map(|c| f64::from(c) / 255.0);
+                relative_luminance(r, g, b)
             }
             other => panic!("配色表只应含 RGB 取值，实际为 {other:?}"),
         };
@@ -337,40 +237,6 @@ mod tests {
             let ratio = contrast(palette.dim, palette.comment_card_bg);
             assert!(ratio >= 3.0, "评论卡片上的引文对比度 {ratio:.2} 低于 3");
         }
-    }
-
-    #[test]
-    fn osc11_reply_decides_by_perceived_lightness() {
-        for (reply, expected) in [
-            (
-                &b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c"[..],
-                Some(Theme::Light),
-            ),
-            (b"\x1b]11;rgb:1c1c/2929/3e3e\x07", Some(Theme::Dark)),
-            (b"\x1b]11;rgb:fd/f6/e3\x07", Some(Theme::Light)),
-            (b"\x1b]11;rgb:4/4/4\x07", Some(Theme::Dark)),
-            (b"\x1b]11;rgb:a0a0/a0a0/a0a0\x07", Some(Theme::Light)),
-            // 只有 DA1 应答：终端不支持 OSC 11。
-            (b"\x1b[?62;22c", None),
-            (b"\x1b]11;rgb:ffff/ffff\x07", None),
-            (b"\x1b]11;rgb:ffff/ffff/ffff", None),
-            (b"\x1b]11;rgb:fffff/0/0\x07", None),
-        ] {
-            assert_eq!(
-                parse_osc11(reply),
-                expected,
-                "{:?}",
-                String::from_utf8_lossy(reply)
-            );
-        }
-    }
-
-    #[test]
-    fn da1_reply_ends_the_wait() {
-        assert!(has_da1_reply(b"\x1b]11;rgb:0/0/0\x07\x1b[?62;22c"));
-        assert!(has_da1_reply(b"\x1b[?6c"));
-        assert!(!has_da1_reply(b"\x1b]11;rgb:0/0/0\x07"));
-        assert!(!has_da1_reply(b"\x1b[?62;22"));
     }
 
     #[test]
