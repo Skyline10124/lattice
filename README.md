@@ -19,7 +19,26 @@ LATTICE 是用 Rust 编写、围绕会话组织的大模型运行时，提供命
 
 ### 从 nightly 安装
 
-`nightly` 预发布是 main 上最近一次通过 `full-gate` 的 release 构建，main 有新提交时每天更新一次；只提供 x86_64 Linux，构建于 ubuntu-24.04（glibc 2.39）。下载、核对并解压到 `~/.local/bin`：
+`nightly` 预发布是 main 上最近一次通过 `full-gate` 的 release 构建，main 有新提交时每天更新一次；只提供 x86_64 Linux，需要 glibc 2.39 或更新版本。
+
+使用 [install.sh](install.sh) 下载、校验并安装到 `~/.local/bin`，随后自动执行 `lattice daemon install`，配置并重启当前用户的后台服务：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Skyline10124/lattice/main/install.sh | sh
+```
+
+脚本需要 `curl`、`tar`、`gzip`、`awk`、GNU coreutils 与可用的 systemd 用户服务。它先校验压缩包与两个二进制的 SHA-256，再检查两个二进制可运行，最后替换安装文件。下载或校验失败时保留原安装；替换期间失败或被可捕获信号中断时尝试恢复原文件，恢复失败则保留备份并指出位置。服务配置失败时保留已安装的二进制并返回失败，按诊断处理后重新执行 `lattice daemon install`。
+
+升级时重新执行同一命令。需要安装到其他目录时，在管道右侧设置 `LATTICE_INSTALL_DIR`，例如替换原先通过 Cargo 安装的版本：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Skyline10124/lattice/main/install.sh \
+  | LATTICE_INSTALL_DIR="${CARGO_HOME:-$HOME/.cargo}/bin" sh
+```
+
+安装目录须为绝对路径，并放在 `PATH` 中旧安装目录的前面；脚本会提示当前入口是否指向其他版本。服务安装沿用执行脚本时的 HOME/XDG 环境与 `daemon install` 的默认参数；原先自定义的排空时长需在安装后通过 `lattice daemon install --drain-timeout <时长>` 重新设置。
+
+也可以手动下载、核对并解压：
 
 ```sh
 base=https://github.com/Skyline10124/lattice/releases/download/nightly
@@ -29,7 +48,7 @@ mkdir -p ~/.local/bin
 tar -xzf lattice-nightly-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin
 ```
 
-升级时把压缩包解压到现有 `lattice` 所在的目录（`-C "$(dirname "$(command -v lattice)")"`），再按[命令行入口](#命令行入口)末尾的升级说明重启后台。
+手动升级前先停止后台，将两个二进制安装到原目录，再按[命令行入口](#命令行入口)末尾的升级说明启动后台。
 
 ### 从源码安装
 
@@ -86,7 +105,7 @@ system = "请用中文回答，表达简洁准确。"
 
 ### 2. 启动后台并配置模型凭据
 
-首次使用前执行 `lattice daemon install`，写出用户级 systemd 服务单元（`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/lattice.service`）并立即启用与启动后台：
+通过安装脚本安装后，后台已经启动。从源码或手动安装时，首次使用前执行 `lattice daemon install`，写出用户级 systemd 服务单元（`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/lattice.service`）并立即启用与启动后台：
 
 ```sh
 lattice daemon install
