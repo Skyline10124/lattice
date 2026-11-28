@@ -209,16 +209,18 @@ fn meta_version(meta: &impl redb::ReadableTable<&'static str, &'static [u8]>) ->
 }
 
 fn inspect_store_version(path: &Path) -> Result<u32> {
-    let read = match redb::ReadOnlyDatabase::open(path) {
-        Ok(db) => db.begin_read()?,
+    match redb::ReadOnlyDatabase::open(path) {
+        Ok(db) => {
+            let read = db.begin_read()?;
+            meta_version(&read.open_table(codec::META).map_err(codec::table_error)?)
+        }
         Err(redb::DatabaseError::RepairAborted) => {
             let db = redb::Database::open(path)?;
             let read = db.begin_read()?;
-            return meta_version(&read.open_table(codec::META).map_err(codec::table_error)?);
+            meta_version(&read.open_table(codec::META).map_err(codec::table_error)?)
         }
-        Err(error) => return Err(error.into()),
-    };
-    meta_version(&read.open_table(codec::META).map_err(codec::table_error)?)
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// 显式升级会话库；提交结果不明时释放句柄并保留副本。
@@ -349,6 +351,17 @@ fn locked_file(path: &Path) -> Result<File> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
         .map_err(|e| open::io("打开升级库文件", path, e))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(StoreError::Database(
+                redb::DatabaseError::DatabaseAlreadyOpen,
+            ));
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(open::io("独占升级库文件", path, error));
+        }
+    }
     let meta = file
         .metadata()
         .map_err(|e| open::io("核对升级库文件", path, e))?;
@@ -359,13 +372,7 @@ fn locked_file(path: &Path) -> Result<File> {
             "升级库必须是非空普通文件",
         ));
     }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Database(
-            redb::DatabaseError::DatabaseAlreadyOpen,
-        )),
-        Err(std::fs::TryLockError::Error(error)) => Err(open::io("独占升级库文件", path, error)),
-    }
+    Ok(file)
 }
 
 fn copy_backup(file: &File, path: &Path, temp_path: &Path) -> Result<()> {
@@ -438,7 +445,7 @@ fn load_snapshot(tx: &redb::WriteTransaction, from_version: u32) -> Result<JsonS
                 let bytes = old_payload($definition.name(), &label, value.value(), from_version)?;
                 values.insert(
                     key.value().to_owned(),
-                    codec::decode_json($definition.name(), &label, bytes)?,
+                    codec::decode_value($definition.name(), &label, bytes)?,
                 );
             }
             values
@@ -461,7 +468,7 @@ fn write_snapshot(tx: &redb::WriteTransaction, snapshot: &JsonStoreSnapshot) -> 
             table.retain(|_, _| false)?;
             for (key, value) in $values {
                 let mut bytes = codec::VERSION.to_be_bytes().to_vec();
-                bytes.extend(codec::canonical(value)?);
+                bytes.extend(lattice_conversation::canonical_json(value).into_bytes());
                 table.insert(key.$key(), bytes.as_slice())?;
             }
         }};

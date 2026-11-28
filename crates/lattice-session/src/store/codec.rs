@@ -90,6 +90,10 @@ pub(super) fn decode<T: DeserializeOwned + Serialize>(
     decode_json(table, key, payload(table, key, bytes)?)
 }
 
+pub(super) fn decode_value(table: &str, key: &str, bytes: &[u8]) -> Result<serde_json::Value> {
+    serde_json::from_slice(bytes).map_err(|_| corrupt(table, key, "记录编码无效"))
+}
+
 pub(super) fn decode_json<T: DeserializeOwned + Serialize>(
     table: &str,
     key: &str,
@@ -97,7 +101,7 @@ pub(super) fn decode_json<T: DeserializeOwned + Serialize>(
 ) -> Result<T> {
     // 不回显 serde 错误，避免未知字段或枚举值泄露记录正文。
     let error = || corrupt(table, key, "记录编码无效");
-    let wire: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| error())?;
+    let wire = decode_value(table, key, bytes)?;
     let record: T = serde_json::from_slice(bytes).map_err(|_| error())?;
     let known = serde_json::to_value(&record).map_err(|_| error())?;
     if !retains_fields(&wire, &known) {
