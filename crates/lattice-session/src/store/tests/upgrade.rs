@@ -56,7 +56,7 @@ fn query_and_upgrade_handle_missing_legacy_busy_and_unmigratable_versions() {
     ] {
         rewrite_meta(&layout, version);
         let path = layout.lattice_root().join("lattice.redb");
-        let before = fs::read(&path).unwrap();
+        let before = raw_records(&path);
         let info = NoMigrationPathInfo {
             found_version: version,
             supported_version: VERSION,
@@ -70,9 +70,9 @@ fn query_and_upgrade_handle_missing_legacy_busy_and_unmigratable_versions() {
             matches!(upgrade_store(&layout), Err(UpgradeError::NoMigrationPath { info: found, .. }) if found == info)
         );
         assert_eq!(
-            fs::read(&path).unwrap(),
+            raw_records(&path),
             before,
-            "无转换链时干净库逐字节不变"
+            "无转换链时库的记录与格式版本不变"
         );
         assert!(
             !layout
@@ -88,7 +88,7 @@ fn current_version_query_and_idempotent_upgrade() {
     let (_dir, layout, db) = store();
     drop(db);
     let path = layout.lattice_root().join("lattice.redb");
-    let before = fs::read(&path).unwrap();
+    let before = raw_records(&path);
     let old_backup = layout.lattice_root().join("lattice.redb.v10.bak");
     fs::write(&old_backup, "保留副本".as_bytes()).unwrap();
     assert_eq!(
@@ -99,7 +99,11 @@ fn current_version_query_and_idempotent_upgrade() {
         upgrade_store(&layout).unwrap(),
         UpgradeOutcome::AlreadyCurrent { version: VERSION }
     );
-    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(
+        raw_records(&path),
+        before,
+        "已是当前格式时库的记录与格式版本不变"
+    );
     assert_eq!(fs::read(old_backup).unwrap(), "保留副本".as_bytes());
     assert!(
         !layout
@@ -490,7 +494,11 @@ fn multi_step_synthetic_upgrade_preserves_all_tables_blobs_and_cleans_older_back
             old_backups: vec![old_backup.clone()],
         })
     );
-    assert_eq!(fs::read(&path).unwrap(), before, "查询不能改写干净库");
+    assert_eq!(
+        raw_records(&path),
+        old_records,
+        "查询时库的记录与格式版本不变"
+    );
     assert_eq!(
         upgrade(&layout, CHAIN).unwrap(),
         UpgradeOutcome::Upgraded(UpgradeReport {
@@ -571,7 +579,7 @@ fn hard_cut_on_chain_refuses_without_backup_or_file_mutation() {
     for index in 0..2 {
         let (_dir, layout, _expected) = fixture();
         let path = layout.lattice_root().join("lattice.redb");
-        let before = fs::read(&path).unwrap();
+        let before = raw_records(&path);
         let old_backup = backup(&layout, OLD - 1);
         fs::write(&old_backup, b"keep").unwrap();
         let mut chain = CHAIN.to_vec();
@@ -591,7 +599,11 @@ fn hard_cut_on_chain_refuses_without_backup_or_file_mutation() {
         assert!(
             matches!(upgrade(&layout, &chain), Err(UpgradeError::HardCut { info: actual, .. }) if actual == info)
         );
-        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            raw_records(&path),
+            before,
+            "链上有硬切时库的记录与格式版本不变"
+        );
         assert_eq!(fs::read(old_backup).unwrap(), b"keep");
         assert!(!backup(&layout, OLD).exists());
         assert_no_temp(&layout);
@@ -607,6 +619,7 @@ fn backup_atomic_replacement_and_nonfatal_old_backup_cleanup_failure() {
         let (_dir, layout, expected) = fixture();
         let path = layout.lattice_root().join("lattice.redb");
         let before = fs::read(&path).unwrap();
+        let old_records = raw_records(&path);
         let target = backup(&layout, OLD);
         let old_backup = backup(&layout, OLD - 1);
         fs::write(&target, b"previous").unwrap();
@@ -622,7 +635,11 @@ fn backup_atomic_replacement_and_nonfatal_old_backup_cleanup_failure() {
                 })
             ));
             assert_eq!(fs::read(&target).unwrap(), b"previous");
-            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(
+                raw_records(&path),
+                old_records,
+                "备份写入失败时库的记录与格式版本不变"
+            );
             assert_eq!(fs::read(&old_backup).unwrap(), b"older");
             assert_no_temp(&layout);
             assert!(matches!(

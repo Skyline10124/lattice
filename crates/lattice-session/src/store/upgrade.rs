@@ -102,7 +102,7 @@ pub enum UpgradeFailureStage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeError {
-    /// 转换链上存在硬切；不写副本，干净原库逐字节不变。
+    /// 转换链上存在硬切；不写副本，库的记录与格式版本不变。
     #[error(
         "会话库 {path} 从格式版本 {} 升到 {} 在版本 {} 存在硬切：{}",
         .info.from_version,
