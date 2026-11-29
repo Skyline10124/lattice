@@ -146,7 +146,7 @@ pub(super) fn context_op(node: u64, target: u64) -> ConversationEntry {
 }
 
 pub(super) fn numbered_turn(n: u64) -> TurnId {
-    TurnId::parse(&format!("44444444-4444-4444-8444-{n:012}")).unwrap()
+    TurnId::parse(&format!("{n:08}-4444-4444-8444-{n:012}")).unwrap()
 }
 
 /// 完整的若干轮，第 n 轮的节点为 `2n - 1` 与 `2n`；每轮以失败结束，结局带 Error 级 notice。

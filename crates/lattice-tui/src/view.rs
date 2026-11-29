@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Block, Status, ToolState, TurnPhase};
+use crate::app::{Activity, App, Block, Status, ToolState};
 use crate::input::{CTRL_C_WINDOW, InputBuffer};
 use crate::wrapping;
 use lattice_local::{NoticeLevel, PublicTurnOutcome};
@@ -26,7 +26,7 @@ pub(crate) fn statusline_text(app: &App, width: usize) -> String {
     statusline::line(app, None, width).to_string()
 }
 
-const CTRL_C_HINT: &str = "Ctrl+C to quit";
+const CTRL_C_HINT: &str = "再按 Ctrl+C 退出";
 
 pub(crate) struct Viewport {
     /// First visible transcript row.
@@ -134,7 +134,7 @@ pub(crate) fn role_style(role: Role) -> Style {
     Style::default().fg(role_color(role))
 }
 
-/// statusline 底色上的文字；phase 另按 `phase_style` 着色。
+/// statusline 底色上的文字；运行状态另按 `activity_style` 着色。
 fn status_surface_style() -> Style {
     let palette = crate::theme::palette();
     Style::default().fg(palette.status_fg).bg(palette.status_bg)
@@ -156,13 +156,6 @@ pub(crate) enum SymbolKind {
     Ok,
     Failed,
     Cancelled,
-}
-
-fn fold_symbol(expanded: bool) -> &'static str {
-    match expanded {
-        false => "▸",
-        true => "▾",
-    }
 }
 
 pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
@@ -480,7 +473,12 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                         .map(|row| row.line.clone()),
                 );
             }
-            Block::Tool { name, state, .. } => {
+            Block::Tool {
+                name,
+                arguments,
+                state,
+                ..
+            } => {
                 ensure_assistant_header(
                     &mut lines,
                     &mut assistant_header,
@@ -488,7 +486,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                     turn_node,
                     content_w,
                 );
-                lines.extend(tool_lines(name, state, content_w));
+                lines.extend(tool_lines(name, arguments, state, content_w));
             }
             Block::Status(status) => {
                 // Dock 暂驻的那一条不在对话记录重复显示；释放或被顶掉后在原本的
@@ -595,12 +593,9 @@ fn body(text: &str, content_w: u16, style: Style) -> Vec<Line<'static>> {
     )
 }
 
-/// 折叠指示占工具行前两列；工具行的续行与错误详情对齐到指示之后。
-fn tool_heading(spans: Vec<Span<'static>>, expanded: bool, content_w: u16) -> Vec<Line<'static>> {
-    let fold = Span::styled(
-        format!("{} ", fold_symbol(expanded)),
-        role_style(Role::DimMeta),
-    );
+/// 失败行以展开指示 `▾` 开头，占前两列；续行与错误详情对齐到指示之后。
+fn tool_heading(spans: Vec<Span<'static>>, content_w: u16) -> Vec<Line<'static>> {
+    let fold = Span::styled("▾ ", role_style(Role::DimMeta));
     hanging(
         wrapping::wrap(spans, usize::from(content_w.saturating_sub(2))),
         Some(fold),
@@ -619,36 +614,52 @@ fn hanging(lines: Vec<Line<'static>>, first: Option<Span<'static>>) -> Vec<Line<
         .collect()
 }
 
-fn tool_lines(name: &str, state: &ToolState, content_w: u16) -> Vec<Line<'static>> {
+/// 工具行：`<工具名> <参数> · <状态>`。参数是单行 JSON，按留给它的宽度截断并以 `…` 结尾，
+/// 工具名与状态完整保留；放不下一个字符时省略参数。
+fn tool_lines(
+    name: &str,
+    arguments: &str,
+    state: &ToolState,
+    content_w: u16,
+) -> Vec<Line<'static>> {
     let dim = role_style(Role::DimMeta);
     let err = role_style(Role::ToolErr);
-    match state {
-        ToolState::Running => body(
-            &format!("{name} · running {}", symbol(SymbolKind::Running)),
-            content_w,
-            dim,
+    let (marker, suffix) = match state {
+        ToolState::Running => (None, " · 运行中".to_owned()),
+        ToolState::Unknown => (None, " · 观察结果未知".to_owned()),
+        ToolState::Unavailable { outcome } => (None, format!(" · {outcome}；结果材料不可用")),
+        ToolState::Ok { output_len } => (
+            Some((symbol(SymbolKind::Ok), Role::ToolOk)),
+            format!(" · {output_len} B"),
         ),
-        ToolState::Unknown => body(&format!("{name} · 观察结果未知"), content_w, dim),
-        ToolState::Unavailable { outcome } => body(
-            &format!("{name} · {outcome}；结果材料不可用"),
-            content_w,
-            dim,
+        ToolState::Failed { .. } => (
+            Some((symbol(SymbolKind::Failed), Role::ToolErr)),
+            String::new(),
         ),
-        ToolState::Ok { output_len } => tool_heading(
-            vec![
-                Span::styled(symbol(SymbolKind::Ok), role_style(Role::ToolOk)),
-                Span::styled(format!(" {name} · {output_len} B"), dim),
-            ],
-            false,
-            content_w,
-        ),
-        ToolState::Failed { error, .. } => {
+    };
+    // 失败行带展开指示 `▾ `，占两列。
+    let lead = match (state, marker) {
+        (ToolState::Failed { .. }, Some((symbol, _))) => 2 + display_width(symbol) + 1,
+        (_, Some((symbol, _))) => display_width(symbol) + 1,
+        (_, None) => 0,
+    };
+    let room = usize::from(content_w)
+        .saturating_sub(lead + display_width(name) + display_width(&suffix) + 1);
+    let shown_arguments = if arguments.is_empty() || room < 2 {
+        String::new()
+    } else if display_width(arguments) <= room {
+        format!(" {arguments}")
+    } else {
+        format!(" {}…", truncate_display(arguments, room - 1))
+    };
+    let summary = format!("{name}{shown_arguments}{suffix}");
+    match (state, marker) {
+        (ToolState::Failed { error, .. }, Some((symbol, role))) => {
             let mut lines = tool_heading(
                 vec![
-                    Span::styled(symbol(SymbolKind::Failed), err),
-                    Span::styled(format!(" {name}"), dim),
+                    Span::styled(symbol, role_style(role)),
+                    Span::styled(format!(" {summary}"), dim),
                 ],
-                true,
                 content_w,
             );
             if let Some(error) = error {
@@ -656,6 +667,14 @@ fn tool_lines(name: &str, state: &ToolState, content_w: u16) -> Vec<Line<'static
             }
             lines
         }
+        (_, Some((symbol, role))) => wrapping::wrap(
+            vec![
+                Span::styled(symbol, role_style(role)),
+                Span::styled(format!(" {summary}"), dim),
+            ],
+            usize::from(content_w),
+        ),
+        (_, None) => body(&summary, content_w, dim),
     }
 }
 
@@ -833,30 +852,33 @@ fn joined_width<'a>(parts: impl Iterator<Item = &'a str>) -> usize {
         .saturating_add(parts.len().saturating_sub(1).saturating_mul(3))
 }
 
-fn phase_and_connection(app: &App) -> String {
-    let phase = phase_text(app.phase);
-    if app.connected {
-        phase.into()
-    } else {
-        format!("{phase} · offline")
+/// statusline 的运行状态字段：三字状态，运行中的状态后接已运行秒数。
+fn activity_text(app: &App) -> String {
+    let activity = app.activity();
+    let label = match activity {
+        Activity::Ready => "已就绪",
+        Activity::Waiting => "等待中",
+        Activity::Generating => "生成中",
+        Activity::Calling => "调用中",
+        Activity::Retrying => "重试中",
+        Activity::Cancelling => "取消中",
+        Activity::Offline => "已离线",
+    };
+    match (activity, app.elapsed_secs) {
+        (Activity::Ready | Activity::Offline, _) | (_, None) => label.into(),
+        (_, Some(secs)) => format!("{label} {secs}s"),
     }
 }
 
-fn phase_text(phase: TurnPhase) -> &'static str {
-    match phase {
-        TurnPhase::Idle => "idle",
-        TurnPhase::Streaming => "stream",
-        TurnPhase::Cancelling => "cancel",
-    }
-}
-
-/// statusline 上的 phase：运行中与取消中各有一色，空闲与 statusline 文字同色。
-fn phase_style(phase: TurnPhase) -> Style {
+/// 运行类状态与取消中各有一色，已就绪与已离线与 statusline 文字同色。
+fn activity_style(activity: Activity) -> Style {
     let palette = crate::theme::palette();
-    let color = match phase {
-        TurnPhase::Streaming => palette.status_running,
-        TurnPhase::Cancelling => palette.status_cancel,
-        TurnPhase::Idle => palette.status_fg,
+    let color = match activity {
+        Activity::Waiting | Activity::Generating | Activity::Calling | Activity::Retrying => {
+            palette.status_running
+        }
+        Activity::Cancelling => palette.status_cancel,
+        Activity::Ready | Activity::Offline => palette.status_fg,
     };
     Style::default().fg(color)
 }

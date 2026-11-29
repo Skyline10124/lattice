@@ -71,6 +71,8 @@ pub(crate) enum Block {
     Tool {
         id: String,
         name: String,
+        /// 调用参数的单行 JSON；只有结果、找不到调用时为空。
+        arguments: String,
         state: ToolState,
     },
     Status(Status),
@@ -104,6 +106,22 @@ pub(crate) enum TurnPhase {
     Streaming,
     /// 取消请求已发起，接管确认与持久终态分别观察。
     Cancelling,
+}
+
+/// statusline 的运行状态：只由视图推送与条目中已有的字段判定，无法可靠区分的情形归入 `Waiting`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activity {
+    Ready,
+    /// 执行中，当前尝试还没有生成中的文字。
+    Waiting,
+    Generating,
+    /// 当前 Step 有停在 `Registered` 或 `Started` 的槽位。
+    Calling,
+    /// 当前尝试已结束并带重试延迟，新尝试尚未开始。
+    Retrying,
+    Cancelling,
+    /// 观察连接中断；替换其余状态。
+    Offline,
 }
 
 /// 输入区按 Enter 时挡下普通提交的原因。
@@ -163,6 +181,10 @@ pub(crate) struct App {
     pub(crate) history: History,
     pub(crate) viewport: Viewport,
     pub(crate) phase: TurnPhase,
+    /// 本客户端观察到这一轮开始的时刻；中途打开正在运行的会话时取打开时刻。
+    running_since: Option<Instant>,
+    /// statusline 显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
+    pub(crate) elapsed_secs: Option<u64>,
     pub(crate) connected: bool,
     query_generation: u64,
     model_query: Option<ModelQuery>,
@@ -276,6 +298,8 @@ impl App {
             history: History::load(session_dir),
             viewport: Viewport::new(),
             phase: TurnPhase::Idle,
+            running_since: None,
+            elapsed_secs: None,
             connected: true,
             turn_usage: None,
             context_tokens: None,
@@ -961,12 +985,79 @@ impl App {
             || self.running_turn().is_some();
         if !running {
             self.cancelling = false;
+            self.running_since = None;
+            self.elapsed_secs = None;
+        } else if self.running_since.is_none() {
+            self.running_since = Some(Instant::now());
+            self.elapsed_secs = Some(0);
         }
         self.phase = match (running, self.cancelling) {
             (false, _) => TurnPhase::Idle,
             (true, false) => TurnPhase::Streaming,
             (true, true) => TurnPhase::Cancelling,
         };
+    }
+
+    pub(crate) fn activity(&self) -> Activity {
+        if !self.connected {
+            return Activity::Offline;
+        }
+        match self.phase {
+            TurnPhase::Idle => Activity::Ready,
+            TurnPhase::Cancelling => Activity::Cancelling,
+            TurnPhase::Streaming => self.running_activity(),
+        }
+    }
+
+    /// 按这一轮最后一个 Step 条目与它的生成中文字判定。
+    fn running_activity(&self) -> Activity {
+        let turn = self
+            .running_turn()
+            .or(self.awaiting_head)
+            .or(self.submitted.as_ref().map(|(turn, _)| *turn));
+        let Some((node, step)) = turn.and_then(|turn| {
+            self.entries.values().rev().find_map(|entry| match entry {
+                ConversationEntry::Step { node, step, .. } if step.key.turn_id == turn => {
+                    Some((*node, step))
+                }
+                _ => None,
+            })
+        }) else {
+            return Activity::Waiting;
+        };
+        let open_slot = step.slots.iter().any(|slot| {
+            matches!(
+                slot.progress,
+                lattice_local::SlotState::Registered | lattice_local::SlotState::Started
+            )
+        });
+        if open_slot && !matches!(step.progress, lattice_local::StepProgress::Closed { .. }) {
+            Activity::Calling
+        } else if self
+            .texts
+            .get(&node)
+            .is_some_and(|generating| !generating.text.is_empty())
+        {
+            Activity::Generating
+        } else if step
+            .attempts
+            .last()
+            .is_some_and(|attempt| attempt.retry_delay_ms.is_some())
+        {
+            Activity::Retrying
+        } else {
+            Activity::Waiting
+        }
+    }
+
+    /// 应用循环每帧调用：显示的秒数变化时返回 true，以便重绘；空闲时不触发重绘。
+    pub(crate) fn tick_elapsed(&mut self, now: Instant) -> bool {
+        let secs = self
+            .running_since
+            .map(|since| now.saturating_duration_since(since).as_secs());
+        let changed = secs != self.elapsed_secs;
+        self.elapsed_secs = secs;
+        changed
     }
 
     fn cancel_target(&self) -> Option<CancelTarget> {
@@ -2116,7 +2207,9 @@ where
             Some((request, result)) = models.next(), if !models.is_empty() => app.apply_models(request, result),
             Some((generation, result)) = configures.next(), if !configures.is_empty() => app.apply_configure(generation, result),
             _ = ticker.tick() => {
-                dirty |= app.expire_exit_notices(Instant::now());
+                let now = Instant::now();
+                dirty |= app.expire_exit_notices(now);
+                dirty |= app.tick_elapsed(now);
                 if !dirty { continue; }
                 if let Err(error) = draw(app) { break Err(error); }
                 dirty = false;
