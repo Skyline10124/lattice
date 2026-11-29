@@ -11,7 +11,9 @@ mod connection;
 mod drafts;
 mod input;
 mod markdown;
+mod probe;
 mod session;
+mod theme;
 mod view;
 mod wrapping;
 

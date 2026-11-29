@@ -15,6 +15,8 @@
 | `src/clipboard.rs` | `Ctrl+V` 经 `wl-paste` 或 `xclip` 有界读取剪贴板，以及剪贴板图片在 `/tmp` 下本进程私有目录的暂存 |
 | `src/comment.rs` | 助手正文块级锚定与自包含 `<lattice-comment>` 消息编解码（含 `\r\n` 无损转义） |
 | `src/drafts.rs` | 本地评论草稿缓冲（动态 `#1..=N` 局部编号）、原地编辑与被拒完整归还 |
+| `src/probe.rs` | 启动时一次终端问答：OSC 11 背景色、kitty keyboard protocol 标志与 DA1，读到 DA1 应答为止 |
+| `src/theme.rs` | 深色与浅色两套配色的取值表，以及按 `LATTICE_THEME`、OSC 11 应答与 `COLORFGBG` 选定配色 |
 | `src/markdown.rs`、`src/wrapping.rs` | GFM 正文、代码块高亮、diff、表格解析及按显示宽度的统一折行 |
 | `src/view.rs`、`src/view/` | 统一 `content_w` 布局、viewport 与浏览光标（`browse.rs`）、评论卡片（`comments.rs`）、选择面板与 Dock（`dock.rs`）及 `statusline.rs` |
 

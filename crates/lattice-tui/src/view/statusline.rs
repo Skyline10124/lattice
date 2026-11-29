@@ -11,7 +11,7 @@ pub(super) fn render(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 pub(super) fn line(app: &App, width: usize) -> Line<'static> {
-    let dim = role_style(Role::DimMeta);
+    let dim = Style::default().fg(crate::theme::palette().status_fg);
     if width < 2 {
         return Line::from(Span::styled(" ".repeat(width), dim));
     }
@@ -87,7 +87,7 @@ pub(super) fn line(app: &App, width: usize) -> Line<'static> {
         first = false;
         if index == 5 {
             let phase = phase_text(app.phase);
-            spans.push(Span::styled(phase, role_style(phase_role(app.phase))));
+            spans.push(Span::styled(phase, phase_style(app.phase)));
             spans.push(Span::styled(text[phase.len()..].to_string(), dim));
         } else {
             spans.push(Span::styled(text, dim));
@@ -489,16 +489,15 @@ mod tests {
             let wide = line(&app, 200);
             assert!(wide.to_string().contains("Ctrl+C to quit"));
             assert!(wide.to_string().contains("↑12.3k ↓1.2k 缓存 80% $0.04"));
-            assert!(
-            wide.spans
-                .iter()
-                .any(|span| span.content == "cancel" && span.style == role_style(Role::ToolErr))
-        );
+            let palette = crate::theme::palette();
+            assert!(wide.spans.iter().any(
+                |span| span.content == "cancel" && span.style.fg == Some(palette.status_cancel)
+            ));
             assert!(
                 wide.spans
                     .iter()
                     .any(|span| span.content.contains("offline")
-                        && span.style == role_style(Role::DimMeta))
+                        && span.style.fg == Some(palette.status_fg))
             );
             let without_newline_hint = line(&app, 140).to_string();
             assert!(

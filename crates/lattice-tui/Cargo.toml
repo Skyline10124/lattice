@@ -21,9 +21,13 @@ pulldown-cmark = { workspace = true }
 syntect        = { workspace = true }
 two-face       = { workspace = true }
 tempfile       = { workspace = true }
+# 启动时的终端问答：等待应答用 poll 限时。
+rustix         = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 lattice-local = { workspace = true, features = ["test-utils"] }
+# 终端问答测试用一对 raw PTY 模拟控制终端。
+rustix = { workspace = true, features = ["event", "pty", "termios"] }
 serde_json = { workspace = true }
 # `test-util` (paused clock) is not part of tokio's `full`; it is what lets the
 # idle-deadline regression test advance 300 s without sleeping.
