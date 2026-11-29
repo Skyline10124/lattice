@@ -213,144 +213,26 @@ fn assert_no_temp(layout: &StateLayout) {
     );
 }
 
-struct Expected {
-    records: Records,
-    turn: TurnDetail,
-    blobs: Vec<Vec<u8>>,
-}
-
-fn fixture() -> (tempfile::TempDir, StateLayout, Expected) {
+fn fixture() -> (
+    tempfile::TempDir,
+    StateLayout,
+    upgrade_gate::StoreProjection,
+) {
     let (dir, layout, db) = store();
-    let lock = db.try_lock_session(sid(1)).unwrap();
-    let mut input = accept(sid(1), tid(1));
-    let blobs = vec![
-        b"\x89PNG\r\n\x1a\nimage-png".to_vec(),
-        b"\xff\xd8\xff\xe0image-jpeg".to_vec(),
-    ];
-    input.inputs = vec![(
-        channel("ipc"),
-        TurnInput::new(vec![
-            TurnInputPart::Text {
-                text: "带图的旧会话".into(),
-            },
-            TurnInputPart::Image {
-                bytes: blobs[0].clone(),
-            },
-            TurnInputPart::Image {
-                bytes: blobs[1].clone(),
-            },
-        ])
-        .unwrap(),
-    )];
-    accept_prepared(&db, &lock, input).unwrap();
-    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
-        .unwrap();
-    let calls = db
-        .register_calls(&lock, reply(key(tid(1), 0, 0), 1), &[iid(1)], now())
-        .unwrap();
-    finish(&db, &lock, &calls.bindings[0], ok_reply());
-    db.close_step(
-        &lock,
-        CloseStep::Continue {
-            key: step(tid(1), 0),
-        },
-        now(),
-    )
-    .unwrap();
-    db.start_request(&lock, key(tid(1), 1, 0), origin(), now())
-        .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 1, 0), 0)), now())
-        .unwrap();
-    db.apply_context_op(
-        &lock,
-        ApplyContextOp::new(
-            sid(1),
-            project(1),
-            ContextOp::new(
-                channel("cli"),
-                vec![ContextEdit::strip_reasoning(NodeId(2))],
-            )
-            .unwrap(),
-            now(),
-        ),
-    )
-    .unwrap();
-    db.rewind(&lock, NodeId(1), &project(1), now()).unwrap();
-    db.feed_input(
-        &lock,
-        FeedInput {
-            session_id: sid(1),
-            project_path: project(1),
-            channel: channel("cli"),
-            input: TurnInput::text("另一条分支".into()).unwrap(),
-            accepted_at: now(),
-            expected_position: None,
-        },
-    )
-    .unwrap();
-    let second = db.try_lock_session(sid(2)).unwrap();
-    db.create_session(
-        &second,
-        project(2),
-        SessionSettings::for_test(&config()),
-        now(),
-    )
-    .unwrap();
-    let expected = Expected {
-        records: records(&db),
-        turn: detail(&db),
-        blobs,
-    };
-    drop(second);
-    drop(lock);
+    upgrade_gate::populate_fixture_store(&db);
+    let expected = upgrade_gate::project_store(&db);
     drop(db);
     downgrade(&layout);
     (dir, layout, expected)
 }
 
-fn assert_current_data(layout: &StateLayout, expected: &Expected) {
+fn assert_current_data(layout: &StateLayout, expected: &upgrade_gate::StoreProjection) {
     let db = SessionStore::open(layout).expect("升级后严格打开必须通过");
-    let read = db.begin_read().unwrap();
-    assert_eq!(
-        read.list(None, 100).unwrap().items.len(),
-        expected.records.sessions.len()
+    upgrade_gate::assert_projection_eq(
+        &serde_json::to_value(upgrade_gate::project_store(&db)).unwrap(),
+        &serde_json::to_value(expected).unwrap(),
+        "合成升级",
     );
-    for (id, session) in &expected.records.sessions {
-        assert_eq!(read.session(*id).unwrap(), *session);
-        assert_eq!(
-            read.session_settings(*id).unwrap(),
-            expected.records.session_settings[id]
-        );
-    }
-    for ((session_id, node), value) in &expected.records.nodes {
-        assert_eq!(
-            read.node(NodeRef {
-                session_id: *session_id,
-                node: *node
-            })
-            .unwrap(),
-            *value
-        );
-    }
-    for (digest, value) in &expected.records.configs {
-        assert_eq!(read.stored_config(digest).unwrap(), *value);
-    }
-    for (turn, node) in &expected.records.turn_index {
-        assert_eq!(read.turn_node(*turn).unwrap(), Some(*node));
-    }
-    assert_eq!(read.turn_detail(sid(1), tid(1)).unwrap(), expected.turn);
-    assert_eq!(
-        load_read(&read.tx).unwrap().index,
-        expected.records.index,
-        "调用索引必须保留"
-    );
-    for bytes in &expected.blobs {
-        let image = lattice_conversation::ImageRef::from_bytes(bytes).unwrap();
-        assert_eq!(
-            read.with_blob(&image.sha256, |raw| raw.to_vec()).unwrap(),
-            *bytes
-        );
-    }
 }
 
 fn downgrade(layout: &StateLayout) {
@@ -397,7 +279,7 @@ fn downgrade(layout: &StateLayout) {
 // 失败回滚比较全部原始记录，不受 redb 打开/关闭时自身页变化影响。
 type RawTable = Vec<(Vec<u8>, Vec<u8>)>;
 
-fn raw_records(path: &std::path::Path) -> BTreeMap<String, RawTable> {
+pub(super) fn raw_records(path: &std::path::Path) -> BTreeMap<String, RawTable> {
     let db = redb::ReadOnlyDatabase::open(path).unwrap();
     let tx = db.begin_read().unwrap();
     let mut out = BTreeMap::new();
@@ -514,7 +396,13 @@ fn multi_step_synthetic_upgrade_preserves_all_tables_blobs_and_cleans_older_back
     assert_eq!(raw_records(&backup(&layout, OLD)), old_records);
     for (_, bytes) in &raw_records(&path)["blobs"] {
         assert_eq!(&bytes[..4], &VERSION.to_be_bytes());
-        assert!(expected.blobs.iter().any(|raw| raw == &bytes[4..]));
+        assert!(
+            expected
+                .blobs
+                .iter()
+                .any(|blob| blob.bytes_hex == upgrade_gate::encode_bytes_hex(&bytes[4..])),
+            "升级后图片原始字节必须保留"
+        );
     }
     assert!(!old_backup.exists());
     for name in distractions {
@@ -575,7 +463,7 @@ fn before_commit_failures_leave_store_and_backups_intact() {
 }
 
 #[test]
-fn hard_cut_on_chain_refuses_without_backup_or_file_mutation() {
+fn hard_cut_on_chain_refuses_without_backup_or_record_mutation() {
     for index in 0..2 {
         let (_dir, layout, _expected) = fixture();
         let path = layout.lattice_root().join("lattice.redb");
