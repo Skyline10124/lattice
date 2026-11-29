@@ -34,6 +34,8 @@ thiserror = "2"
 # 此处显式声明版本号而不从工作区继承：`cargo xtask harness-boundary` 禁止本清单使用工作区依赖继承。
 portable-pty = "0.9"
 libc = "0.2"
+# 通用终端解析库：把 PTY 输出还原成屏幕格子，场景按屏幕上的文字匹配。
+vt100 = "0.18"
 
 # 假 provider 与真实 provider 一样运行 TLS + HTTP/2；均属通用网络库，版本已在锁文件中固定。
 bytes = "1"

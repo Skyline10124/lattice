@@ -177,9 +177,16 @@ pub fn run_tui_mock(scenario: TuiMockScenario) -> Result<ExitStatus, TuiMockErro
     world.init_git_project()?;
 
     // `ScenarioWorld::command()` 有意清空子进程环境以保证场景隔离；
-    // 交互式调试保留宿主的终端与区域设置环境变量；TUI 固定使用 RGB 与 Unicode，
-    // 不依赖这些变量选择颜色或符号。
-    for key in ["TERM", "COLORTERM", "LANG", "LC_ALL"] {
+    // 交互式调试保留宿主的终端、区域设置与配色环境变量：TUI 按 `LATTICE_THEME` 与
+    // `COLORFGBG` 选择深浅配色，其余变量不影响颜色或符号。
+    for key in [
+        "TERM",
+        "COLORTERM",
+        "LANG",
+        "LC_ALL",
+        "LATTICE_THEME",
+        "COLORFGBG",
+    ] {
         if let Ok(value) = std::env::var(key) {
             world.set_env(key, value);
         }

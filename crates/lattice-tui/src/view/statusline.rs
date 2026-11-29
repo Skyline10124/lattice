@@ -10,7 +10,6 @@ pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: R
     );
 }
 
-/// `browse` 是焦点在对话记录时光标处的操作提示，与翻看提示同占一个字段。
 /// 翻看提示与浏览时的操作提示合为一个字段。
 fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String> {
     let scrolled = (!app.viewport.following()).then(|| format!("↓ {below} 行"));
@@ -20,8 +19,9 @@ fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String>
     }
 }
 
+/// `browse` 是焦点在对话记录时光标处的操作提示，与翻看提示同占一个字段。
 pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'static> {
-    let dim = role_style(Role::DimMeta);
+    let dim = Style::default().fg(crate::theme::palette().status_fg);
     if width < 2 {
         return Line::from(Span::styled(" ".repeat(width), dim));
     }
@@ -97,7 +97,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
         first = false;
         if index == 5 {
             let phase = phase_text(app.phase);
-            spans.push(Span::styled(phase, role_style(phase_role(app.phase))));
+            spans.push(Span::styled(phase, phase_style(app.phase)));
             spans.push(Span::styled(text[phase.len()..].to_string(), dim));
         } else {
             spans.push(Span::styled(text, dim));
@@ -499,16 +499,15 @@ mod tests {
             let wide = line(&app, None, 200);
             assert!(wide.to_string().contains("Ctrl+C to quit"));
             assert!(wide.to_string().contains("↑12.3k ↓1.2k 缓存 80% $0.04"));
-            assert!(
-            wide.spans
-                .iter()
-                .any(|span| span.content == "cancel" && span.style == role_style(Role::ToolErr))
-        );
+            let palette = crate::theme::palette();
+            assert!(wide.spans.iter().any(
+                |span| span.content == "cancel" && span.style.fg == Some(palette.status_cancel)
+            ));
             assert!(
                 wide.spans
                     .iter()
                     .any(|span| span.content.contains("offline")
-                        && span.style == role_style(Role::DimMeta))
+                        && span.style.fg == Some(palette.status_fg))
             );
             let without_newline_hint = line(&app, None, 140).to_string();
             assert!(

@@ -220,7 +220,7 @@ fn highlight(line: &mut Line<'static>, indent: usize) {
         let start = col;
         col = col.saturating_add(span.width());
         if start >= indent && col <= end {
-            span.style = span.style.bg(COMMENT_ANCHOR_BG);
+            span.style = span.style.bg(crate::theme::palette().comment_anchor_bg);
         }
     }
 }
@@ -374,8 +374,8 @@ fn tag_row(card_w: usize, right: &[String]) -> Vec<Span<'static>> {
         Span::styled(
             tag,
             Style::default()
-                .fg(role_color(Role::Assistant))
-                .bg(COMMENT_TAG_BG)
+                .fg(crate::theme::palette().comment_tag_fg)
+                .bg(crate::theme::palette().comment_tag_bg)
                 .add_modifier(ratatui::style::Modifier::BOLD),
         ),
     ];
@@ -395,14 +395,14 @@ fn card_row(indent: usize, card_w: usize, spans: Vec<Span<'static>>) -> Line<'st
     for mut span in spans {
         used = used.saturating_add(span.width());
         if span.style.bg.is_none() {
-            span.style = span.style.bg(COMMENT_CARD_BG);
+            span.style = span.style.bg(crate::theme::palette().comment_card_bg);
         }
         line.push(span);
     }
     // 补足到卡片宽度，其中包含右侧内边距。
     line.push(Span::styled(
         " ".repeat(card_w.saturating_sub(used)),
-        Style::default().bg(COMMENT_CARD_BG),
+        Style::default().bg(crate::theme::palette().comment_card_bg),
     ));
     Line::from(line)
 }

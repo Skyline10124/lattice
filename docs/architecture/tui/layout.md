@@ -24,7 +24,7 @@ status: active
 
 ## statusline
 
-statusline 是独立组件，不属于 Dock。它占终端最后一行，使用 navy-11 底色；左侧显示 session、agent、模型、提供商与推理档位，右侧显示提示、本轮用量、上下文用量与 phase。
+statusline 是独立组件，不属于 Dock。它占终端最后一行，铺 statusline 底色（取值见[配色](palette.md#填充面)）；左侧显示 session、agent、模型、提供商与推理档位，右侧显示提示、本轮用量、上下文用量与 phase。
 
 | 字段 | 来源 | 尚未取得时 |
 | --- | --- | --- |

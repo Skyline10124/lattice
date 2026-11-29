@@ -5,7 +5,7 @@
 //!
 //! 依据 #41 的第三项决定，PTY 只用于少数冒烟场景，证明 TUI 入口仍接入与 CLI 相同的
 //! 后台提交与执行链路。颜色、提示符形状与布局属于展示细节，场景断言只核对行为；就绪
-//! 识别（进入备用屏幕）与 ANSI 转义清理都在本驱动内部完成。
+//! 识别（进入备用屏幕）与按终端屏幕还原文字都在本驱动内部完成。
 //!
 //! 只支持 Linux。驱动基于通用测试库 `portable-pty`，符合测试套件的依赖边界。
 
@@ -28,13 +28,17 @@ const READ_BUDGET: usize = 4 * 1024 * 1024;
 /// 驱动借此判定全屏 TUI 已接管 PTY 并准备好接收输入。
 const ENTER_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
 
+/// PTY 初始尺寸。
+const PTY_ROWS: u16 = 24;
+const PTY_COLS: u16 = 80;
+
 #[derive(Debug, Error)]
 pub enum PtyError {
     #[error("伪终端读写失败: {0}")]
     Io(#[from] std::io::Error),
     #[error("伪终端错误: {0}")]
     Pty(String),
-    /// 等待匹配输出超时；附带一段剥离 ANSI 转义后的有界末尾输出，以便区分静默等待与进程卡死。
+    /// 等待匹配输出超时；附带当前屏幕文字的有界末尾，以便区分静默等待与进程卡死。
     #[error("TUI 未在 {0:?} 内产出匹配输出；末尾输出: {1:?}")]
     Timeout(Duration, String),
 }
@@ -58,6 +62,9 @@ pub struct PtyTuiDriver {
     pgid: Option<u32>,
     /// 迄今已排空的完整原始 PTY 输出（保留 ANSI 序列）。
     output: Vec<u8>,
+    /// 按同一份输出维护的终端屏幕。重绘只写出与上一帧不同的格子，默认样式的空格以光标跳过代替，
+    /// 文字匹配因此读屏幕格子，而不是拼接去掉转义的字节。
+    screen: vt100::Parser,
 }
 
 impl PtyTuiDriver {
@@ -88,8 +95,8 @@ impl PtyTuiDriver {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows: 24,
-                cols: 80,
+                rows: PTY_ROWS,
+                cols: PTY_COLS,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -153,6 +160,7 @@ impl PtyTuiDriver {
             child: Some(child),
             pgid,
             output: Vec::new(),
+            screen: screen_parser(PTY_ROWS, PTY_COLS),
         })
     }
 
@@ -175,19 +183,16 @@ impl PtyTuiDriver {
         Ok(())
     }
 
-    /// 持续读取 PTY 输出，直到剥离 ANSI 转义并折叠连续空白后的累积文本满足 `predicate`，
+    /// 持续读取 PTY 输出，直到当前屏幕折叠连续空白后的文字满足 `predicate`，
     /// 或超出 `timeout`；成功时返回累积的原始字节。
     ///
-    /// 谓词针对剥离转义并折叠空白后的语义文本匹配，使冒烟场景无需耦合颜色、光标移动或 24x80 折行位置。
+    /// 每读到一段输出就检查一次屏幕，谓词只匹配语义文字，不耦合颜色、光标移动或 24x80 折行位置。
     pub fn wait_for(
         &mut self,
         timeout: Duration,
         predicate: impl Fn(&str) -> bool,
     ) -> Result<Vec<u8>, PtyError> {
-        self.drain_until(timeout, |raw| {
-            let stripped = strip_ansi(&String::from_utf8_lossy(raw));
-            predicate(&collapse_ws(&stripped))
-        })
+        self.drain_until(timeout, |_, screen| predicate(&screen_text(screen)))
     }
 
     /// 用原生窗口大小调整触发完整重绘，返回单个已完成帧的文本而非历史输出拼接。
@@ -198,23 +203,33 @@ impl PtyTuiDriver {
             .master
             .get_size()
             .map_err(|e| PtyError::Pty(e.to_string()))?;
-        size.cols = if size.cols == 80 { 81 } else { 80 };
+        size.cols = if size.cols == PTY_COLS {
+            PTY_COLS + 1
+        } else {
+            PTY_COLS
+        };
         self.master
             .resize(size)
             .map_err(|e| PtyError::Pty(e.to_string()))?;
-        self.drain_until(timeout, |raw| full_redraw(&raw[offset..]).is_some())?;
+        self.screen
+            .screen_mut()
+            .set_size(nonzero(size.rows), nonzero(size.cols));
+        self.drain_until(timeout, |raw, _| full_redraw(&raw[offset..]).is_some())?;
         let frame = full_redraw(&self.output[offset..]).expect("重绘帧必须完整");
-        Ok(collapse_ws(&strip_ansi(&String::from_utf8_lossy(frame))))
+        // 整帧从清屏开始，在空白屏幕上重放即得到这一帧；之后的增量重绘不计入。
+        let mut parser = screen_parser(size.rows, size.cols);
+        parser.process(frame);
+        Ok(screen_text(parser.screen()))
     }
 
     /// 持续读取 PTY 输出，直到保留 ANSI 序列的累积原始字节满足 `predicate`；
-    /// 用于检测进入备用屏幕等会被 `strip_ansi` 剥离的终端协议序列。
+    /// 用于检测进入备用屏幕等不显示在屏幕文字中的终端协议序列。
     pub fn wait_for_raw(
         &mut self,
         timeout: Duration,
         predicate: impl Fn(&[u8]) -> bool,
     ) -> Result<Vec<u8>, PtyError> {
-        self.drain_until(timeout, predicate)
+        self.drain_until(timeout, |raw, _| predicate(raw))
     }
 
     /// 等待 TUI 进入备用屏幕。该序列 `\x1b[?1049h` 封装在驱动内部而绝不散落到场景中：
@@ -230,11 +245,11 @@ impl PtyTuiDriver {
     fn drain_until(
         &mut self,
         timeout: Duration,
-        mut predicate: impl FnMut(&[u8]) -> bool,
+        mut predicate: impl FnMut(&[u8], &vt100::Screen) -> bool,
     ) -> Result<Vec<u8>, PtyError> {
         let start = Instant::now();
         // 先前等待期间已排空的字节可能已经满足条件。
-        if predicate(&self.output) {
+        if predicate(&self.output, self.screen.screen()) {
             return Ok(self.output.clone());
         }
         loop {
@@ -248,12 +263,13 @@ impl PtyTuiDriver {
             {
                 Ok(chunk) => {
                     self.output.extend_from_slice(&chunk);
+                    self.screen.process(&chunk);
                     if self.output.len() > READ_BUDGET {
                         return Err(PtyError::Pty(format!(
                             "伪终端输出超出 {READ_BUDGET} 字节上限"
                         )));
                     }
-                    if predicate(&self.output) {
+                    if predicate(&self.output, self.screen.screen()) {
                         return Ok(self.output.clone());
                     }
                 }
@@ -269,9 +285,9 @@ impl PtyTuiDriver {
         }
     }
 
-    /// 剥离 ANSI 转义并限制长度的末尾输出摘要，供错误诊断使用。
+    /// 当前屏幕文字的有界末尾，供错误诊断使用。
     fn tail_for_diagnostics(&self) -> String {
-        let text = collapse_ws(&strip_ansi(&String::from_utf8_lossy(&self.output)));
+        let text = screen_text(self.screen.screen());
         let tail: String = text
             .chars()
             .rev()
@@ -380,48 +396,18 @@ fn full_redraw(raw: &[u8]) -> Option<&[u8]> {
     Some(&frame[..end])
 }
 
-/// 从 `text` 中剥离 ANSI 转义序列（CSI、OSC 与双字符转义），仅用于谓词文本匹配；
-/// 原始输出仍独立保留。
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        // 已消费 ESC，根据紧随其后的字符判定转义类别。
-        match chars.next() {
-            Some('[') => {
-                // CSI 序列：跳过参数与中间字节，直到遇到 `0x40..=0x7e` 终止字节。
-                #[allow(clippy::while_let_on_iterator)]
-                while let Some(t) = chars.next() {
-                    if ('@'..='~').contains(&t) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                // OSC 序列：跳过内容直到遇到 BEL（`\x07`）或 ST（`\x1b\\`）。
-                #[allow(clippy::while_let_on_iterator)]
-                while let Some(t) = chars.next() {
-                    if t == '\x07' {
-                        break;
-                    }
-                    if t == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(other) => {
-                // 简单双字符转义（例如 `\x1bc` 终端重置）。
-                let _ = other;
-            }
-            None => break,
-        }
-    }
-    out
+/// 不保留回滚行的终端屏幕；尺寸为 0 时按 1 处理。
+fn screen_parser(rows: u16, cols: u16) -> vt100::Parser {
+    vt100::Parser::new(nonzero(rows), nonzero(cols), 0)
+}
+
+fn nonzero(value: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(value).unwrap_or(std::num::NonZeroU16::MIN)
+}
+
+/// 屏幕上的文字，连续空白（含行与行之间的换行）折叠为单个空格。
+fn screen_text(screen: &vt100::Screen) -> String {
+    collapse_ws(&screen.contents())
 }
 
 /// 将连续空白（含折行产生的换行）折叠为单个空格，使场景谓词只匹配语义文本而不耦合固定终端列宽。
@@ -449,28 +435,22 @@ mod tests {
         }
         let frame = full_redraw(raw).unwrap();
         assert_eq!(frame, b"\x1b[1;1Hprefix\x1b[2;1Hprefix");
-        assert_eq!(
-            strip_ansi(std::str::from_utf8(frame).unwrap())
-                .matches("prefix")
-                .count(),
-            2
-        );
         assert_eq!(full_redraw(b"\x1b[2Jtext\x1b[?25l"), Some(&b"text"[..]));
     }
 
     #[test]
-    fn strip_ansi_removes_color_cursor_and_title_sequences() {
-        for (name, input, expected) in [
-            (
-                "color_and_cursor",
-                "\x1b[32m> \x1b[0mhello\x1b[1mworld\x1b[0m\x1b[?25h",
-                "> helloworld",
-            ),
-            ("osc_title", "\x1b]0;some title\x07prompt: ", "prompt: "),
-            ("st_terminated_osc", "\x1b]2;window title\x1b\\done", "done"),
-        ] {
-            assert_eq!(strip_ansi(input), expected, "{name}");
-        }
+    fn screen_text_keeps_spaces_skipped_by_cursor_moves_and_wide_chars() {
+        let mut parser = screen_parser(PTY_ROWS, PTY_COLS);
+        // 未改变的空格以光标跳过代替；双宽字符之后各有一次光标定位；标题与颜色序列不显示。
+        parser.process(
+            "\x1b]0;title\x07\x1b[1;1H\x1b[38;2;1;2;3mpersistent\x1b[1;12Hpending\x1b[1;20Hinput\x1b[0m\
+             \x1b[2;1H显\x1b[2;3H示\x1b[2;5H命令"
+                .as_bytes(),
+        );
+        assert_eq!(
+            screen_text(parser.screen()),
+            "persistent pending input 显示命令"
+        );
     }
 
     #[test]

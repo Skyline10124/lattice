@@ -232,7 +232,7 @@ pub(crate) struct App {
     /// 已实时显示的提交回执：请求与结果种类。交接报告只省略相同的事实。
     shown_receipts: HashSet<(TurnId, std::mem::Discriminant<SubmissionResult>)>,
     pub(crate) cancel_status: Option<CancelStatus>,
-    /// Set when `supports_keyboard_enhancement()` reported true at startup.
+    /// 启动探测时终端应答了 kitty keyboard protocol 标志查询。
     pub(crate) kitty_keyboard: bool,
     /// Instant of the last Ctrl+C, for the double-press exit rule.
     pub(crate) last_ctrl_c: Option<Instant>,
@@ -1934,10 +1934,15 @@ pub(crate) async fn run_app(
     ctx: SessionContext,
     client: LocalClient,
 ) -> anyhow::Result<()> {
-    // try_init 可能在 raw/备用屏幕已改变后失败，恢复 guard 必须先于初始化。
+    // 终端初始化：建立恢复 guard → 进入 raw → 探测终端能力并选定配色 → 进入备用屏幕 → 开始交互。
+    // 之后任何一步失败，guard 都会复原终端。
     let mut cleanup = TerminalCleanup { kitty: false };
+    crossterm::terminal::enable_raw_mode()?;
+    // 探测在 crossterm 开始读取事件之前读完全部应答。
+    let replies = crate::probe::query();
+    crate::theme::select(crate::theme::choose(replies.background));
     let mut terminal = ratatui::try_init()?;
-    let kitty = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let kitty = replies.kitty_keyboard;
     install_cleanup_panic_hook(kitty);
     cleanup.kitty = kitty;
     enable_terminal_modes(&mut std::io::stdout(), kitty)?;

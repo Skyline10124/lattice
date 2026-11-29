@@ -677,49 +677,61 @@ fn begin_block(
 
 // The transcript is redrawn every frame; only per-block parsing state is rebuilt.
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-static CODE_THEME: LazyLock<Theme> = LazyLock::new(|| Theme {
-    settings: ThemeSettings {
-        foreground: Some(SyntaxColor {
-            r: 0xf5,
-            g: 0xf3,
-            b: 0xef,
-            a: 255,
-        }), // cream-2
-        ..ThemeSettings::default()
-    },
-    scopes: [
-        (
-            "string, string punctuation, string constant",
-            (0x68, 0xc6, 0xc6),
-        ), // cyan-6
-        (
-            "constant.numeric, constant.language, support.constant",
-            (0xc1, 0xa6, 0xe3),
-        ), // purple-6
-        // TypeScript also uses entity.name for calls and unspecialized type references;
-        // declarations have distinct suffixes (e.g. entity.name.type.alias.ts). Rust marks the
-        // implemented type in `impl Item` as entity.name.impl, though it is a reference.
-        (
-            "entity.name - meta.function-call - entity.name.type.ts - entity.name.impl",
-            (0xa2, 0xb0, 0xf2),
-        ), // iris-6
-        (
-            "comment, comment punctuation, comment constant",
-            (0xe4, 0xa6, 0x5f),
-        ), // amber-6
-        ("punctuation", (0xa0, 0x9a, 0x94)), // warm-gray-7
-    ]
-    .into_iter()
-    .map(|(scope, (r, g, b))| ThemeItem {
-        scope: scope.parse().expect("static code scope selector"),
-        style: StyleModifier {
-            foreground: Some(SyntaxColor { r, g, b, a: 255 }),
-            ..StyleModifier::default()
+// 高亮只给少数成分上色；未归类的代码用终端默认前景色。syntect 要求主题前景是具体颜色，
+// 以 alpha 为 0 的取值标记“默认前景”，转换为终端颜色时换成 `Color::Reset`。
+const DEFAULT_FOREGROUND: SyntaxColor = SyntaxColor {
+    r: 0,
+    g: 0,
+    b: 0,
+    a: 0,
+};
+static DARK_CODE_THEME: LazyLock<Theme> = LazyLock::new(|| code_theme(&crate::theme::DARK.code));
+static LIGHT_CODE_THEME: LazyLock<Theme> = LazyLock::new(|| code_theme(&crate::theme::LIGHT.code));
+
+fn current_code_theme() -> &'static Theme {
+    match crate::theme::current() {
+        crate::theme::Theme::Dark => &DARK_CODE_THEME,
+        crate::theme::Theme::Light => &LIGHT_CODE_THEME,
+    }
+}
+
+fn code_theme(colors: &crate::theme::CodeColors) -> Theme {
+    Theme {
+        settings: ThemeSettings {
+            foreground: Some(DEFAULT_FOREGROUND),
+            ..ThemeSettings::default()
         },
-    })
-    .collect(),
-    ..Theme::default()
-});
+        scopes: [
+            ("string, string punctuation, string constant", colors.string),
+            (
+                "constant.numeric, constant.language, support.constant",
+                colors.constant,
+            ),
+            // TypeScript also uses entity.name for calls and unspecialized type references;
+            // declarations have distinct suffixes (e.g. entity.name.type.alias.ts). Rust marks the
+            // implemented type in `impl Item` as entity.name.impl, though it is a reference.
+            (
+                "entity.name - meta.function-call - entity.name.type.ts - entity.name.impl",
+                colors.definition,
+            ),
+            (
+                "comment, comment punctuation, comment constant",
+                colors.comment,
+            ),
+            ("punctuation", colors.punctuation),
+        ]
+        .into_iter()
+        .map(|(scope, [r, g, b])| ThemeItem {
+            scope: scope.parse().expect("static code scope selector"),
+            style: StyleModifier {
+                foreground: Some(SyntaxColor { r, g, b, a: 255 }),
+                ..StyleModifier::default()
+            },
+        })
+        .collect(),
+        ..Theme::default()
+    }
+}
 
 fn code_block(
     language: &str,
@@ -751,7 +763,7 @@ fn code_block(
     } else {
         SYNTAXES
             .find_syntax_by_token(&language)
-            .map(|syntax| HighlightLines::new(syntax, &CODE_THEME))
+            .map(|syntax| HighlightLines::new(syntax, current_code_theme()))
     };
     for (source_index, source) in text.split_terminator('\n').enumerate() {
         let indent = source
@@ -822,12 +834,12 @@ fn code_spans(
             indent -= skip;
             let text = &text[skip..];
             let color = style.foreground;
-            (!text.is_empty()).then(|| {
-                Span::styled(
-                    text.to_owned(),
-                    Style::default().fg(Color::Rgb(color.r, color.g, color.b)),
-                )
-            })
+            let fg = if color == DEFAULT_FOREGROUND {
+                Color::Reset
+            } else {
+                Color::Rgb(color.r, color.g, color.b)
+            };
+            (!text.is_empty()).then(|| Span::styled(text.to_owned(), Style::default().fg(fg)))
         })
         .collect())
 }
