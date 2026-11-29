@@ -601,7 +601,10 @@ async fn terminal_result_wins_a_failed_write(callback: bool) {
             json!({"outcome":"signed_in","status":{"provider":"chatgpt","availability":{"status":"ready"}},"catalog":{"status":"refreshed","model_count":0}}),
         )
         .await;
-        drop(wire);
+        // 同进程其他测试启动的子进程在 exec 之前持有 wire 的 fd 副本，此时 drop 不会关闭 socket；
+        // shutdown 直接作用于 socket，界面随后的写入必然失败。
+        let wire = wire.into_std().unwrap();
+        wire.shutdown(std::net::Shutdown::Both).unwrap();
         release.add_permits(1);
     };
     let (code, ()) = bounded(async { tokio::join!(ui, backend) }).await;
