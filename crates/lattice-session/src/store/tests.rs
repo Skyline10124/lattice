@@ -27,6 +27,7 @@ mod session_settings;
 mod step_progress;
 mod transactions;
 mod turn_acceptance;
+mod upgrade;
 
 fn now() -> Timestamp {
     "2026-09-26T00:00:00Z".parse().unwrap()

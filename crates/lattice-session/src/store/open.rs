@@ -50,14 +50,14 @@ fn sync_creation_parent(parent: &Path) -> std::result::Result<(), lattice_store:
     fsync_dir(parent)
 }
 
-fn io(operation: &'static str, path: &Path, source: std::io::Error) -> StoreError {
+pub(super) fn io(operation: &'static str, path: &Path, source: std::io::Error) -> StoreError {
     StoreError::Io {
         operation,
         path: path.to_path_buf(),
         source,
     }
 }
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -95,7 +95,7 @@ pub fn detect_legacy_stores(layout: &StateLayout) -> Result<Vec<PathBuf>> {
     paths.sort();
     Ok(paths)
 }
-fn reject_legacy(layout: &StateLayout) -> Result<()> {
+pub(super) fn reject_legacy(layout: &StateLayout) -> Result<()> {
     let paths = detect_legacy_stores(layout)?;
     if paths.is_empty() {
         Ok(())
@@ -131,7 +131,7 @@ fn prepare_parent(path: &Path) -> Result<()> {
     fsync_dir(parent)?;
     Ok(())
 }
-fn canonical_layout(layout: &StateLayout) -> Result<StateLayout> {
+pub(super) fn canonical_layout(layout: &StateLayout) -> Result<StateLayout> {
     let root = layout.lattice_root();
     let actual = fs::canonicalize(root).map_err(|e| io("canonicalize state layout", root, e))?;
     if actual.file_name() != Some(std::ffi::OsStr::new("lattice")) {
@@ -144,17 +144,24 @@ fn canonical_layout(layout: &StateLayout) -> Result<StateLayout> {
     ))
 }
 
+pub(super) fn resolve_existing_store(layout: &StateLayout) -> Result<StateLayout> {
+    reject_legacy(layout)?;
+    let path = layout.lattice_root().join("lattice.redb");
+    let meta = metadata(&path)?.ok_or_else(|| StoreError::NotInitialized { path: path.clone() })?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(corrupt(
+            "layout",
+            "lattice.redb",
+            "库路径必须是普通非符号链接文件",
+        ));
+    }
+    canonical_layout(layout)
+}
+
 impl SessionStore {
     /// 严格打开既有库；只允许 redb 自身恢复，不初始化或修复领域记录。
     pub fn open(layout: &StateLayout) -> Result<Self> {
-        reject_legacy(layout)?;
-        let path = layout.lattice_root().join("lattice.redb");
-        let meta =
-            metadata(&path)?.ok_or_else(|| StoreError::NotInitialized { path: path.clone() })?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(corrupt("layout", "lattice.redb", "expected regular file"));
-        }
-        let layout = canonical_layout(layout)?;
+        let layout = resolve_existing_store(layout)?;
         let path = layout.lattice_root().join("lattice.redb");
         let db = redb::Database::open(&path)?;
         let read = db.begin_read()?;

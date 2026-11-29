@@ -1,0 +1,701 @@
+// Copyright 2026 Ast Rin
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+
+#[test]
+fn query_and_upgrade_handle_missing_legacy_busy_and_unmigratable_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StateLayout::in_state_root(dir.path());
+    assert_eq!(
+        query_store_format(&layout).unwrap(),
+        StoreFormatStatus::NotInitialized
+    );
+    assert!(matches!(
+        upgrade_store(&layout),
+        Err(UpgradeError::Store(StoreError::NotInitialized { .. }))
+    ));
+    assert!(
+        !layout.lattice_root().exists(),
+        "查询和升级不得创建状态目录"
+    );
+    let legacy = layout.projects_dir().join("p1/invocations.git");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(
+        layout.lattice_root().join("sessions.git"),
+        "旧式库".as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        matches!(query_store_format(&layout), Err(StoreError::LegacyStores { paths }) if paths.len() == 2)
+    );
+    assert!(
+        matches!(upgrade_store(&layout), Err(UpgradeError::Store(StoreError::LegacyStores { paths })) if paths.len() == 2)
+    );
+
+    let (_dir, layout, db) = store();
+    assert!(matches!(
+        query_store_format(&layout),
+        Err(StoreError::Database(
+            redb::DatabaseError::DatabaseAlreadyOpen
+        ))
+    ));
+    assert!(matches!(
+        upgrade_store(&layout),
+        Err(UpgradeError::Store(StoreError::Database(
+            redb::DatabaseError::DatabaseAlreadyOpen
+        )))
+    ));
+    drop(db);
+    for (version, reason) in [
+        (
+            10,
+            NoMigrationReason::BelowRetentionFloor { min_version: 11 },
+        ),
+        (VERSION + 1, NoMigrationReason::NewerThanSupported),
+    ] {
+        rewrite_meta(&layout, version);
+        let path = layout.lattice_root().join("lattice.redb");
+        let before = raw_records(&path);
+        let info = NoMigrationPathInfo {
+            found_version: version,
+            supported_version: VERSION,
+            reason,
+        };
+        assert_eq!(
+            query_store_format(&layout).unwrap(),
+            StoreFormatStatus::NoMigrationPath(info)
+        );
+        assert!(
+            matches!(upgrade_store(&layout), Err(UpgradeError::NoMigrationPath { info: found, .. }) if found == info)
+        );
+        assert_eq!(
+            raw_records(&path),
+            before,
+            "无转换链时库的记录与格式版本不变"
+        );
+        assert!(
+            !layout
+                .lattice_root()
+                .join(format!("lattice.redb.v{version}.bak"))
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn current_version_query_and_idempotent_upgrade() {
+    let (_dir, layout, db) = store();
+    drop(db);
+    let path = layout.lattice_root().join("lattice.redb");
+    let before = raw_records(&path);
+    let old_backup = layout.lattice_root().join("lattice.redb.v10.bak");
+    fs::write(&old_backup, "保留副本".as_bytes()).unwrap();
+    assert_eq!(
+        query_store_format(&layout).unwrap(),
+        StoreFormatStatus::Current { version: VERSION }
+    );
+    assert_eq!(
+        upgrade_store(&layout).unwrap(),
+        UpgradeOutcome::AlreadyCurrent { version: VERSION }
+    );
+    assert_eq!(
+        raw_records(&path),
+        before,
+        "已是当前格式时库的记录与格式版本不变"
+    );
+    assert_eq!(fs::read(old_backup).unwrap(), "保留副本".as_bytes());
+    assert!(
+        !layout
+            .lattice_root()
+            .join(format!("lattice.redb.v{VERSION}.bak"))
+            .exists()
+    );
+}
+
+fn rewrite_meta(layout: &StateLayout, version: u32) {
+    let db = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
+    let tx = db.begin_write().unwrap();
+    {
+        let mut meta = tx.open_table(META).unwrap();
+        for (key, value) in [
+            ("store_kind", json!("lattice-session")),
+            ("store_format_version", json!(version)),
+        ] {
+            let mut bytes = version.to_be_bytes().to_vec();
+            bytes.extend(canonical(&value).unwrap());
+            meta.insert(key, bytes.as_slice()).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+use super::super::migrations::{JsonStoreSnapshot, VersionStep, VersionTransition};
+use super::super::upgrade::{query_store_format_with_registry, upgrade_store_with_registry};
+use redb::ReadableDatabase;
+use std::collections::BTreeMap;
+
+const OLD: u32 = VERSION - 2;
+const MID: u32 = VERSION - 1;
+const CHAIN: &[VersionStep] = &[
+    VersionStep {
+        from: OLD,
+        to: MID,
+        transition: VersionTransition::Migrate(first_step),
+    },
+    VersionStep {
+        from: MID,
+        to: VERSION,
+        transition: VersionTransition::Migrate(last_step),
+    },
+];
+
+fn each_json(snapshot: &mut JsonStoreSnapshot, mut edit: impl FnMut(&mut Value)) {
+    for value in snapshot
+        .sessions
+        .values_mut()
+        .chain(snapshot.session_settings.values_mut())
+        .chain(snapshot.nodes.values_mut())
+        .chain(snapshot.configs.values_mut())
+        .chain(snapshot.turn_index.values_mut())
+        .chain(snapshot.invocation_index.values_mut())
+    {
+        edit(value);
+    }
+}
+
+fn first_step(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+    each_json(snapshot, |value| {
+        *value = json!({"stage": value["legacy"].take()})
+    });
+    Ok(())
+}
+
+fn last_step(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+    each_json(snapshot, |value| *value = value["stage"].take());
+    Ok(())
+}
+
+fn fail_step(_: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+    Err("测试第二步转换失败".into())
+}
+
+fn invalid_step(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+    last_step(snapshot)?;
+    snapshot.turn_index.clear();
+    Ok(())
+}
+
+fn query(layout: &StateLayout, chain: &[VersionStep]) -> StoreFormatStatus {
+    query_store_format_with_registry(layout, OLD, chain).unwrap()
+}
+
+fn upgrade(
+    layout: &StateLayout,
+    chain: &[VersionStep],
+) -> std::result::Result<UpgradeOutcome, UpgradeError> {
+    upgrade_store_with_registry(layout, OLD, chain)
+}
+
+fn backup(layout: &StateLayout, version: u32) -> PathBuf {
+    layout
+        .lattice_root()
+        .join(format!("lattice.redb.v{version}.bak"))
+}
+
+fn assert_no_temp(layout: &StateLayout) {
+    assert!(
+        !layout
+            .lattice_root()
+            .join(format!(".lattice.redb.v{OLD}.bak.tmp"))
+            .exists(),
+        "不得残留本次临时副本"
+    );
+}
+
+struct Expected {
+    records: Records,
+    turn: TurnDetail,
+    blobs: Vec<Vec<u8>>,
+}
+
+fn fixture() -> (tempfile::TempDir, StateLayout, Expected) {
+    let (dir, layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    let mut input = accept(sid(1), tid(1));
+    let blobs = vec![
+        b"\x89PNG\r\n\x1a\nimage-png".to_vec(),
+        b"\xff\xd8\xff\xe0image-jpeg".to_vec(),
+    ];
+    input.inputs = vec![(
+        channel("ipc"),
+        TurnInput::new(vec![
+            TurnInputPart::Text {
+                text: "带图的旧会话".into(),
+            },
+            TurnInputPart::Image {
+                bytes: blobs[0].clone(),
+            },
+            TurnInputPart::Image {
+                bytes: blobs[1].clone(),
+            },
+        ])
+        .unwrap(),
+    )];
+    accept_prepared(&db, &lock, input).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    let calls = db
+        .register_calls(&lock, reply(key(tid(1), 0, 0), 1), &[iid(1)], now())
+        .unwrap();
+    finish(&db, &lock, &calls.bindings[0], ok_reply());
+    db.close_step(
+        &lock,
+        CloseStep::Continue {
+            key: step(tid(1), 0),
+        },
+        now(),
+    )
+    .unwrap();
+    db.start_request(&lock, key(tid(1), 1, 0), origin(), now())
+        .unwrap();
+    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 1, 0), 0)), now())
+        .unwrap();
+    db.apply_context_op(
+        &lock,
+        ApplyContextOp::new(
+            sid(1),
+            project(1),
+            ContextOp::new(
+                channel("cli"),
+                vec![ContextEdit::strip_reasoning(NodeId(2))],
+            )
+            .unwrap(),
+            now(),
+        ),
+    )
+    .unwrap();
+    db.rewind(&lock, NodeId(1), &project(1), now()).unwrap();
+    db.feed_input(
+        &lock,
+        FeedInput {
+            session_id: sid(1),
+            project_path: project(1),
+            channel: channel("cli"),
+            input: TurnInput::text("另一条分支".into()).unwrap(),
+            accepted_at: now(),
+            expected_position: None,
+        },
+    )
+    .unwrap();
+    let second = db.try_lock_session(sid(2)).unwrap();
+    db.create_session(
+        &second,
+        project(2),
+        SessionSettings::for_test(&config()),
+        now(),
+    )
+    .unwrap();
+    let expected = Expected {
+        records: records(&db),
+        turn: detail(&db),
+        blobs,
+    };
+    drop(second);
+    drop(lock);
+    drop(db);
+    downgrade(&layout);
+    (dir, layout, expected)
+}
+
+fn assert_current_data(layout: &StateLayout, expected: &Expected) {
+    let db = SessionStore::open(layout).expect("升级后严格打开必须通过");
+    let read = db.begin_read().unwrap();
+    assert_eq!(
+        read.list(None, 100).unwrap().items.len(),
+        expected.records.sessions.len()
+    );
+    for (id, session) in &expected.records.sessions {
+        assert_eq!(read.session(*id).unwrap(), *session);
+        assert_eq!(
+            read.session_settings(*id).unwrap(),
+            expected.records.session_settings[id]
+        );
+    }
+    for ((session_id, node), value) in &expected.records.nodes {
+        assert_eq!(
+            read.node(NodeRef {
+                session_id: *session_id,
+                node: *node
+            })
+            .unwrap(),
+            *value
+        );
+    }
+    for (digest, value) in &expected.records.configs {
+        assert_eq!(read.stored_config(digest).unwrap(), *value);
+    }
+    for (turn, node) in &expected.records.turn_index {
+        assert_eq!(read.turn_node(*turn).unwrap(), Some(*node));
+    }
+    assert_eq!(read.turn_detail(sid(1), tid(1)).unwrap(), expected.turn);
+    assert_eq!(
+        load_read(&read.tx).unwrap().index,
+        expected.records.index,
+        "调用索引必须保留"
+    );
+    for bytes in &expected.blobs {
+        let image = lattice_conversation::ImageRef::from_bytes(bytes).unwrap();
+        assert_eq!(
+            read.with_blob(&image.sha256, |raw| raw.to_vec()).unwrap(),
+            *bytes
+        );
+    }
+}
+
+fn downgrade(layout: &StateLayout) {
+    let db = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
+    let tx = db.begin_write().unwrap();
+    macro_rules! rewrite {
+        ($def:expr, $key:ident, $json:expr) => {{
+            let mut table = tx.open_table($def).unwrap();
+            let entries: Vec<_> = table.iter().unwrap().map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value().to_owned(), value.value().to_vec())
+            }).collect();
+            for (key, value) in entries {
+                let mut bytes = OLD.to_be_bytes().to_vec();
+                if $json {
+                    let value: Value = serde_json::from_slice(&value[4..]).unwrap();
+                    bytes.extend(canonical(&json!({"legacy": value, "obsolete": true})).unwrap());
+                } else {
+                    bytes.extend_from_slice(&value[4..]);
+                }
+                table.insert(key.$key(), bytes.as_slice()).unwrap();
+            }
+        }};
+    }
+    for def in [SESSIONS, SESSION_SETTINGS, CONFIGS, TURN_INDEX, INDEX] {
+        rewrite!(def, as_str, true);
+    }
+    rewrite!(NODES, as_slice, true);
+    rewrite!(BLOBS, as_str, false);
+    {
+        let mut meta = tx.open_table(META).unwrap();
+        for (key, value) in [
+            ("store_kind", json!("lattice-session")),
+            ("store_format_version", json!(OLD)),
+        ] {
+            let mut bytes = OLD.to_be_bytes().to_vec();
+            bytes.extend(canonical(&value).unwrap());
+            meta.insert(key, bytes.as_slice()).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+// 失败回滚比较全部原始记录，不受 redb 打开/关闭时自身页变化影响。
+type RawTable = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn raw_records(path: &std::path::Path) -> BTreeMap<String, RawTable> {
+    let db = redb::ReadOnlyDatabase::open(path).unwrap();
+    let tx = db.begin_read().unwrap();
+    let mut out = BTreeMap::new();
+    for def in [
+        META,
+        SESSIONS,
+        SESSION_SETTINGS,
+        CONFIGS,
+        TURN_INDEX,
+        INDEX,
+        BLOBS,
+    ] {
+        if let Ok(table) = tx.open_table(def) {
+            out.insert(
+                redb::TableHandle::name(&def).to_owned(),
+                table
+                    .iter()
+                    .unwrap()
+                    .map(|entry| {
+                        let (key, value) = entry.unwrap();
+                        (key.value().as_bytes().to_vec(), value.value().to_vec())
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let table = tx.open_table(NODES).unwrap();
+    out.insert(
+        "nodes".into(),
+        table
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value().to_vec(), value.value().to_vec())
+            })
+            .collect(),
+    );
+    out
+}
+
+#[test]
+fn unclean_shutdown_store_recovers_on_query_and_upgrades() {
+    let (_dir, layout, expected) = fixture();
+    let path = layout.lattice_root().join("lattice.redb");
+    let before = raw_records(&path);
+    // 打开后无并发写者，复制尚未执行关闭协议的持久文件，模拟进程退出时留下的状态。
+    let db = redb::Database::open(&path).unwrap();
+    let dirty = fs::read(&path).unwrap();
+    drop(db);
+    fs::write(&path, dirty).unwrap();
+    assert!(
+        matches!(
+            redb::ReadOnlyDatabase::open(&path),
+            Err(redb::DatabaseError::RepairAborted)
+        ),
+        "夹具必须实际触发只读打开拒绝恢复"
+    );
+    assert!(matches!(
+        query(&layout, CHAIN),
+        StoreFormatStatus::UpgradeAvailable(_)
+    ));
+    assert_eq!(raw_records(&path), before, "恢复不能改变已提交记录");
+    assert!(matches!(
+        upgrade(&layout, CHAIN).unwrap(),
+        UpgradeOutcome::Upgraded(_)
+    ));
+    assert_current_data(&layout, &expected);
+}
+
+#[test]
+fn multi_step_synthetic_upgrade_preserves_all_tables_blobs_and_cleans_older_backups() {
+    let (_dir, layout, expected) = fixture();
+    let path = layout.lattice_root().join("lattice.redb");
+    let before = fs::read(&path).unwrap();
+    let old_records = raw_records(&path);
+    let old_backup = backup(&layout, OLD - 1);
+    fs::write(&old_backup, b"old").unwrap();
+    let distractions = [
+        "lattice.redb.bak",
+        "lattice.redb.v010.bak",
+        "lattice.redb.v10.bak.keep",
+        "other.redb.v10.bak",
+    ];
+    for name in distractions {
+        fs::write(layout.lattice_root().join(name), b"keep").unwrap();
+    }
+    assert_eq!(
+        query(&layout, CHAIN),
+        StoreFormatStatus::UpgradeAvailable(UpgradePlan {
+            from_version: OLD,
+            to_version: VERSION,
+            backup_path: backup(&layout, OLD),
+            old_backups: vec![old_backup.clone()],
+        })
+    );
+    assert_eq!(
+        raw_records(&path),
+        old_records,
+        "查询时库的记录与格式版本不变"
+    );
+    assert_eq!(
+        upgrade(&layout, CHAIN).unwrap(),
+        UpgradeOutcome::Upgraded(UpgradeReport {
+            from_version: OLD,
+            to_version: VERSION,
+            backup_path: backup(&layout, OLD),
+            removed_old_backups: vec![old_backup.clone()],
+            cleanup_warnings: vec![],
+        })
+    );
+    assert_current_data(&layout, &expected);
+    assert_eq!(fs::read(backup(&layout, OLD)).unwrap(), before);
+    assert_eq!(raw_records(&backup(&layout, OLD)), old_records);
+    for (_, bytes) in &raw_records(&path)["blobs"] {
+        assert_eq!(&bytes[..4], &VERSION.to_be_bytes());
+        assert!(expected.blobs.iter().any(|raw| raw == &bytes[4..]));
+    }
+    assert!(!old_backup.exists());
+    for name in distractions {
+        assert_eq!(fs::read(layout.lattice_root().join(name)).unwrap(), b"keep");
+    }
+    assert_no_temp(&layout);
+    assert_eq!(
+        upgrade(&layout, CHAIN).unwrap(),
+        UpgradeOutcome::AlreadyCurrent { version: VERSION }
+    );
+}
+
+#[test]
+fn before_commit_failures_leave_store_and_backups_intact() {
+    for case in 0..3 {
+        let (_dir, layout, _expected) = fixture();
+        let path = layout.lattice_root().join("lattice.redb");
+        let old_backup = backup(&layout, OLD - 1);
+        fs::write(&old_backup, b"keep").unwrap();
+        let mut chain = CHAIN.to_vec();
+        let (stage, failed_version) = match case {
+            0 => {
+                chain[1].transition = VersionTransition::Migrate(fail_step);
+                (UpgradeFailureStage::Transform, VERSION)
+            }
+            1 => {
+                chain[1].transition = VersionTransition::Migrate(invalid_step);
+                (UpgradeFailureStage::Validate, VERSION)
+            }
+            _ => {
+                let db = redb::Database::open(&path).unwrap();
+                let tx = db.begin_write().unwrap();
+                tx.delete_table(CONFIGS).unwrap();
+                tx.commit().unwrap();
+                (UpgradeFailureStage::PrepareTransaction, OLD)
+            }
+        };
+        let before = raw_records(&path);
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            matches!(upgrade(&layout, &chain), Err(UpgradeError::BeforeCommit { stage: actual, failed_version: version, backup_path, .. })
+            if actual == stage && version == failed_version && backup_path == (case != 2).then(|| backup(&layout, OLD))),
+            "失败阶段、版本与副本发布状态必须准确"
+        );
+        assert_eq!(
+            raw_records(&path),
+            before,
+            "提交前失败必须保留全部原始记录和版本"
+        );
+        assert_eq!(fs::read(old_backup).unwrap(), b"keep");
+        if case != 2 {
+            assert_eq!(fs::read(backup(&layout, OLD)).unwrap(), bytes);
+        } else {
+            assert!(!backup(&layout, OLD).exists());
+        }
+        assert_no_temp(&layout);
+    }
+}
+
+#[test]
+fn hard_cut_on_chain_refuses_without_backup_or_file_mutation() {
+    for index in 0..2 {
+        let (_dir, layout, _expected) = fixture();
+        let path = layout.lattice_root().join("lattice.redb");
+        let before = raw_records(&path);
+        let old_backup = backup(&layout, OLD - 1);
+        fs::write(&old_backup, b"keep").unwrap();
+        let mut chain = CHAIN.to_vec();
+        chain[index].transition = VersionTransition::HardCut {
+            reason: "测试不可逆结构变化",
+        };
+        let info = HardCutInfo {
+            from_version: OLD,
+            to_version: VERSION,
+            cut_version: chain[index].to,
+            reason: "测试不可逆结构变化",
+        };
+        assert_eq!(
+            query(&layout, &chain),
+            StoreFormatStatus::HardCut(info.clone())
+        );
+        assert!(
+            matches!(upgrade(&layout, &chain), Err(UpgradeError::HardCut { info: actual, .. }) if actual == info)
+        );
+        assert_eq!(
+            raw_records(&path),
+            before,
+            "链上有硬切时库的记录与格式版本不变"
+        );
+        assert_eq!(fs::read(old_backup).unwrap(), b"keep");
+        assert!(!backup(&layout, OLD).exists());
+        assert_no_temp(&layout);
+    }
+}
+
+#[test]
+fn backup_atomic_replacement_and_nonfatal_old_backup_cleanup_failure() {
+    for point in [
+        FaultPoint::UpgradeBackupWrite,
+        FaultPoint::UpgradeOldBackupRemove,
+    ] {
+        let (_dir, layout, expected) = fixture();
+        let path = layout.lattice_root().join("lattice.redb");
+        let before = fs::read(&path).unwrap();
+        let old_records = raw_records(&path);
+        let target = backup(&layout, OLD);
+        let old_backup = backup(&layout, OLD - 1);
+        fs::write(&target, b"previous").unwrap();
+        fs::write(&old_backup, b"older").unwrap();
+        let outcome = with_fault(point, || upgrade(&layout, CHAIN));
+        if point == FaultPoint::UpgradeBackupWrite {
+            assert!(matches!(
+                outcome,
+                Err(UpgradeError::BeforeCommit {
+                    stage: UpgradeFailureStage::Backup,
+                    backup_path: None,
+                    ..
+                })
+            ));
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
+            assert_eq!(
+                raw_records(&path),
+                old_records,
+                "备份写入失败时库的记录与格式版本不变"
+            );
+            assert_eq!(fs::read(&old_backup).unwrap(), b"older");
+            assert_no_temp(&layout);
+            assert!(matches!(
+                upgrade(&layout, CHAIN).unwrap(),
+                UpgradeOutcome::Upgraded(_)
+            ));
+        } else {
+            let UpgradeOutcome::Upgraded(report) = outcome.unwrap() else {
+                panic!("清理失败仍应报告升级成功")
+            };
+            assert!(report.removed_old_backups.is_empty());
+            assert_eq!(report.cleanup_warnings.len(), 1);
+            assert_eq!(report.cleanup_warnings[0].path, old_backup);
+            assert_eq!(fs::read(&old_backup).unwrap(), b"older");
+        }
+        assert_eq!(fs::read(target).unwrap(), before);
+        assert_no_temp(&layout);
+        assert_current_data(&layout, &expected);
+    }
+}
+
+#[test]
+fn commit_error_returns_uncertain_releases_db_and_preserves_all_backups() {
+    for point in [
+        FaultPoint::Poisoned,
+        FaultPoint::UnknownBefore,
+        FaultPoint::UnknownAfter,
+    ] {
+        let (_dir, layout, expected) = fixture();
+        let path = layout.lattice_root().join("lattice.redb");
+        let before = raw_records(&path);
+        let bytes = fs::read(&path).unwrap();
+        let old_backup = backup(&layout, OLD - 1);
+        fs::write(&old_backup, b"keep").unwrap();
+        let kind = if point == FaultPoint::Poisoned {
+            CommitFailureKind::TransactionPoisoned
+        } else {
+            CommitFailureKind::OutcomeUnknown
+        };
+        assert!(
+            matches!(with_fault(point, || upgrade(&layout, CHAIN)), Err(UpgradeError::CommitUncertain { kind: actual, backup_path, .. }) if actual == kind && backup_path == backup(&layout, OLD))
+        );
+        assert_eq!(fs::read(backup(&layout, OLD)).unwrap(), bytes);
+        assert_eq!(fs::read(old_backup).unwrap(), b"keep");
+        if point == FaultPoint::UnknownAfter {
+            assert_eq!(
+                query(&layout, CHAIN),
+                StoreFormatStatus::Current { version: VERSION }
+            );
+            assert_current_data(&layout, &expected);
+        } else {
+            assert!(matches!(
+                query(&layout, CHAIN),
+                StoreFormatStatus::UpgradeAvailable(_)
+            ));
+            assert_eq!(raw_records(&path), before);
+        }
+    }
+}

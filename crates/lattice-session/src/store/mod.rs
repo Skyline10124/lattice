@@ -11,10 +11,12 @@ mod config;
 mod hex_digest;
 mod input;
 mod local;
+mod migrations;
 mod open;
 mod read;
 mod settings;
 mod types;
+mod upgrade;
 mod validate;
 mod write;
 pub use binding::{BindingIdentity, InvocationBinding};
@@ -32,6 +34,11 @@ pub use open::with_test_creation_sync_probe;
 pub use settings::*;
 use std::{path::PathBuf, sync::Mutex};
 pub use types::*;
+pub use upgrade::{
+    BackupCleanupFailure, HardCutInfo, NoMigrationPathInfo, NoMigrationReason, StoreFormatStatus,
+    UpgradeError, UpgradeFailureStage, UpgradeOutcome, UpgradePlan, UpgradeReport,
+    query_store_format, upgrade_store,
+};
 
 /// 当前编译进本二进制所支持的会话库格式版本号。
 pub const fn current_format_version() -> u32 {
@@ -160,13 +167,47 @@ fn next_sequence(value: u64, kind: &'static str) -> Result<u64> {
         .checked_add(1)
         .ok_or(StoreError::SequenceExhausted { kind })
 }
-fn commit_error(source: redb::CommitError) -> StoreError {
-    let kind = if matches!(source, redb::CommitError::TransactionPoisoned) {
+fn commit_failure_kind(source: &redb::CommitError) -> CommitFailureKind {
+    if matches!(source, redb::CommitError::TransactionPoisoned) {
         CommitFailureKind::TransactionPoisoned
     } else {
         CommitFailureKind::OutcomeUnknown
-    };
+    }
+}
+fn commit_error(source: redb::CommitError) -> StoreError {
+    let kind = commit_failure_kind(&source);
     StoreError::CommitFailed { kind, source }
+}
+
+fn commit_transaction(tx: redb::WriteTransaction) -> std::result::Result<(), redb::CommitError> {
+    #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
+    let injected = if hit(FaultPoint::Poisoned) {
+        Some(redb::CommitError::TransactionPoisoned)
+    } else if hit(FaultPoint::UnknownBefore) {
+        Some(redb::CommitError::Storage(redb::StorageError::Io(
+            injected_io(),
+        )))
+    } else {
+        None
+    };
+    #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
+    let committed = if let Some(error) = injected {
+        drop(tx);
+        Err(error)
+    } else {
+        tx.commit()
+    };
+    #[cfg(not(any(test, feature = "test-utils", feature = "test-crash-barriers")))]
+    let committed = tx.commit();
+    #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
+    let committed = if committed.is_ok() && hit(FaultPoint::UnknownAfter) {
+        Err(redb::CommitError::Storage(redb::StorageError::Io(
+            injected_io(),
+        )))
+    } else {
+        committed
+    };
+    committed
 }
 
 #[cfg(any(test, feature = "test-utils", feature = "test-crash-barriers"))]
@@ -182,6 +223,10 @@ enum FaultPoint {
     AfterRename,
     #[cfg(test)]
     Cleanup,
+    #[cfg(test)]
+    UpgradeBackupWrite,
+    #[cfg(test)]
+    UpgradeOldBackupRemove,
     Poisoned,
     UnknownBefore,
     UnknownAfter,
