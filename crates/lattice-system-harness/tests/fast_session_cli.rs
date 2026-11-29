@@ -567,8 +567,8 @@ fn configuration_rejection_reasons_are_safe_and_precede_provider_dispatch() {
                             "{case}：终端帧包含未脱敏的凭据"
                         );
                     }
-                    // 关闭错误消息后编辑归还的输入，避免把提交记录误认为输入仍在。
-                    tui.send_keys(b" -preserved").unwrap();
+                    // 直接输入会先关闭错误消息再接在归还的输入后，避免把提交记录误认为输入仍在。
+                    tui.send_keys(b"-preserved").unwrap();
                     tui.wait_for(budget.cap_timeout(spec.step_timeout()), |text| {
                         text.contains("preserved")
                     })
