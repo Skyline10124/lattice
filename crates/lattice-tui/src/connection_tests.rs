@@ -348,14 +348,8 @@ fn own_submission_stays_busy_until_its_head_is_confirmed() {
     app.input.set_text("next");
     assert!(app.submit().is_none(), "运行中 Enter 不能提交");
     assert_eq!(app.input.text(), "next", "运行中阻止提交应保留输入");
-    assert_eq!(
-        app.dock.message().map(|s| (&s.level, s.text.as_str())),
-        Some((
-            &NoticeLevel::Warn,
-            "当前有一轮正在执行，请等本轮结束后再提交"
-        ))
-    );
-    app.dock.release();
+    assert_eq!(app.dock.message(), None, "挡下提交不弹出 Dock 消息");
+    assert_eq!(app.submit_blocked, Some(crate::app::SubmitBlock::Running));
     app.apply_submission(receipt(b, accepted_at(b, &[3], 4)));
     let busy = |app: &mut App, when: &str| {
         assert_eq!(app.phase, TurnPhase::Streaming, "{when}");
@@ -642,7 +636,7 @@ fn older_turns_failure_warns_and_requeries_on_the_next_top() {
     assert_eq!(warn.level, NoticeLevel::Warn);
     assert!(warn.text.contains("history read failed"), "{}", warn.text);
     assert_eq!(app.older_request, None, "失败后不自动重查");
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     app.apply_action(KeyAction::ScrollPageUp);
     assert_eq!(app.older_request, Some(request), "下次翻到顶部时重新查询");
 }
@@ -791,7 +785,7 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
         !transcript(&app).contains("fresh retry"),
         "再推同一条目不重复"
     );
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert!(
         row(&app, "info retry") < row(&app, "fresh retry"),
         "释放后回到条目中的原位"
@@ -809,7 +803,7 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
         docked(&app)
     );
     assert!(!transcript(&app).contains(&format!("turn {b} 失败")));
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert!(row(&app, "second answer") < row(&app, &format!("turn {b} 失败")));
     // 暂驻的提示不随条目丢弃而消失；释放后所属条目已不在，不再出现。
     let c = turn(3);
@@ -825,7 +819,7 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
     assert!(docked(&app).contains("dropped retry"));
     open_view(&mut app, head(2, Some(a), false), turns(1..=1));
     assert!(docked(&app).contains("dropped retry"));
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert!(!transcript(&app).contains("dropped retry"));
 }
 
@@ -903,7 +897,7 @@ fn parked_message_reloaded_with_a_new_path_is_not_shown_twice() {
         "{}",
         transcript(&app)
     );
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert_eq!(transcript(&app).matches("parked retry").count(), 1);
     // 结局按 TurnId：暂驻时重连，新视图再给出同一轮的结局也不重复显示。
     let stopped = || step(2, t, 0).text("answer").stopped("failed").entry();
@@ -918,7 +912,7 @@ fn parked_message_reloaded_with_a_new_path_is_not_shown_twice() {
     );
     assert!(docked(&app).contains(&closing));
     assert!(!transcript(&app).contains(&closing), "{}", transcript(&app));
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert_eq!(transcript(&app).matches(&closing).count(), 1);
 }
 
@@ -961,7 +955,7 @@ fn ownerless_head_ends_the_turn_and_warns_once_per_view() {
     );
     app.apply_view(LocalUpdate::Head(head(2, Some(t), false)));
     app.apply_view(entry_update(entries().pop().unwrap()));
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert_eq!(transcript(&app).matches("执行者已经消失").count(), 1);
     open_view(&mut app, head(2, Some(t), false), entries());
     assert!(
@@ -1038,7 +1032,7 @@ fn head_diagnostic_is_one_error() {
     let error = app.dock.message().unwrap();
     assert_eq!(error.level, NoticeLevel::Error);
     assert!(error.text.contains("commit failed"));
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert_eq!(transcript(&app).matches("commit failed").count(), 1);
 }
 
@@ -1493,7 +1487,7 @@ fn closed_reopened_and_retargeted_panels_ignore_late_success_and_failure() {
         Err(local_error(LocalErrorKind::Transport, "current failure")),
     );
     assert!(docked(&app).contains("current failure"));
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert!(app.dock.shows_input());
 }
 

@@ -418,8 +418,7 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
             "record_usage"
         );
         let middle = detail["steps"][0]["node"].as_u64().unwrap().to_string();
-        // 释放重试的 `Warn`，再正常退出；后台也停止，重开只能读取已保存计量。
-        tui.send_keys(b" ").unwrap();
+        // 直接输入 `/quit` 会先关闭重试的 `Warn` 再照常输入，然后正常退出；后台也停止，重开只能读取已保存计量。
         tui.send_line("/quit").unwrap();
         tui.wait_for_exit(step()).unwrap();
         evidence.record_pty(tui.output());
@@ -1101,12 +1100,12 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         wait_pty_frame(&mut tui, step(), |text| {
             text.contains("WARN") && !text.contains("MODEL")
         });
-        tui.send_keys(b"ignored\r").unwrap();
-        tui.send_keys(b" ").unwrap();
-        let restored = wait_pty_frame(&mut tui, step(), |text| {
+        // WARN 压在面板上时 Enter 被忽略，不会选定候选；Esc 关闭消息后面板原样露出。
+        tui.send_keys(b"\r").unwrap();
+        tui.send_keys(b"\x1b").unwrap();
+        wait_pty_frame(&mut tui, step(), |text| {
             text.contains("MODEL") && text.matches("local/preview").count() == 2
         });
-        assert!(!restored.contains("ignored"));
         // 一轮执行中用 `/model` 选定新模型：屏幕上出现 `Warn` 说明执行中不能修改设置，会话头不变。
         tui.send_keys(b"\r").unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
@@ -1116,7 +1115,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         });
         let busy_head = support::ipc(&world, step(), json!({"operation":"head","session_id":sid}));
         assert_eq!(busy_head, head);
-        tui.send_keys(b" ").unwrap();
+        tui.send_keys(b"\x1b").unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
             !text.contains("WARN") && text.contains("gpt-6-luna") && text.contains("off")
         });

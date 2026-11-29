@@ -93,17 +93,6 @@ pub(crate) fn recovered_status(turn_id: TurnId) -> Status {
     status(NoticeLevel::Info, recovered_notice(turn_id))
 }
 
-pub(crate) fn submit_busy_status() -> Status {
-    status(
-        NoticeLevel::Warn,
-        "当前有一轮正在执行，请等本轮结束后再提交".into(),
-    )
-}
-
-pub(crate) fn submit_configuring_status() -> Status {
-    status(NoticeLevel::Warn, "正在修改会话设置，请稍后再提交".into())
-}
-
 /// 确定未被接受的提交，原输入留在哪里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeptInput {

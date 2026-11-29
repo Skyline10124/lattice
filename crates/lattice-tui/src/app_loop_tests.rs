@@ -14,7 +14,7 @@ use tokio::sync::{oneshot, watch};
 
 fn release_dock(app: &mut App) {
     assert!(app.dock.message_id().is_some(), "Dock 应有暂驻消息");
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert!(app.dock.shows_input());
 }
 
@@ -117,6 +117,168 @@ fn save_comment(app: &mut App, text: &str) {
     assert!(app.drafts.is_editing());
     app.apply_action(KeyAction::Paste(text.into()));
     app.apply_action(KeyAction::Submit);
+}
+
+/// 绘制一整帧，返回屏幕文字；最后一行是 statusline。
+fn draw_screen(app: &mut App) -> String {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+        app.term_width,
+        app.term_height,
+    ))
+    .unwrap();
+    terminal
+        .draw(|frame| crate::view::draw(frame, app))
+        .unwrap();
+    buffer_text(terminal.backend().buffer())
+}
+
+fn statusline_of(screen: &str) -> &str {
+    screen.lines().last().unwrap_or_default()
+}
+
+#[test]
+fn browse_hint_tells_what_the_cursor_position_allows() {
+    let mut h = comment_app();
+    let app = &mut h.app;
+    comment_browse(app, "comment target");
+    let screen = draw_screen(app);
+    assert!(statusline_of(&screen).contains("Enter 评论"), "{screen}");
+
+    save_comment(app, "saved note");
+    comment_browse(app, "saved note");
+    let screen = draw_screen(app);
+    assert!(
+        statusline_of(&screen).contains("Enter 编辑 · Delete 删除"),
+        "{screen}"
+    );
+
+    comment_browse(app, "── USER");
+    let screen = draw_screen(app);
+    assert!(statusline_of(&screen).contains("此处不可评论"), "{screen}");
+
+    // 编辑评论时由编辑器自己的标签说明按键；回到输入区后不显示。
+    comment_browse(app, "saved note");
+    app.apply_action(KeyAction::Submit);
+    assert!(app.drafts.is_editing());
+    let screen = draw_screen(app);
+    let hints = ["Enter 评论", "Enter 编辑", "不可评论"];
+    assert!(
+        hints
+            .iter()
+            .all(|hint| !statusline_of(&screen).contains(hint)),
+        "{screen}"
+    );
+    app.apply_action(KeyAction::Clear);
+    app.focus = Focus::Dock;
+    let screen = draw_screen(app);
+    assert!(
+        hints
+            .iter()
+            .all(|hint| !statusline_of(&screen).contains(hint)),
+        "{screen}"
+    );
+}
+
+/// 浏览对话记录时 Esc 先关闭暂驻消息、焦点不动，再按一次才回到输入区；Space 被忽略。
+#[test]
+fn esc_in_browse_closes_the_message_before_leaving() {
+    let mut h = comment_app();
+    let app = &mut h.app;
+    comment_browse(app, "comment target");
+    app.push_status(status(NoticeLevel::Warn, "careful"));
+    let screen = draw_screen(app);
+    let title = screen
+        .lines()
+        .find(|line| line.starts_with("── WARN"))
+        .unwrap_or_default();
+    assert!(title.contains("Esc 关闭"), "{screen}");
+    app.apply_action(KeyAction::Insert(' '));
+    assert!(app.dock.message_id().is_some(), "浏览时 Space 不关闭消息");
+    app.apply_action(KeyAction::Clear);
+    assert!(app.dock.message_id().is_none());
+    assert!(matches!(app.focus, Focus::Transcript(_)));
+    app.apply_action(KeyAction::Clear);
+    assert_eq!(app.focus, Focus::Dock);
+}
+
+#[test]
+fn quit_with_unsent_comments_needs_a_second_request() {
+    let mut h = comment_app();
+    let app = &mut h.app;
+    save_comment(app, "unsent note");
+    app.focus = Focus::Dock;
+    app.input.set_text("/quit");
+    app.apply_action(KeyAction::Submit);
+    assert!(!app.should_quit, "有未发送的评论时第一次 /quit 不退出");
+    // 提示写在输入区标题线右端，不与 statusline 字段争宽度。
+    let screen = draw_screen(app);
+    let title = screen
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("── USER"))
+        .unwrap_or_default();
+    assert!(
+        title.contains("还有 1 条评论未发送，再次执行退出"),
+        "{screen}"
+    );
+    app.apply_action(KeyAction::Quit);
+    assert!(app.should_quit, "两秒内再次执行（Ctrl+D）即退出");
+
+    // 窗口过期后重新计时。
+    app.should_quit = false;
+    app.last_quit = Some(Instant::now() - CTRL_C_WINDOW - Duration::from_millis(1));
+    app.input.set_text("/quit");
+    app.apply_action(KeyAction::Submit);
+    assert!(!app.should_quit, "过期后的 /quit 重新要求确认");
+
+    // 连按 Ctrl+C 本身就是确认，不再追问。
+    app.last_quit = None;
+    app.apply_action(KeyAction::ForceQuit);
+    assert!(app.should_quit);
+
+    // 没有草稿时 /quit 直接退出。
+    let mut h = comment_app();
+    h.app.focus = Focus::Dock;
+    h.app.input.set_text("/quit");
+    h.app.apply_action(KeyAction::Submit);
+    assert!(h.app.should_quit);
+}
+
+#[test]
+fn empty_input_shows_a_placeholder_until_typing() {
+    let mut h = comment_app();
+    let app = &mut h.app;
+    app.focus = Focus::Dock;
+    let screen = draw_screen(app);
+    assert!(screen.contains("Enter 发送 · /help 查看命令"), "{screen}");
+    app.apply_action(KeyAction::Insert('x'));
+    let screen = draw_screen(app);
+    assert!(!screen.contains("/help 查看命令"), "{screen}");
+}
+
+#[test]
+fn submit_block_hint_follows_the_blocking_condition() {
+    let mut h = comment_app();
+    let app = &mut h.app;
+    app.focus = Focus::Dock;
+    app.input.set_text("next");
+    app.configure_in_flight.insert(1);
+    assert!(app.apply_action(KeyAction::Submit).is_none());
+    assert!(draw_screen(app).contains("正在修改设置，稍后再提交"));
+    app.refresh_submit_block();
+    assert_eq!(
+        app.submit_blocked,
+        Some(crate::app::SubmitBlock::Configuring)
+    );
+    // 条件解除后提示消失；之后再出现挡下条件，没按 Enter 就不显示。
+    app.configure_in_flight.clear();
+    app.refresh_submit_block();
+    assert_eq!(app.submit_blocked, None);
+    assert!(!draw_screen(app).contains("稍后再提交"));
+    app.configure_in_flight.insert(2);
+    app.refresh_submit_block();
+    assert_eq!(app.submit_blocked, None);
+    assert_eq!(app.input.text(), "next", "挡下的提交保留输入");
 }
 
 #[test]
@@ -1101,12 +1263,15 @@ fn running_enter_warns_and_preserves_input_and_drafts_while_commands_still_work(
             app.apply_action(KeyAction::Submit).is_none(),
             "运行中按 Enter 不能提交"
         );
-        assert_eq!(
-            app.dock.message(),
-            Some(&status(
-                NoticeLevel::Warn,
-                "当前有一轮正在执行，请等本轮结束后再提交"
-            ))
+        assert_eq!(app.dock.message(), None, "挡下提交不弹出 Dock 消息");
+        terminal
+            .draw(|frame| crate::view::draw(frame, app))
+            .unwrap();
+        let blocked_screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            blocked_screen.contains("本轮结束后才能提交 · Ctrl+C 取消")
+                && blocked_screen.contains("1 条评论待发送"),
+            "输入区标题线应写出挡下的原因与取消方法：{blocked_screen}"
         );
         assert_eq!(app.input.text(), "draft while running", "输入文字应保留");
         assert_eq!(app.input.image_count(), 1, "输入图片原子应保留");
@@ -1885,7 +2050,7 @@ async fn configuration_failure_shows_the_error_and_keeps_the_input() {
             .await;
         assert_eq!(shown.input, "needs config");
         assert_eq!(shown.phase, TurnPhase::Idle);
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.ctrl('d');
     };
@@ -1981,7 +2146,7 @@ async fn late_receipt_after_unknown_continues_streaming_or_shows_the_rejection()
             remote
                 .wait_within(Duration::from_secs(10), |f| f.dock.contains("提交结果未知"))
                 .await;
-            remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+            remote.press(KeyCode::Esc, KeyModifiers::NONE);
             for c in "new draft".chars() {
                 remote.press(KeyCode::Char(c), KeyModifiers::NONE);
             }
@@ -2016,7 +2181,7 @@ async fn late_receipt_after_unknown_continues_streaming_or_shows_the_rejection()
                 assert!(shown.dock.contains("Ctrl+↑"), "{}", shown.dock);
                 assert_eq!(shown.session, sid());
                 assert_eq!(count(&peer.seen.borrow(), "watch"), 1);
-                remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+                remote.press(KeyCode::Esc, KeyModifiers::NONE);
                 remote.press(KeyCode::Esc, KeyModifiers::NONE);
                 remote.ctrl('d');
             }
@@ -2111,7 +2276,7 @@ async fn idle_timer_runs_only_while_the_head_shows_an_owner() {
                 let shown = remote.wait(|f| !f.connected).await;
                 assert_eq!(shown.phase, TurnPhase::Streaming);
                 assert!(shown.dock.contains("无增量"), "{}", shown.dock);
-                remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+                remote.press(KeyCode::Esc, KeyModifiers::NONE);
             } else {
                 assert!(remote.processed().await.connected, "会话空闲时不计时");
             }
@@ -2251,7 +2416,7 @@ async fn model_and_effort_panels_configure_session_and_submit_uses_configured_he
         let rejected = remote.wait(|f| f.dock.contains("chosen busy")).await;
         assert_eq!(rejected.input, "selected prompt");
         assert!(rejected.statusline.contains("chosen") && rejected.statusline.contains("off"));
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.ctrl('d');
     };
@@ -2432,7 +2597,7 @@ async fn head_change_retargets_effort_and_ignores_old_results_while_new_query_is
             let request = &requests(&seen, "submit").next().unwrap()["request"];
             assert_eq!(request["expected_settings"], json!(settings_version(0x22)));
             remote.wait(|f| f.dock.contains("probe captured")).await;
-            remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+            remote.press(KeyCode::Esc, KeyModifiers::NONE);
             remote.press(KeyCode::Esc, KeyModifiers::NONE);
             remote.ctrl('d');
         };
@@ -2548,10 +2713,10 @@ async fn configure_in_flight_blocks_submit_and_only_latest_generation_applies() 
             remote.press(KeyCode::Enter, KeyModifiers::NONE);
             peer.wait(|s| count(s, "configure") == 1).await;
 
-            // C1 在途时按 Enter 不提交、不入队，显示 Warn 并保留输入。
+            // C1 在途时按 Enter 不提交、不入队，输入区标题线写出原因并保留输入，Dock 不弹消息。
             remote.line("draft during configure");
             let blocked = remote
-                .wait(|f| f.dock.contains("正在修改会话设置，请稍后再提交"))
+                .wait(|f| f.panel.contains("正在修改设置，稍后再提交"))
                 .await;
             assert_eq!(
                 count(&peer.seen.borrow(), "submit"),
@@ -2559,9 +2724,8 @@ async fn configure_in_flight_blocks_submit_and_only_latest_generation_applies() 
                 "configure 在途不能直接提交"
             );
             assert_eq!(blocked.input, "draft during configure");
+            assert!(blocked.dock.is_empty(), "挡下提交不弹出 Dock 消息");
             assert!(!blocked.panel.contains("Enter 排队"));
-            remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
-            remote.wait(|f| f.dock.is_empty()).await;
             remote.press(KeyCode::Esc, KeyModifiers::NONE);
             remote.wait(|f| f.input.is_empty()).await;
 
@@ -3088,7 +3252,7 @@ async fn modified_image_file_after_paste_blocks_submit_and_preserves_input() {
             shown.dock
         );
 
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote
             .wait(|f| f.dock.is_empty() && f.panel.contains("请看图[IMAGE 1 · png · 17 B]"))
             .await;
@@ -3159,7 +3323,7 @@ async fn deleted_image_file_after_paste_blocks_submit_and_preserves_input() {
             .unwrap_or_else(|| panic!("错误应说明输入已保留：{}", shown.dock));
         assert!(!reason.trim().is_empty(), "错误应保留具体读取失败原因");
 
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote
             .wait(|f| f.dock.is_empty() && f.panel.contains("截图说明[IMAGE 1 · png · 15 B]"))
             .await;

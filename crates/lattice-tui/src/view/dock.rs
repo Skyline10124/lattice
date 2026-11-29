@@ -48,6 +48,8 @@ pub(crate) struct Picker {
 const NO_EFFORT: &str =
     "该模型不能选择推理强度，可以在 providers.toml 中补充它的推理参数写法或档位";
 const NO_MODEL: &str = "先用 /model 选择模型";
+/// 输入为空时输入区显示的占位提示。
+const INPUT_PLACEHOLDER: &str = "Enter 发送 · /help 查看命令";
 
 impl Panel {
     pub(crate) fn models(id: u64, current: Option<String>) -> Self {
@@ -374,6 +376,8 @@ struct InputModule<'a> {
     input: &'a InputBuffer,
     focused: bool,
     comments: usize,
+    blocked: Option<crate::app::SubmitBlock>,
+    quit_pending: bool,
 }
 
 struct PanelModule<'a> {
@@ -388,6 +392,8 @@ pub(crate) enum DockIntent {
     Edit(crate::input::KeyAction),
     Submit,
     ReleaseStatus,
+    /// 释放暂驻消息，再把这次按键交给露出的模块。
+    ReleaseThen(crate::input::KeyAction),
     ClosePanel,
     EditPanel(crate::input::KeyAction),
     Choose(PanelChoice),
@@ -403,6 +409,8 @@ impl<'a> Dock<'a> {
                 input: &app.input,
                 focused: matches!(app.focus, Focus::Dock),
                 comments: app.drafts.draft_count(),
+                blocked: app.submit_blocked,
+                quit_pending: app.quit_pending(),
             }),
         };
         Self {
@@ -481,20 +489,38 @@ impl InputModule<'_> {
         if below > 0 {
             right.push(format!("↓ {below} 行"));
         }
-        if self.comments > 0 {
+        match self.blocked {
+            Some(crate::app::SubmitBlock::Running) => {
+                right.push("本轮结束后才能提交 · Ctrl+C 取消".into());
+            }
+            Some(crate::app::SubmitBlock::Configuring) => {
+                right.push("正在修改设置，稍后再提交".into());
+            }
+            None => {}
+        }
+        if self.quit_pending {
+            right.push(format!("还有 {} 条评论未发送，再次执行退出", self.comments));
+        } else if self.comments > 0 {
             right.push(format!("{} 条评论待发送", self.comments));
         }
         frame.render_widget(
             Paragraph::new(title_line("USER", Role::User, &right, title.width as usize)),
             title,
         );
-        // 输入区不显示提示符，正文与对话记录正文同列。
-        let shown = visual
-            .iter()
-            .skip(scroll)
-            .take(height)
-            .map(|text| Line::from(Span::styled(text.clone(), role_style(Role::Assistant))))
-            .collect::<Vec<_>>();
+        // 输入区不显示提示符，正文与对话记录正文同列；输入为空时显示一行占位提示。
+        let shown = if self.input.is_empty() {
+            vec![Line::from(Span::styled(
+                INPUT_PLACEHOLDER,
+                role_style(Role::DimMeta),
+            ))]
+        } else {
+            visual
+                .iter()
+                .skip(scroll)
+                .take(height)
+                .map(|text| Line::from(Span::styled(text.clone(), role_style(Role::Assistant))))
+                .collect::<Vec<_>>()
+        };
         frame.render_widget(Paragraph::new(shown), area);
         let y = cursor_row.saturating_sub(scroll) as u16;
         let x = cursor_col as u16;
@@ -620,9 +646,14 @@ fn clip_spans(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
 }
 
 impl MessageModule<'_> {
+    /// Esc 只关闭消息，与面板一致；可打印字符与粘贴关闭消息后照常输入，不被吞掉。
     fn interpret(&self, action: crate::input::KeyAction) -> DockIntent {
+        use crate::input::KeyAction;
         match action {
-            crate::input::KeyAction::Insert(' ') => DockIntent::ReleaseStatus,
+            KeyAction::Clear => DockIntent::ReleaseStatus,
+            action @ (KeyAction::Insert(_) | KeyAction::ModifiedSpace | KeyAction::Paste(_)) => {
+                DockIntent::ReleaseThen(action)
+            }
             _ => DockIntent::None,
         }
     }
@@ -643,7 +674,7 @@ impl MessageModule<'_> {
             Paragraph::new(title_line(
                 label,
                 title_role,
-                &["Space 关闭".into()],
+                &["Esc 关闭".into()],
                 title.width as usize,
             )),
             title,

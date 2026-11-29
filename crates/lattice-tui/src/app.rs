@@ -14,7 +14,7 @@ use crate::connection::{
     handoff_status, model_query_failed_status, model_query_notice, not_accepted_status,
     not_submitted_status, observation_lost_status, older_turns_unavailable_status,
     orphaned_turn_status, paste_image_failed_status, preflight_failed_status, recovered_status,
-    rejected_status, submission_unknown_status, submit_busy_status, submit_configuring_status,
+    rejected_status, submission_unknown_status,
 };
 use crate::input::{
     CTRL_C_WINDOW, History, ImageSource, InputBuffer, KeyAction, PendingImage, resolve_key,
@@ -104,6 +104,15 @@ pub(crate) enum TurnPhase {
     Streaming,
     /// 取消请求已发起，接管确认与持久终态分别观察。
     Cancelling,
+}
+
+/// 输入区按 Enter 时挡下普通提交的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitBlock {
+    /// 这一轮仍在执行。
+    Running,
+    /// 本客户端有在途 `configure`。
+    Configuring,
 }
 
 /// 首次 Ctrl+C 取消的那一轮。
@@ -227,6 +236,10 @@ pub(crate) struct App {
     pub(crate) kitty_keyboard: bool,
     /// Instant of the last Ctrl+C, for the double-press exit rule.
     pub(crate) last_ctrl_c: Option<Instant>,
+    /// 有评论草稿时第一次 `/quit` 或 Ctrl+D 的时刻；两秒内再次执行才退出。
+    pub(crate) last_quit: Option<Instant>,
+    /// 按 Enter 被挡下后，输入区标题线右端提示的原因；挡下的条件解除时清空。
+    pub(crate) submit_blocked: Option<SubmitBlock>,
     pub(crate) should_quit: bool,
     pub(crate) term_width: u16,
     pub(crate) term_height: u16,
@@ -300,6 +313,8 @@ impl App {
             cancel_status: None,
             kitty_keyboard,
             last_ctrl_c: None,
+            last_quit: None,
+            submit_blocked: None,
             should_quit: false,
             term_width: 80,
             term_height: 24,
@@ -343,7 +358,8 @@ impl App {
                 }
             }
             KeyAction::CancelOrClear => self.cancel_or_clear(),
-            KeyAction::Quit => self.should_quit = true,
+            KeyAction::Quit => self.request_quit(Instant::now()),
+            KeyAction::ForceQuit => self.should_quit = true,
             action if self.drafts.is_editing() => {
                 match action {
                     KeyAction::Submit | KeyAction::Clear => {
@@ -360,8 +376,6 @@ impl App {
                     self.viewport.reveal(row);
                 }
             }
-            // 焦点在对话记录时暂驻消息不阻断其余按键，但无修饰 Space 仍释放它。
-            KeyAction::Insert(' ') if self.dock.message_id().is_some() => self.dock.release(),
             action if matches!(self.focus, Focus::Transcript(_)) => match action {
                 KeyAction::Submit => {
                     if let Focus::Transcript(cursor) = self.focus {
@@ -380,7 +394,9 @@ impl App {
                         self.viewport.reveal(row);
                     }
                 }
-                // 不在编辑时 Esc 只回到输入区；删除草稿用 Delete，避免误删。
+                // 不在编辑时 Esc 先关闭暂驻消息、焦点不动，没有消息时回到输入区；
+                // 删除草稿用 Delete，避免误删。
+                KeyAction::Clear if self.dock.message_id().is_some() => self.dock.release(),
                 KeyAction::Clear => self.focus_input(lines.len()),
                 KeyAction::Delete => {
                     if let Focus::Transcript(cursor) = self.focus
@@ -417,6 +433,10 @@ impl App {
             action => match Dock::new(self).route(action) {
                 DockIntent::Submit => return self.submit(),
                 DockIntent::ReleaseStatus => self.dock.release(),
+                DockIntent::ReleaseThen(action) => {
+                    self.dock.release();
+                    return self.apply_action(action);
+                }
                 DockIntent::ClosePanel => self.dock.close_panel(),
                 DockIntent::EditPanel(action) => self.dock.edit_panel(action),
                 DockIntent::Choose(choice) => {
@@ -542,7 +562,7 @@ impl App {
     #[rustfmt::skip]
     pub(crate) fn apply_builtin(&mut self, input: &str) -> bool {
         match input {
-            "/quit" | "/exit" | "/q" => { self.should_quit = true; true }
+            "/quit" | "/exit" | "/q" => { self.request_quit(Instant::now()); true }
             "/reconnect" => { self.view_wanted = true; true }
             "/help" | "/?" => { self.dock.open_panel(Panel::Help(help_lines(self.kitty_keyboard))); true }
             "/model" => { self.query_generation += 1; self.dock.open_panel(Panel::models(self.query_generation, self.current_target().map(|target| target.to_string()))); self.model_query = self.dock.query(); true }
@@ -1048,14 +1068,52 @@ impl App {
         })
     }
 
-    fn expire_ctrl_c_notice(&mut self, now: Instant) -> bool {
-        let expired = self
-            .last_ctrl_c
-            .is_some_and(|then| now.duration_since(then) > CTRL_C_WINDOW);
-        if expired {
-            self.last_ctrl_c = None;
+    /// 两种退出提示（Ctrl+C 与有草稿时的退出确认）共用两秒窗口，过期即清除并要求重绘。
+    fn expire_exit_notices(&mut self, now: Instant) -> bool {
+        let mut expired = false;
+        for last in [&mut self.last_ctrl_c, &mut self.last_quit] {
+            if last.is_some_and(|then| now.duration_since(then) > CTRL_C_WINDOW) {
+                *last = None;
+                expired = true;
+            }
         }
         expired
+    }
+
+    /// 现在按 Enter 是否会被挡下：这一轮仍在执行时优先报告执行中。
+    fn submit_block(&self) -> Option<SubmitBlock> {
+        if self.phase != TurnPhase::Idle {
+            Some(SubmitBlock::Running)
+        } else if !self.configure_in_flight.is_empty() {
+            Some(SubmitBlock::Configuring)
+        } else {
+            None
+        }
+    }
+
+    /// 应用循环每轮调用：挡下的提示跟随当前条件，条件解除后消失。
+    fn refresh_submit_block(&mut self) {
+        if self.submit_blocked.is_some() {
+            self.submit_blocked = self.submit_block();
+        }
+    }
+
+    /// 有评论草稿时第一次 `/quit` 或 Ctrl+D 之后的两秒内，等待再次执行确认退出。
+    pub(crate) fn quit_pending(&self) -> bool {
+        self.last_quit
+            .is_some_and(|then| then.elapsed() <= CTRL_C_WINDOW)
+    }
+
+    /// `/quit` 与 Ctrl+D：有未发送的评论草稿时，两秒内第二次才退出。
+    fn request_quit(&mut self, now: Instant) {
+        let confirmed = self
+            .last_quit
+            .is_some_and(|then| now.duration_since(then) <= CTRL_C_WINDOW);
+        if self.drafts.draft_count() == 0 || confirmed {
+            self.should_quit = true;
+        } else {
+            self.last_quit = Some(now);
+        }
     }
 
     /// 新到状态消息的唯一入口：消息按时间位置进入对话记录，是否暂驻由 Dock 自己决定。
@@ -1204,12 +1262,8 @@ impl App {
             self.input.clear();
             return None;
         }
-        if self.phase != TurnPhase::Idle {
-            self.push_status(submit_busy_status());
-            return None;
-        }
-        if !self.configure_in_flight.is_empty() {
-            self.push_status(submit_configuring_status());
+        if let Some(block) = self.submit_block() {
+            self.submit_blocked = Some(block);
             return None;
         }
         let turn_id = lattice_local::new_turn_id();
@@ -1951,6 +2005,7 @@ where
     let mut configures = FuturesUnordered::new();
     let mut dirty = true;
     let result = loop {
+        app.refresh_submit_block();
         if std::mem::take(&mut app.view_wanted) && !app.should_quit {
             // 重新开始 watch 用新的句柄，旧连接上尚未读出的推送随旧句柄丢弃。
             view = Some(client.observe(app.session_id));
@@ -2061,7 +2116,7 @@ where
             Some((request, result)) = models.next(), if !models.is_empty() => app.apply_models(request, result),
             Some((generation, result)) = configures.next(), if !configures.is_empty() => app.apply_configure(generation, result),
             _ = ticker.tick() => {
-                dirty |= app.expire_ctrl_c_notice(Instant::now());
+                dirty |= app.expire_exit_notices(Instant::now());
                 if !dirty { continue; }
                 if let Err(error) = draw(app) { break Err(error); }
                 dirty = false;
@@ -2095,7 +2150,7 @@ fn handle_input_event(app: &mut App, event: Event) -> Option<TurnRequest> {
             let action = if is_ctrl_c(&key) {
                 ctrl_c_action(app)
             } else {
-                resolve_key(key, app.kitty_keyboard, app.input.is_empty() && matches!(app.focus, Focus::Dock) && app.dock.shows_input())
+                resolve_key(key, app.input.is_empty() && matches!(app.focus, Focus::Dock) && app.dock.shows_input())
             };
             app.apply_action(action)
         }
@@ -2121,29 +2176,64 @@ fn ctrl_c_action(app: &mut App) -> KeyAction {
         .is_some_and(|t| now.duration_since(t) <= CTRL_C_WINDOW);
     app.last_ctrl_c = Some(now);
     if double {
-        KeyAction::Quit
+        KeyAction::ForceQuit
     } else {
         KeyAction::CancelOrClear
     }
 }
 
-#[rustfmt::skip]
+/// 帮助面板：按“命令 / 输入 / 浏览与评论”分组，键位列按显示宽度对齐。
 fn help_lines(kitty: bool) -> Vec<String> {
-    let nl = if kitty { "Shift+Enter  换行" } else { "Alt+Enter  换行" };
-    vec![
-        "/help  显示本帮助".into(),
-        "/model  选择下一次提交的模型".into(),
-        "/effort  选择下一次提交的推理档位".into(),
-        "/reconnect  只重连观察，不恢复或重新提交".into(),
-        "/quit  退出（输入为空时也可按 Ctrl+D）".into(),
-        "Esc  清空输入；关闭本面板".into(),
-        "Space  关闭警告或错误，移入对话记录".into(),
-        "Ctrl+C  取消运行中 Turn；空闲清空输入；两秒内再按退出".into(),
-        "Ctrl+↑/↓  输入历史".into(),
-        "Ctrl+V  粘贴剪贴板中的图片或文字".into(),
-        "Enter  提交".into(),
-        nl.into(),
-    ]
+    let newline = if kitty { "Shift+Enter" } else { "Alt+Enter" };
+    let groups: [(&str, Vec<(&str, &str)>); 3] = [
+        (
+            "命令",
+            vec![
+                ("/model", "修改当前会话的模型"),
+                ("/effort", "修改当前会话的推理档位"),
+                ("/reconnect", "只重连观察，不恢复或重新提交"),
+                ("/quit", "退出（输入为空时也可按 Ctrl+D）"),
+            ],
+        ),
+        (
+            "输入",
+            vec![
+                (newline, "换行"),
+                ("Esc", "清空输入；关闭面板、警告或错误"),
+                ("Ctrl+↑/↓", "输入历史"),
+                ("Ctrl+V", "粘贴剪贴板中的图片或文字"),
+                ("Ctrl+C", "取消运行中 Turn；空闲清空输入；两秒内再按退出"),
+            ],
+        ),
+        (
+            "浏览与评论",
+            vec![
+                (
+                    "↑ / ↓ Esc",
+                    "在输入区首行按 ↑ 进入对话记录；↓ 到末行或 Esc 回到输入区",
+                ),
+                ("Enter", "在助手正文上写评论，在草稿上重新编辑"),
+                ("Delete", "删除光标处的评论草稿"),
+                ("PageUp/Down", "翻页"),
+                ("Ctrl+End", "回到底部并恢复跟随"),
+            ],
+        ),
+    ];
+    let key_width = groups
+        .iter()
+        .flat_map(|(_, entries)| entries.iter())
+        .map(|(key, _)| unicode_width::UnicodeWidthStr::width(*key))
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for (title, entries) in groups {
+        lines.push(title.to_owned());
+        for (key, text) in entries {
+            let pad = key_width - unicode_width::UnicodeWidthStr::width(key);
+            lines.push(format!("  {key}{}  {text}", " ".repeat(pad)));
+        }
+    }
+    lines
 }
 
 #[rustfmt::skip]
@@ -2406,14 +2496,12 @@ mod tests {
         assert!(!app.dock.shows_input(), "空结果不可选定");
         app.apply_action(KeyAction::Backspace);
         app.push_status(status(NoticeLevel::Warn, "overlay"));
-        app.apply_action(KeyAction::Paste("invisible".into()));
         app.apply_action(KeyAction::Submit);
         app.apply_action(KeyAction::ScrollPageUp);
         app.apply_action(KeyAction::ScrollToBottom);
-        app.apply_action(KeyAction::Insert(' '));
+        app.apply_action(KeyAction::Clear);
         let (restored, _) = screen(&mut app, 30, 8);
         assert!(restored.contains("P/M9") && restored.contains("p/m9"));
-        assert!(!restored.contains("invisible"));
         assert_eq!(app.input.text(), "hidden draft");
         app.apply_action(KeyAction::Submit);
         confirm_chosen_model(&mut app, "p/m9", "释放消息后选择 m9");
@@ -2544,18 +2632,18 @@ mod tests {
     #[test]
     fn double_ctrl_c_within_window_quits_single_does_not() {
         let mut app = test_app(false);
-        assert!(!matches!(ctrl_c_action(&mut app), KeyAction::Quit));
+        assert!(!matches!(ctrl_c_action(&mut app), KeyAction::ForceQuit));
         app.apply_action(KeyAction::CancelOrClear);
         assert!(!app.should_quit);
-        assert!(matches!(ctrl_c_action(&mut app), KeyAction::Quit));
-        app.apply_action(KeyAction::Quit);
+        assert!(matches!(ctrl_c_action(&mut app), KeyAction::ForceQuit));
+        app.apply_action(KeyAction::ForceQuit);
         assert!(app.should_quit);
 
         let mut app = test_app(false);
         app.input.set_text("clear on first Ctrl+C");
         ctrl_c_action(&mut app);
         app.last_ctrl_c = Some(Instant::now() - Duration::from_secs(3));
-        assert!(!matches!(ctrl_c_action(&mut app), KeyAction::Quit));
+        assert!(!matches!(ctrl_c_action(&mut app), KeyAction::ForceQuit));
         app.apply_action(KeyAction::CancelOrClear);
         assert!(app.input.is_empty());
         assert!(!app.should_quit);
@@ -2588,8 +2676,8 @@ mod tests {
         assert!(transcript(&app).contains("warn-a"));
         app.push_status(status(NoticeLevel::Warn, "warn-c"));
         assert!(docked_is(&app, NoticeLevel::Warn, "warn-c"));
-        // Space：释放当前消息，Space 不进入输入，草稿不变。
-        assert!(app.apply_action(KeyAction::Insert(' ')).is_none());
+        // Esc：释放当前消息，不清空输入，草稿不变。
+        assert!(app.apply_action(KeyAction::Clear).is_none());
         assert!(app.dock.shows_input());
         assert_eq!(app.input.text(), "draft");
         let order: Vec<usize> = ["warn-0", "warn-a", "info-i", "commit-b", "warn-c"]
@@ -2621,10 +2709,10 @@ mod tests {
         shown[0]
     }
 
-    /// Dock 模块栈的四种状态与两种按键：栈顶是面板时只有 Esc 关闭，栈顶是消息时只有
-    /// 无修饰 Space 释放；另一种按键不动栈，也不改不可见的输入。
+    /// Dock 模块栈的四种状态：Esc 每次只关闭栈顶的面板或消息，不改不可见的输入；
+    /// 栈顶是帮助面板时无修饰 Space 被忽略。
     #[test]
-    fn dock_stack_shows_the_top_module_and_routes_space_and_esc() {
+    fn dock_stack_shows_the_top_module_and_esc_closes_it() {
         #[derive(Debug)]
         enum Step {
             Help,
@@ -2643,10 +2731,8 @@ mod tests {
                 "输入区、消息",
                 vec![
                     (Notice(NoticeLevel::Warn), "WARN"),
-                    (Esc, "WARN"),
                     (Notice(NoticeLevel::Error), "ERROR"),
-                    (Esc, "ERROR"),
-                    (Space, "USER"),
+                    (Esc, "USER"),
                 ],
             ),
             (
@@ -2654,8 +2740,7 @@ mod tests {
                 vec![
                     (Help, "HELP"),
                     (Notice(NoticeLevel::Warn), "WARN"),
-                    (Esc, "WARN"),
-                    (Space, "HELP"),
+                    (Esc, "HELP"),
                     (Space, "HELP"),
                     (Esc, "USER"),
                 ],
@@ -2765,7 +2850,122 @@ mod tests {
         assert!(row(&app, "prompt-1") < row(&app, "prompt-2"));
     }
 
-    /// WARN / ERROR 下屏蔽不可见输入编辑，全局动作照常。
+    #[test]
+    fn help_panel_groups_keys_and_aligns_descriptions() {
+        use unicode_width::UnicodeWidthStr;
+        for kitty in [false, true] {
+            let lines = help_lines(kitty);
+            for title in ["命令", "输入", "浏览与评论"] {
+                assert!(lines.iter().any(|line| line == title), "缺少分组 {title}");
+            }
+            let entries: Vec<&String> =
+                lines.iter().filter(|line| line.starts_with("  ")).collect();
+            let columns: std::collections::BTreeSet<usize> = entries
+                .iter()
+                .map(|line| {
+                    let (_, rest) = line[2..]
+                        .split_once("  ")
+                        .expect("键位与说明之间至少两个空格");
+                    line.width() - rest.trim_start().width()
+                })
+                .collect();
+            assert_eq!(columns.len(), 1, "说明列应对齐：{lines:#?}");
+            for (key, text) in [
+                ("/model", "修改当前会话的模型"),
+                ("/effort", "修改当前会话的推理档位"),
+                ("Delete", "删除光标处的评论草稿"),
+                ("Ctrl+End", "回到底部并恢复跟随"),
+                (if kitty { "Shift+Enter" } else { "Alt+Enter" }, "换行"),
+            ] {
+                assert!(
+                    entries
+                        .iter()
+                        .any(|line| line.trim_start().starts_with(key) && line.ends_with(text)),
+                    "缺少 {key}：{lines:#?}"
+                );
+            }
+        }
+    }
+
+    /// WARN / ERROR 暂驻时直接打字：消息释放回对话记录，字符与粘贴进入露出的模块，不被吞掉。
+    #[test]
+    fn typing_over_dock_status_releases_it_and_keeps_the_keys() {
+        for level in [NoticeLevel::Warn, NoticeLevel::Error] {
+            let mut app = test_app(true);
+            app.push_status(status(level.clone(), "failed"));
+            for ch in "retry please".chars() {
+                handle_input_event(
+                    &mut app,
+                    Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                );
+            }
+            assert_eq!(app.input.text(), "retry please", "{level:?}");
+            assert!(app.dock.message_id().is_none(), "{level:?}：消息应已释放");
+            assert!(
+                transcript(&app).contains("failed"),
+                "{level:?}：消息回到对话记录"
+            );
+
+            app.push_status(status(level.clone(), "again"));
+            handle_input_event(&mut app, Event::Paste(" now".into()));
+            assert_eq!(
+                app.input.text(),
+                "retry please now",
+                "{level:?}：粘贴照常插入"
+            );
+            app.push_status(status(level.clone(), "shift"));
+            handle_input_event(
+                &mut app,
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)),
+            );
+            assert_eq!(
+                app.input.text(),
+                "retry please now ",
+                "{level:?}：Shift+Space 插入空格"
+            );
+            // 无修饰 Space 与其他字符一样关闭消息后照常输入。
+            app.push_status(status(level.clone(), "space"));
+            handle_input_event(
+                &mut app,
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            );
+            assert!(app.dock.message_id().is_none());
+            assert_eq!(app.input.text(), "retry please now  ");
+            // Esc 只关闭消息，不清空输入。
+            app.push_status(status(level.clone(), "esc"));
+            handle_input_event(
+                &mut app,
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            );
+            assert!(app.dock.message_id().is_none());
+            assert_eq!(app.input.text(), "retry please now  ");
+        }
+        // 消息压在选择面板上时，字符进入露出的面板过滤框，而不是不可见的输入区。
+        let mut app = test_app(true);
+        app.input.set_text("hidden draft");
+        app.apply_builtin("/model");
+        let query = app.model_query.take().unwrap();
+        app.apply_models(
+            query,
+            Ok(lattice_local::ModelCandidates {
+                models: vec![model_candidate("p", "m1", &[])],
+                warnings: vec![],
+            }),
+        );
+        app.push_status(status(NoticeLevel::Warn, "overlay"));
+        app.apply_action(KeyAction::Insert('q'));
+        assert!(app.dock.message_id().is_none());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| crate::view::draw(frame, &mut app))
+            .unwrap();
+        let shown = buffer_text(terminal.backend().buffer());
+        assert!(shown.contains("过滤：q"), "{shown}");
+        assert_eq!(app.input.text(), "hidden draft");
+    }
+
+    /// WARN / ERROR 下屏蔽不可见输入的编辑与移动，全局动作照常。
     #[test]
     fn dock_status_blocks_invisible_input_but_keeps_globals() {
         for level in [NoticeLevel::Warn, NoticeLevel::Error] {
@@ -2773,8 +2973,6 @@ mod tests {
             app.input.set_text("draft");
             app.push_status(status(level, "blocked"));
             for code in [
-                KeyCode::Char('x'),
-                KeyCode::Esc,
                 KeyCode::Enter,
                 KeyCode::Backspace,
                 KeyCode::Delete,
@@ -2793,11 +2991,7 @@ mod tests {
                     .is_none()
                 );
             }
-            for modifiers in [
-                KeyModifiers::SHIFT,
-                KeyModifiers::ALT,
-                KeyModifiers::CONTROL,
-            ] {
+            for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
                 handle_input_event(
                     &mut app,
                     Event::Key(KeyEvent::new(KeyCode::Char(' '), modifiers)),
@@ -2811,7 +3005,6 @@ mod tests {
                 &mut app,
                 Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)),
             );
-            handle_input_event(&mut app, Event::Paste("hidden\npaste".into()));
             assert_eq!(app.input.text(), "draft");
             assert_eq!(app.input.cursor, (0, 5));
             assert!(app.dock.message_id().is_some());
@@ -2854,7 +3047,7 @@ mod tests {
             assert_eq!(app.input.text(), "draft");
             handle_input_event(
                 &mut app,
-                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             );
             assert!(app.dock.shows_input());
             assert_eq!(app.input.text(), "draft", "释放键被消费");
