@@ -51,16 +51,16 @@ else:
 
 | 填充面 | 深色 | 浅色 | 文字 |
 | --- | --- | --- | --- |
-| statusline | navy-11 `#2c4267` | navy-3 `#dee7f5` | 字段文字深色 warm-gray-6 `#b8b3ae`、浅色 warm-gray-10 `#665f58`；phase 见下表 |
+| statusline | navy-11 `#2c4267` | navy-3 `#dee7f5` | 字段文字深色 warm-gray-6 `#b8b3ae`、浅色 warm-gray-10 `#665f58`；运行状态见下表 |
 | 评论锚点 | iris-12 `#1f254b` | iris-3 `#dfe5fe` | 文字保留原前景色 |
 | 评论卡片 | warm-gray-12 `#2b2825` | warm-gray-2 `#f4f3f2` | 正文 Assistant，引文与右端状态 DimMeta |
 | COMMENT 标签 | iris-9 `#5965ca` | iris-4 `#ccd5ff` | 加粗；深色 cream-2 `#f5f3ef`，浅色 iris-12 `#1f254b` |
 
-| statusline phase | 深色 | 浅色 |
+| statusline 运行状态 | 深色 | 浅色 |
 | --- | --- | --- |
-| `stream` | iris-5 `#b8c4fa` | iris-10 `#4a54b2` |
-| `cancel` | signal-red-6 `#f8958d` | signal-red-10 `#b21823` |
-| `idle` | 与 statusline 字段文字相同 | 与 statusline 字段文字相同 |
+| `等待中`、`生成中`、`调用中`、`重试中` | iris-5 `#b8c4fa` | iris-10 `#4a54b2` |
+| `取消中` | signal-red-6 `#f8958d` | signal-red-10 `#b21823` |
+| `已就绪`、`已离线` | 与 statusline 字段文字相同 | 与 statusline 字段文字相同 |
 
 正文默认使用 Assistant；成功、失败符号与工具元信息分别着色。界面角色中 amber 只用于 WARN 标题。前景角色限于上表六种，除上表填充面外不铺背景色。
 
@@ -70,7 +70,7 @@ else:
 | --- | --- | --- |
 | User、ToolOk、ToolErr、Warn | 4.5 | 深色 `#000000`、`#1e1e1e`、`#1c293e`（navy-12）、`#282c34`；浅色 `#ffffff`、`#fbfaf8`、`#fdf6e3`、`#eeeeee` |
 | DimMeta 与代码高亮的各成分 | 3 | 同上 |
-| statusline 字段文字与 phase | 4.5 | 所在配色的 statusline 底色 |
+| statusline 字段文字与运行状态 | 4.5 | 所在配色的 statusline 底色 |
 | COMMENT 标签文字 | 4.5 | 所在配色的标签底色 |
 | 评论卡片中的 DimMeta | 3 | 所在配色的卡片底色 |
 

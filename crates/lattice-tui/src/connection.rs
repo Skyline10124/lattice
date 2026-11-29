@@ -70,6 +70,11 @@ fn not_submitted_notice(turn_id: TurnId) -> String {
     format!("提交在发出前取消：turn {turn_id}；这次提交没有发出")
 }
 
+/// 对话记录中的 TurnId 与 statusline 的 session 一样只写前 8 个字符；需要按 TurnId 找回的提示写完整值。
+fn short_turn(turn_id: TurnId) -> String {
+    turn_id.to_string().chars().take(8).collect()
+}
+
 fn cancel_message(status: CancelStatus) -> &'static str {
     match status {
         CancelStatus::Pending => "已请求取消；等待后台接管回执",
@@ -289,7 +294,10 @@ pub(crate) fn execution_diagnostic_status(error: &LocalError) -> Status {
 pub(crate) fn orphaned_turn_status(turn_id: TurnId) -> Status {
     status(
         NoticeLevel::Warn,
-        format!("turn {turn_id} 的执行者已经消失，它停在已写入的进度；可以直接发送新消息或退回"),
+        format!(
+            "turn {} 的执行者已经消失，它停在已写入的进度；可以直接发送新消息或退回",
+            short_turn(turn_id)
+        ),
     )
 }
 
@@ -320,9 +328,12 @@ pub(crate) fn closing_status(turn_id: TurnId, summary: TurnSummary) -> Status {
     let (level, text) = match summary.notice {
         Some(notice) => (
             notice.level,
-            format!("turn {} {}：{}", turn_id, word, notice.text),
+            format!("turn {} {}：{}", short_turn(turn_id), word, notice.text),
         ),
-        None => (NoticeLevel::Info, format!("turn {turn_id} {word}")),
+        None => (
+            NoticeLevel::Info,
+            format!("turn {} {word}", short_turn(turn_id)),
+        ),
     };
     Status {
         level,

@@ -6,6 +6,11 @@ use super::fixtures::*;
 use super::*;
 use lattice_local::{CostEstimate, LocalErrorKind, UsageCompleteness::*};
 
+/// 结局行写 TurnId 的前 8 个字符。
+fn closing_text(turn: TurnId) -> String {
+    format!("turn {} 失败", &turn.to_string()[..8])
+}
+
 fn turn(n: u64) -> TurnId {
     numbered_turn(n)
 }
@@ -797,14 +802,10 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
             .stopped("failed")
             .entry(),
     ));
-    assert!(
-        docked(&app).contains(&format!("turn {b} 失败")),
-        "{}",
-        docked(&app)
-    );
-    assert!(!transcript(&app).contains(&format!("turn {b} 失败")));
+    assert!(docked(&app).contains(&closing_text(b)), "{}", docked(&app));
+    assert!(!transcript(&app).contains(&closing_text(b)));
     app.apply_action(KeyAction::Clear);
-    assert!(row(&app, "second answer") < row(&app, &format!("turn {b} 失败")));
+    assert!(row(&app, "second answer") < row(&app, &closing_text(b)));
     // 暂驻的提示不随条目丢弃而消失；释放后所属条目已不在，不再出现。
     let c = turn(3);
     app.apply_view(LocalUpdate::Head(head(6, Some(c), true)));
@@ -839,7 +840,7 @@ fn reconnect_keeps_shown_content_until_the_first_initial_entry() {
         status: ConnectionStatus::Eof,
     });
     let shown = transcript(&app);
-    let closing = format!("turn {a} 失败");
+    let closing = closing_text(a);
     for kept in [
         "prompt-1",
         "answer-1",
@@ -903,7 +904,7 @@ fn parked_message_reloaded_with_a_new_path_is_not_shown_twice() {
     let stopped = || step(2, t, 0).text("answer").stopped("failed").entry();
     app.apply_view(LocalUpdate::Head(head(2, Some(t), false)));
     app.apply_view(entry_update(stopped()));
-    let closing = format!("turn {t} 失败");
+    let closing = closing_text(t);
     assert!(docked(&app).contains(&closing), "{}", docked(&app));
     open_view(
         &mut app,
@@ -949,10 +950,7 @@ fn ownerless_head_ends_the_turn_and_warns_once_per_view() {
     assert_eq!(warn.level, NoticeLevel::Warn);
     assert!(warn.text.contains("执行者已经消失"), "{}", warn.text);
     // 结局先作为新消息暂驻，随后被 Warn 顶替，落回所属条目。
-    assert_eq!(
-        transcript(&app).matches(&format!("turn {t} 失败")).count(),
-        1
-    );
+    assert_eq!(transcript(&app).matches(&closing_text(t)).count(), 1);
     app.apply_view(LocalUpdate::Head(head(2, Some(t), false)));
     app.apply_view(entry_update(entries().pop().unwrap()));
     app.apply_action(KeyAction::Clear);
@@ -962,10 +960,7 @@ fn ownerless_head_ends_the_turn_and_warns_once_per_view() {
         docked(&app).contains("执行者已经消失"),
         "新视图开始时再提示一次"
     );
-    assert_eq!(
-        transcript(&app).matches(&format!("turn {t} 失败")).count(),
-        1
-    );
+    assert_eq!(transcript(&app).matches(&closing_text(t)).count(), 1);
 
     // 没有 Owner 的会话头先于关闭这一步的条目逐条到达：等到当前位置的条目再判定，不误报。
     let mut app = test_app(true);
@@ -975,7 +970,7 @@ fn ownerless_head_ends_the_turn_and_warns_once_per_view() {
     assert_eq!(app.phase, TurnPhase::Idle);
     assert!(!docked(&app).contains("执行者已经消失"), "{}", docked(&app));
     assert!(!transcript(&app).contains("执行者已经消失"));
-    assert!(!transcript(&app).contains(&format!("turn {t} 失败")));
+    assert!(!transcript(&app).contains(&closing_text(t)));
 }
 
 #[test]
@@ -1782,4 +1777,125 @@ fn incompatible_backend_observation_loss_never_suggests_reconnect() {
         "协议版本不兼容时不应提示 /reconnect 重连：{}",
         status.text
     );
+}
+
+/// statusline 的运行状态只按条目与生成中的文字判定；断连时替换为已离线。
+#[test]
+fn activity_follows_entries_and_generating_text() {
+    let mut app = test_app(true);
+    assert_eq!(app.activity(), Activity::Ready);
+    let t = turn(1);
+    let prompt = user(1, t, 1, "prompt");
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![prompt.clone(), step(2, t, 0).sent().entry()],
+    );
+    assert_eq!(app.activity(), Activity::Waiting);
+    app.apply_view(text(2, 0, 0, &[("hel", false)]));
+    assert_eq!(app.activity(), Activity::Generating);
+    // 这次尝试失败并安排重试：半截文字作废，新尝试开始前是重试中。
+    app.apply_view(entry_update(step(2, t, 0).retried("warn", "slow").entry()));
+    assert_eq!(app.activity(), Activity::Retrying);
+    app.apply_view(entry_update(
+        step(2, t, 0).retried("warn", "slow").sent().entry(),
+    ));
+    assert_eq!(app.activity(), Activity::Waiting);
+    app.apply_view(entry_update(
+        step(2, t, 0)
+            .retried("warn", "slow")
+            .completed_attempt(1)
+            .executing()
+            .tool(1, false)
+            .entry(),
+    ));
+    assert_eq!(app.activity(), Activity::Calling);
+    app.connection_lost(&ConnectionStatus::Eof);
+    assert_eq!(app.activity(), Activity::Offline);
+}
+
+/// 秒数从本客户端观察到这一轮开始时起算，每秒变化一次；回到空闲后清空。
+#[tokio::test(start_paused = true)]
+async fn elapsed_seconds_tick_while_running() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    assert_eq!(app.elapsed_secs, Some(0));
+    let start = tokio::time::Instant::now();
+    assert!(!app.tick_elapsed(start + std::time::Duration::from_millis(900)));
+    assert!(app.tick_elapsed(start + std::time::Duration::from_secs(3)));
+    assert_eq!(app.elapsed_secs, Some(3));
+    assert!(!app.tick_elapsed(start + std::time::Duration::from_millis(3500)));
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().text("done").finished().entry(),
+    ));
+    assert_eq!(app.phase, TurnPhase::Idle);
+    assert_eq!(app.elapsed_secs, None);
+    assert!(!app.tick_elapsed(start + std::time::Duration::from_secs(9)));
+}
+
+/// “后台已接管取消；持久终态仍待确认”在这一轮的结局出现时撤下；结局之后才到的不再推入。
+#[test]
+fn cancel_taken_notice_gives_way_to_the_closing() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    app.apply_cancel_result(t, Ok(true));
+    assert!(transcript(&app).contains("后台已接管取消"));
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().stopped("cancelled").entry(),
+    ));
+    let shown = transcript(&app);
+    assert!(shown.contains("已取消"), "{shown}");
+    assert!(!shown.contains("后台已接管取消"), "{shown}");
+    app.apply_cancel_result(t, Ok(true));
+    let shown = transcript(&app);
+    assert!(!shown.contains("后台已接管取消"), "{shown}");
+    assert!(docked(&app).is_empty() || !docked(&app).contains("后台已接管取消"));
+}
+
+/// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中写“运行中”。
+#[test]
+fn tool_lines_show_arguments_and_static_running() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![
+            user(1, t, 1, "prompt"),
+            step(2, t, 0).sent().executing().tool(1, false).entry(),
+        ],
+    );
+    let shown = transcript(&app);
+    assert!(
+        shown.contains(r#"observe__workspace {"path":"a.txt"} · 运行中"#),
+        "{shown}"
+    );
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().executing().tool(1, true).entry(),
+    ));
+    let shown = transcript(&app);
+    assert!(
+        shown.contains(r#"✓ observe__workspace {"path":"a.txt"} · 4 B"#),
+        "{shown}"
+    );
+    assert!(!shown.contains('▸'), "{shown}");
+    let narrow = crate::view::transcript_lines(&app, 30)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let line = narrow
+        .iter()
+        .find(|line| line.contains("observe__workspace"))
+        .unwrap();
+    assert_eq!(line, r#"✓ observe__workspace {"… · 4 B"#, "{narrow:#?}");
 }

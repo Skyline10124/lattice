@@ -143,6 +143,9 @@ fn browse_hint_tells_what_the_cursor_position_allows() {
     comment_browse(app, "comment target");
     let screen = draw_screen(app);
     assert!(statusline_of(&screen).contains("Enter 评论"), "{screen}");
+    // 视图已在底部时不写 `↓ 0 行`。
+    assert_eq!(app.viewport.hidden_below(), 0);
+    assert!(!statusline_of(&screen).contains("↓"), "{screen}");
 
     save_comment(app, "saved note");
     comment_browse(app, "saved note");
@@ -1887,11 +1890,11 @@ async fn ctrl_c_hint_expiry_redraws_without_input() {
     let driver = async {
         remote.ctrl('c');
         let shown = remote
-            .wait(|f| f.statusline.contains("Ctrl+C to quit"))
+            .wait(|f| f.statusline.contains("再按 Ctrl+C 退出"))
             .await;
         tokio::time::advance(CTRL_C_WINDOW + FRAME).await;
         let cleared = remote
-            .wait(|f| !f.statusline.contains("Ctrl+C to quit"))
+            .wait(|f| !f.statusline.contains("再按 Ctrl+C 退出"))
             .await;
         assert_eq!(cleared.input, shown.input);
         assert_eq!(cleared.phase, shown.phase);

@@ -12,7 +12,7 @@ pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: R
 
 /// 翻看提示与浏览时的操作提示合为一个字段。
 fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String> {
-    let scrolled = (!app.viewport.following()).then(|| format!("↓ {below} 行"));
+    let scrolled = (!app.viewport.following() && below > 0).then(|| format!("↓ {below} 行"));
     match (scrolled, browse) {
         (Some(scrolled), Some(browse)) => Some(format!("{scrolled} · {browse}")),
         (scrolled, browse) => scrolled.or_else(|| browse.map(str::to_owned)),
@@ -42,7 +42,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
         (app.drafts.is_editing() || (matches!(app.focus, Focus::Dock) && app.dock.shows_input()))
             .then(|| {
                 if app.kitty_keyboard {
-                    "S-Enter 换行"
+                    "Shift+Enter 换行"
                 } else {
                     "Alt+Enter 换行"
                 }
@@ -50,7 +50,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             }),
         app.turn_usage.as_ref().and_then(format_turn),
         app.context_tokens.map(format_context),
-        Some(phase_and_connection(app)),
+        Some(activity_text(app)),
     ];
     let room = width.saturating_sub(2);
     // 先省略两个按键提示，再从最宽的字段开始省略；只剩一个字段时交给下方裁剪。
@@ -96,9 +96,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
         }
         first = false;
         if index == 5 {
-            let phase = phase_text(app.phase);
-            spans.push(Span::styled(phase, phase_style(app.phase)));
-            spans.push(Span::styled(text[phase.len()..].to_string(), dim));
+            spans.push(Span::styled(text, activity_style(app.activity())));
         } else {
             spans.push(Span::styled(text, dim));
         }
@@ -124,7 +122,7 @@ enum Slot {
     Right(usize),
 }
 
-/// 等宽字段的省略先后：上下文、本轮用量、档位、提供商、模型、session、agent、翻看提示、phase。
+/// 等宽字段的省略先后：上下文、本轮用量、档位、提供商、模型、session、agent、翻看提示、运行状态。
 const TIE_ORDER: [Slot; 9] = [
     Slot::Right(4),
     Slot::Right(3),
@@ -493,42 +491,49 @@ mod tests {
                 Complete,
                 Some((0.04, true)),
             )]));
-            app.phase = TurnPhase::Cancelling;
+            app.phase = crate::app::TurnPhase::Cancelling;
+            app.elapsed_secs = Some(12);
+            let palette = crate::theme::palette();
+            let cancelling = line(&app, None, 200);
+            assert!(
+                cancelling
+                    .spans
+                    .iter()
+                    .any(|span| span.content == "取消中 12s"
+                        && span.style.fg == Some(palette.status_cancel))
+            );
+            // 断连时只写“已离线”，替换运行状态，不计时。
             app.connected = false;
             app.last_ctrl_c = Some(tokio::time::Instant::now());
             let wide = line(&app, None, 200);
-            assert!(wide.to_string().contains("Ctrl+C to quit"));
+            assert!(wide.to_string().contains("再按 Ctrl+C 退出"));
             assert!(wide.to_string().contains("↑12.3k ↓1.2k 缓存 80% $0.04"));
-            let palette = crate::theme::palette();
-            assert!(wide.spans.iter().any(
-                |span| span.content == "cancel" && span.style.fg == Some(palette.status_cancel)
-            ));
             assert!(
-                wide.spans
-                    .iter()
-                    .any(|span| span.content.contains("offline")
-                        && span.style.fg == Some(palette.status_fg))
+                wide.spans.iter().any(
+                    |span| span.content == "已离线" && span.style.fg == Some(palette.status_fg)
+                )
             );
-            let without_newline_hint = line(&app, None, 140).to_string();
+            assert!(!wide.to_string().contains("取消中"), "{wide}");
+            let without_newline_hint = line(&app, None, 130).to_string();
             assert!(
                 !without_newline_hint.contains("Alt+Enter 换行"),
                 "{without_newline_hint}"
             );
             assert!(
-                without_newline_hint.contains("Ctrl+C to quit"),
+                without_newline_hint.contains("再按 Ctrl+C 退出"),
                 "{without_newline_hint}"
             );
             assert!(
                 without_newline_hint.contains("↑12.3k ↓1.2k 缓存 80% $0.04"),
                 "{without_newline_hint}"
             );
-            let without_key_hints = line(&app, None, 120).to_string();
+            let without_key_hints = line(&app, None, 110).to_string();
             assert!(
                 !without_key_hints.contains("Alt+Enter 换行"),
                 "{without_key_hints}"
             );
             assert!(
-                !without_key_hints.contains("Ctrl+C to quit"),
+                !without_key_hints.contains("再按 Ctrl+C 退出"),
                 "{without_key_hints}"
             );
             assert!(
@@ -547,10 +552,14 @@ mod tests {
                 }
             }
             tokio::time::advance(CTRL_C_WINDOW).await;
-            assert!(line(&app, None, 200).to_string().contains("Ctrl+C to quit"));
+            assert!(
+                line(&app, None, 200)
+                    .to_string()
+                    .contains("再按 Ctrl+C 退出")
+            );
             tokio::time::advance(std::time::Duration::from_millis(1)).await;
             let expired = line(&app, None, 200).to_string();
-            assert!(!expired.contains("Ctrl+C to quit"), "{expired}");
+            assert!(!expired.contains("再按 Ctrl+C 退出"), "{expired}");
             assert!(expired.contains("Alt+Enter 换行"), "{expired}");
             assert!(expired.contains("↑12.3k ↓1.2k 缓存 80% $0.04"), "{expired}");
         })

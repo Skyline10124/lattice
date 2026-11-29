@@ -56,6 +56,15 @@ fn two_step_script() -> lattice_system_harness::SseScript {
     }
 }
 
+/// 成功的工具行：`✓ <工具名> <截断的参数> · <字节数> B`，返回它在屏幕文字中的位置。
+/// 屏幕文字按空白拼成一行，工具行的结尾以下一个 `✓` 之前为界。
+fn tool_line(frame: &str, name: &str, bytes: usize) -> Option<usize> {
+    let start = frame.find(&format!("✓ {name} "))?;
+    let rest = &frame[start + '✓'.len_utf8()..];
+    let line = rest.find('✓').map_or(rest, |end| &rest[..end]);
+    line.contains(&format!(" · {bytes} B")).then_some(start)
+}
+
 fn driver() -> LatticeDriver {
     LatticeDriver::from_env().expect("LATTICE_BIN 必须指向已构建的 lattice 二进制")
 }
@@ -140,9 +149,9 @@ fn pty_tui_smoke_runs_turn_and_quits_cleanly() {
             budget.cap_timeout(Duration::from_secs(10)),
             |frame| frame.contains("mock line 03"),
         );
-        // 假工具返回 `{"note":"smoke"}`（规范 JSON 共 16 字节），工具块在启动横幅与最终回答之间折叠显示。
+        // 假工具返回 `{"note":"smoke"}`（规范 JSON 共 16 字节），工具行在启动横幅与最终回答之间显示。
         let banner = frame.find("显示命令");
-        let tool_block = frame.find("▸ ✓ record_note · 16 B");
+        let tool_block = tool_line(&frame, "record_note", 16);
         let answer = frame.find("mock line 03");
         assert!(
             tool_block.is_some()
@@ -384,7 +393,7 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
         })
         .unwrap();
         wait_pty_frame(&mut tui, step(), |frame| {
-            frame.contains("▸ ✓ record_usage · 16 B") && frame.contains("saved usage answer")
+            tool_line(frame, "record_usage", 16).is_some() && frame.contains("saved usage answer")
         });
         let initial = wait_for_usage(&mut tui, Some([600.0, 60.0, 50.0, 0.09, 330.0]), step());
         let list = query(&session, &mut evidence, &["--json", "session", "list"]);
@@ -688,13 +697,15 @@ fn pty_mid_model_reconnect_shows_new_suffix_before_completion() {
             Some(PtyTuiDriver::reconnect(&driver, &world, session.session_id().unwrap()).unwrap());
         let tui = original.as_mut().unwrap();
         tui.wait_for_ready(step()).unwrap();
+        // 在途请求还没有交付任何正文：运行状态是等待中。
         tui.wait_for(step(), |text| {
-            text.contains(INPUT) && text.contains(PREFIX) && text.contains("stream")
+            text.contains(INPUT) && text.contains(PREFIX) && text.contains("等待中")
         })
         .unwrap();
         gate.release_next(step()).unwrap();
         gate.wait_until_stalled(5, step()).unwrap();
-        tui.wait_for(step(), |text| text.contains(OLD)).unwrap();
+        tui.wait_for(step(), |text| text.contains(OLD) && text.contains("生成中"))
+            .unwrap();
         let old_frame = tui.redraw_text(step()).unwrap();
         assert!(
             old_frame.contains(OLD) && !old_frame.contains(NEW),
@@ -724,12 +735,12 @@ fn pty_mid_model_reconnect_shows_new_suffix_before_completion() {
         let tui = replacement.as_mut().unwrap();
         tui.wait_for_ready(step()).unwrap();
         tui.wait_for(step(), |text| {
-            text.contains(INPUT) && text.contains(PREFIX) && text.contains("stream")
+            text.contains(INPUT) && text.contains(PREFIX) && text.contains("生成中")
         })
         .unwrap();
         let resumed = tui.redraw_text(step()).unwrap();
         assert!(
-            resumed.contains(INPUT) && resumed.contains("stream") && !resumed.contains("offline"),
+            resumed.contains(INPUT) && resumed.contains("生成中") && !resumed.contains("已离线"),
             "{resumed}"
         );
         assert_eq!(resumed.matches(PREFIX).count(), 1, "{resumed}");
@@ -1127,10 +1138,10 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         );
         gate.release_next(step()).unwrap();
         let panel_done = wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("panel tool complete") && text.contains("idle")
+            text.contains("panel tool complete") && text.contains("已就绪")
         });
         assert!(
-            panel_done.contains("▸ ✓ read_panel_note · 30 B"),
+            tool_line(&panel_done, "read_panel_note", 30).is_some(),
             "假工具结果应在 TUI 中按实际字节长度显示：{panel_done}"
         );
         let detail = query(
@@ -1153,7 +1164,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         gate.wait_until_stalled(4, step()).unwrap();
         gate.release_next(step()).unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("panel inherited complete") && text.contains("idle")
+            text.contains("panel inherited complete") && text.contains("已就绪")
         });
         let before = support::ipc(&world, step(), json!({"operation":"head","session_id":sid}));
         let before_log = query(&session, &mut evidence, &["--json", "session", "log", sid]);
@@ -1169,7 +1180,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         tui.wait_for(step(), |text| text.contains("panel inherited complete"))
             .unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("gpt-6-luna") && text.contains("off") && text.contains("idle")
+            text.contains("gpt-6-luna") && text.contains("off") && text.contains("已就绪")
         });
         assert_eq!(server.captured_requests().len(), 4);
         // 轮次结束后切换到不支持当前档位 `off` 的模型：出现档位调整 `Info`，状态行显示新模型与档位。
@@ -1252,7 +1263,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         gate.wait_until_stalled(5, step()).unwrap();
         gate.release_next(step()).unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("panel reopened complete") && text.contains("idle")
+            text.contains("panel reopened complete") && text.contains("已就绪")
         });
         let mut watcher = support::Watcher::open(&world, step(), sid);
         let view = watcher.initial();
@@ -1371,7 +1382,7 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
         // 1. 首轮从 TUI 发出普通消息，获得可评论的已关闭助手正文。
         tui.send_line("tui first turn").expect("发送首轮消息失败");
         wait_pty_frame(&mut tui, step(), |frame| {
-            frame.contains("assistant reply target") && frame.contains("idle")
+            frame.contains("assistant reply target") && frame.contains("已就绪")
         });
 
         // 2. 外部 CLI 经 session feed 与 session context-op 追加多渠道输入与上下文编辑，核验 TUI 实时呈现。
@@ -1448,7 +1459,7 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
         tui.send_line("follow up question")
             .expect("提交带评论的普通消息失败");
         let after_dual = wait_pty_frame(&mut tui, step(), |frame| {
-            frame.contains("dual channel reply") && frame.contains("idle")
+            frame.contains("dual channel reply") && frame.contains("已就绪")
         });
         assert!(
             after_dual.contains("USER · tui/comment")

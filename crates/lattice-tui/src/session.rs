@@ -295,6 +295,7 @@ fn append_step(
             blocks.push(Block::Tool {
                 id,
                 name: result.name,
+                arguments: String::new(),
                 state,
             });
         }
@@ -319,6 +320,7 @@ fn append_messages(
                 MessageSemantic::ToolCall { call } => blocks.push(Block::Tool {
                     id: call.invocation_id.to_string(),
                     name: call.name,
+                    arguments: call.arguments.to_string(),
                     state: ToolState::Unknown,
                 }),
                 MessageSemantic::Reasoning { .. } | MessageSemantic::Image { .. } => {}
