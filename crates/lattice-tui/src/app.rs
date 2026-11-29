@@ -254,8 +254,6 @@ pub(crate) struct App {
     /// 已实时显示的提交回执：请求与结果种类。交接报告只省略相同的事实。
     shown_receipts: HashSet<(TurnId, std::mem::Discriminant<SubmissionResult>)>,
     pub(crate) cancel_status: Option<CancelStatus>,
-    /// 已显示的“后台已接管取消；持久终态仍待确认”及其所属的轮；这一轮的结局出现时撤下。
-    taken_notice: Option<(TurnId, BlockId)>,
     /// 启动探测时终端应答了 kitty keyboard protocol 标志查询。
     pub(crate) kitty_keyboard: bool,
     /// Instant of the last Ctrl+C, for the double-press exit rule.
@@ -337,7 +335,6 @@ impl App {
             unknown_submission: None,
             shown_receipts: Default::default(),
             cancel_status: None,
-            taken_notice: None,
             kitty_keyboard,
             last_ctrl_c: None,
             last_quit: None,
@@ -838,7 +835,7 @@ impl App {
                 ..
             } => {
                 self.cancel_status = Some(status);
-                self.push_cancellation(turn_id, status, error.as_ref());
+                self.push_status(cancellation_status(turn_id, status, error.as_ref()));
             }
             // 提交句柄不开视图，不推会话内容；会话内容只取自会话视图。
             LocalUpdate::Head(_)
@@ -934,26 +931,8 @@ impl App {
             Err(error) => (CancelStatus::Unknown, Some(error)),
         };
         self.cancel_status = Some(status);
-        self.push_cancellation(turn_id, status, error.as_ref());
+        self.push_status(cancellation_status(turn_id, status, error.as_ref()));
         self.refresh_phase();
-    }
-
-    /// “后台已接管取消；持久终态仍待确认”只在这一轮的结局出现之前有意义：结局已经显示时不推入，
-    /// 先推入的在结局出现时撤下（见 `settle`）。
-    fn push_cancellation(
-        &mut self,
-        turn_id: TurnId,
-        status: CancelStatus,
-        error: Option<&LocalError>,
-    ) {
-        let taken = status == CancelStatus::Taken && error.is_none();
-        if taken && self.turn_ended(turn_id) {
-            return;
-        }
-        self.push_status(cancellation_status(turn_id, status, error));
-        if taken && let Some(entry) = self.blocks.entries.last() {
-            self.taken_notice = Some((turn_id, entry.id));
-        }
     }
 
     /// 应用循环开始了新的视图：递增重连视图代数，它的首条会话头之后是初始条目。
@@ -1778,9 +1757,6 @@ impl App {
             }
             if ended {
                 self.ended.insert(turn);
-                if let Some((_, id)) = self.taken_notice.take_if(|(taken, _)| *taken == turn) {
-                    self.blocks.entries.retain(|entry| entry.id != id);
-                }
             } else {
                 self.ended.remove(&turn);
             }

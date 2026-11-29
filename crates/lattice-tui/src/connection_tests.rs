@@ -1838,30 +1838,6 @@ async fn elapsed_seconds_tick_while_running() {
     assert!(!app.tick_elapsed(start + std::time::Duration::from_secs(9)));
 }
 
-/// “后台已接管取消；持久终态仍待确认”在这一轮的结局出现时撤下；结局之后才到的不再推入。
-#[test]
-fn cancel_taken_notice_gives_way_to_the_closing() {
-    let mut app = test_app(true);
-    let t = turn(1);
-    open_view(
-        &mut app,
-        head(2, Some(t), true),
-        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
-    );
-    app.apply_cancel_result(t, Ok(true));
-    assert!(transcript(&app).contains("后台已接管取消"));
-    app.apply_view(entry_update(
-        step(2, t, 0).sent().stopped("cancelled").entry(),
-    ));
-    let shown = transcript(&app);
-    assert!(shown.contains("已取消"), "{shown}");
-    assert!(!shown.contains("后台已接管取消"), "{shown}");
-    app.apply_cancel_result(t, Ok(true));
-    let shown = transcript(&app);
-    assert!(!shown.contains("后台已接管取消"), "{shown}");
-    assert!(docked(&app).is_empty() || !docked(&app).contains("后台已接管取消"));
-}
-
 /// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中写“运行中”。
 #[test]
 fn tool_lines_show_arguments_and_static_running() {
