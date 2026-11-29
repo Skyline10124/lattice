@@ -384,6 +384,135 @@ impl From<std::io::Error> for LocalError {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoreUpgradePlan {
+    pub from_version: u32,
+    pub to_version: u32,
+    #[serde(with = "path_bytes")]
+    pub backup_path: PathBuf,
+    #[serde(with = "path_bytes::vec")]
+    pub old_backups: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoreHardCutInfo {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub cut_version: u32,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StoreNoMigrationReason {
+    /// 低于保留起点（`11`），按 ADR 0015 不补转换。
+    BelowRetentionFloor { min_version: u32 },
+    /// 高于当前二进制支持的格式版本（如回退旧二进制）。
+    NewerThanSupported,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoreNoMigrationPathInfo {
+    pub found_version: u32,
+    pub supported_version: u32,
+    pub reason: StoreNoMigrationReason,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StoreFormatStatus {
+    NotInitialized,
+    Current { version: u32 },
+    UpgradeAvailable { plan: StoreUpgradePlan },
+    HardCut { info: StoreHardCutInfo },
+    NoMigrationPath { info: StoreNoMigrationPathInfo },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoreBackupCleanupWarning {
+    #[serde(with = "path_bytes")]
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoreUpgradeReport {
+    pub from_version: u32,
+    pub to_version: u32,
+    #[serde(with = "path_bytes")]
+    pub backup_path: PathBuf,
+    #[serde(with = "path_bytes::vec")]
+    pub removed_old_backups: Vec<PathBuf>,
+    pub cleanup_warnings: Vec<StoreBackupCleanupWarning>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum StoreUpgradeFailureStage {
+    Backup,
+    PrepareTransaction,
+    Transform,
+    Validate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StoreUpgradeResult {
+    /// 已是当前格式，未写或删除副本（重试安全）。
+    AlreadyCurrent { version: u32 },
+    /// 正常提交成功，已清理更早副本（清理失败仅作非致命告警）。
+    Upgraded { report: StoreUpgradeReport },
+    /// 转换链上存在硬切，未写副本，库保持原样。
+    HardCut { info: StoreHardCutInfo },
+    /// 没有可用转换链（低于保留起点 11 或高于当前支持版本），未写副本。
+    NoMigrationPath { info: StoreNoMigrationPathInfo },
+    /// 提交前失败：事务确定未提交，库与既有副本保持原样。
+    BeforeCommitFailed {
+        from_version: u32,
+        to_version: u32,
+        failed_version: u32,
+        stage: StoreUpgradeFailureStage,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "path_bytes::option"
+        )]
+        backup_path: Option<PathBuf>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store: Option<Box<StoreDiagnostic>>,
+    },
+    /// 提交返回错误，经重新打开与整库严格校验后，确认已升级到当前格式；保留全部副本不删除。
+    CommitVerifiedUpgraded {
+        from_version: u32,
+        to_version: u32,
+        #[serde(with = "path_bytes")]
+        backup_path: PathBuf,
+    },
+    /// 提交返回错误，经重新打开核对元信息版本后，确认事务未生效、库仍保持升级前版本；保留全部副本不删除。
+    CommitVerifiedNotUpgraded {
+        from_version: u32,
+        to_version: u32,
+        #[serde(with = "path_bytes")]
+        backup_path: PathBuf,
+    },
+    /// 提交返回错误，且重开核对无法确认实际状态；保留全部副本不删除。
+    CommitOutcomeUnknown {
+        from_version: u32,
+        to_version: u32,
+        #[serde(with = "path_bytes")]
+        backup_path: PathBuf,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store: Option<Box<StoreDiagnostic>>,
+    },
+}
+
 mod path_bytes {
     use std::{
         ffi::OsString,
@@ -402,6 +531,49 @@ mod path_bytes {
     ) -> Result<PathBuf, D::Error> {
         let bytes = Vec::<u8>::deserialize(deserializer)?;
         Ok(PathBuf::from(OsString::from_vec(bytes)))
+    }
+    pub(super) mod option {
+        use super::*;
+
+        pub(crate) fn serialize<S: Serializer>(
+            path: &Option<PathBuf>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            path.as_ref()
+                .map(|path| path.as_os_str().as_bytes())
+                .serialize(serializer)
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<PathBuf>, D::Error> {
+            Ok(Option::<Vec<u8>>::deserialize(deserializer)?
+                .map(|bytes| PathBuf::from(OsString::from_vec(bytes))))
+        }
+    }
+
+    pub(super) mod vec {
+        use super::*;
+
+        pub(crate) fn serialize<S: Serializer>(
+            paths: &[PathBuf],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            paths
+                .iter()
+                .map(|path| path.as_os_str().as_bytes())
+                .collect::<Vec<_>>()
+                .serialize(serializer)
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<PathBuf>, D::Error> {
+            Ok(Vec::<Vec<u8>>::deserialize(deserializer)?
+                .into_iter()
+                .map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
+                .collect())
+        }
     }
 }
 
@@ -773,6 +945,8 @@ pub struct DaemonStatus {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    StoreFormat {},
+    UpgradeStore {},
     Status,
     Stop,
     AuthSet {
@@ -886,6 +1060,8 @@ pub(crate) enum PlannedContextOp<'a> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "response", content = "value", rename_all = "snake_case")]
 pub enum Response {
+    StoreFormat(StoreFormatStatus),
+    UpgradeStore(StoreUpgradeResult),
     Status(DaemonStatus),
     AuthUpdated,
     AuthRemoved(AuthRemoval),
@@ -920,6 +1096,52 @@ mod tests {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     use super::*;
+
+    #[test]
+    fn store_upgrade_paths_and_unknown_fields() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Paths {
+            #[serde(with = "path_bytes::option")]
+            optional: Option<PathBuf>,
+            #[serde(with = "path_bytes::vec")]
+            paths: Vec<PathBuf>,
+        }
+        let path = PathBuf::from(OsStr::from_bytes(b"/tmp/store-\xff\xfe"));
+        for value in [
+            Paths {
+                optional: None,
+                paths: vec![],
+            },
+            Paths {
+                optional: Some(path.clone()),
+                paths: vec![path],
+            },
+        ] {
+            let wire = serde_json::to_value(&value).unwrap();
+            assert_eq!(serde_json::from_value::<Paths>(wire).unwrap(), value);
+        }
+        for operation in ["store_format", "upgrade_store"] {
+            assert!(
+                serde_json::from_value::<Request>(serde_json::json!({"operation": operation}))
+                    .is_ok(),
+                "升级操作应能解码"
+            );
+            assert!(
+                serde_json::from_value::<Request>(
+                    serde_json::json!({"operation": operation, "extra": 1})
+                )
+                .is_err(),
+                "升级操作应拒绝未知字段"
+            );
+        }
+        assert!(
+            serde_json::from_value::<StoreFormatStatus>(
+                serde_json::json!({"status": "current", "version": 11, "extra": 1})
+            )
+            .is_err(),
+            "格式状态应拒绝未知字段"
+        );
+    }
 
     #[test]
     fn request_shapes_preserve_configure_and_submit_identities() {

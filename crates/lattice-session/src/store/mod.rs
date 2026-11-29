@@ -312,3 +312,22 @@ fn with_write_probe<T>(probe: impl Fn(WriteStage) + 'static, f: impl FnOnce() ->
 }
 #[cfg(test)]
 mod tests;
+
+/// 仅供测试在关闭的会话库上改写元信息版本，构造旧版或更新版本夹具。
+#[cfg(any(test, feature = "test-utils"))]
+pub fn rewrite_test_store_meta_version(layout: &StateLayout, version: u32) -> Result<()> {
+    let db = redb::Database::open(layout.lattice_root().join("lattice.redb"))?;
+    let tx = db.begin_write()?;
+    {
+        let mut meta = tx.open_table(codec::META).map_err(codec::table_error)?;
+        for (key, value) in [
+            ("store_kind", serde_json::json!("lattice-session")),
+            ("store_format_version", serde_json::json!(version)),
+        ] {
+            let mut bytes = codec::encode(&value)?;
+            bytes[..4].copy_from_slice(&version.to_be_bytes());
+            meta.insert(key, bytes.as_slice())?;
+        }
+    }
+    tx.commit().map_err(commit_error)
+}

@@ -9,8 +9,8 @@ pub(crate) use lattice_ipc::{
     ImAuthSetReply, ImAuthStatus, ImCredentialStatus, ImMountResult, ImPlatformAuthStatus,
     InspectReply, LocalError, LocalErrorKind, LocalHistory, MAX_HISTORY_TURNS, ModelCandidateQuery,
     RecoveryCause, Request, Response, Result, SessionHead, SessionListRow, StoreDiagnostic,
-    TextUpdate, TriggerRequest, TurnInputItem, TurnLookup, TurnRequest, TurnView, UserInputPart,
-    ViewUpdate, WATCH_TURNS,
+    StoreFormatStatus, StoreUpgradeResult, TextUpdate, TriggerRequest, TurnInputItem, TurnLookup,
+    TurnRequest, TurnView, UserInputPart, ViewUpdate, WATCH_TURNS,
 };
 pub(crate) use lattice_session::store::Page;
 

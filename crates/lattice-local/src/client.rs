@@ -102,6 +102,22 @@ impl LocalClient {
         }
     }
 
+    /// 查询会话库格式；升级期间等待后台完成升级。
+    pub async fn store_format(&self) -> Result<lattice_ipc::StoreFormatStatus> {
+        match self.call(Request::StoreFormat {}).await? {
+            Response::StoreFormat(status) => Ok(status),
+            _ => Err(protocol()),
+        }
+    }
+
+    /// 单次请求升级，不重试，也不自动重新查询。
+    pub async fn upgrade_store(&self) -> Result<lattice_ipc::StoreUpgradeResult> {
+        match self.call(Request::UpgradeStore {}).await? {
+            Response::UpgradeStore(result) => Ok(result),
+            _ => Err(protocol()),
+        }
+    }
+
     pub async fn status(&self) -> Result<DaemonStatus> {
         match self.probe_status(Duration::from_secs(5)).await? {
             StatusProbe::Running { status, .. } => Ok(status),
@@ -1588,5 +1604,87 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod store_upgrade_tests {
+    use super::*;
+    use lattice_ipc::{StoreFormatStatus, StoreUpgradeResult};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+
+    #[tokio::test]
+    async fn store_upgrade_calls_once_and_reports_disconnect_as_transport() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp = Temp(PathBuf::from("/tmp").join(format!("s3-local-{}", uuid::Uuid::new_v4())));
+        let layout = StateLayout::in_state_root(&temp.0);
+        let local = layout.lattice_root().join("local");
+        fs::create_dir_all(&local).unwrap();
+        for path in [layout.lattice_root(), local.as_path()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = local.join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = ipc::read_request::<Request>(&mut stream).await.unwrap();
+                if step == 0 {
+                    assert!(matches!(request, Request::StoreFormat {}));
+                    ipc::ResponseWriter::default()
+                        .write(
+                            &mut stream,
+                            &Response::StoreFormat(StoreFormatStatus::Current { version: 11 }),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(matches!(request, Request::UpgradeStore {}));
+                    if step == 1 {
+                        ipc::ResponseWriter::default()
+                            .write(
+                                &mut stream,
+                                &Response::UpgradeStore(StoreUpgradeResult::AlreadyCurrent {
+                                    version: 11,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                    } else if step == 3 {
+                        stream.write_all(&ipc::MAGIC[..4]).await.unwrap();
+                    }
+                }
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "断线后不应补发升级请求"
+            );
+        });
+        let client = LocalClient::new(layout);
+        assert_eq!(
+            client.store_format().await.unwrap(),
+            StoreFormatStatus::Current { version: 11 }
+        );
+        assert_eq!(
+            client.upgrade_store().await.unwrap(),
+            StoreUpgradeResult::AlreadyCurrent { version: 11 }
+        );
+        for _ in 0..2 {
+            let error = tokio::time::timeout(Duration::from_secs(2), client.upgrade_store())
+                .await
+                .expect("断线应立即返回")
+                .unwrap_err();
+            assert_eq!(error.kind, LocalErrorKind::Transport);
+        }
+        server.await.unwrap();
     }
 }
