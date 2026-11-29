@@ -388,18 +388,8 @@ pub(crate) fn detach_lines(report: DetachReport, viewed: Viewed) -> Vec<String> 
             }
         });
     }
-    // 未关闭时 summary 只说明执行者此刻消失会得到什么，不是结局。是否已结束只采用 app 按已确认的
-    // 会话头与条目作出的判定：报告中的会话头可能早于这一轮被接受，也可能还没等到同一次推送里的
-    // 当前位置条目。
-    let ended = viewed != Viewed::Unknown
-        || report
-            .summary
-            .as_ref()
-            .is_some_and(|summary| summary.progress.is_closed());
     if let Some(status) = report.cancel {
         match status {
-            // “持久终态仍待确认”在这一轮结束后已不成立，由结局代替。
-            CancelStatus::Taken if ended => {}
             CancelStatus::Taken | CancelStatus::Moot => {
                 let message = cancel_message(status);
                 lines.push(format!("{message}：{identity}"))
@@ -422,6 +412,14 @@ pub(crate) fn detach_lines(report: DetachReport, viewed: Viewed) -> Vec<String> 
             "提交结果未知：{identity}；{message}；已知观察与完成结果保持"
         ));
     }
+    // 未关闭时 summary 只说明执行者此刻消失会得到什么，不是结局。是否已结束只采用 app 按已确认的
+    // 会话头与条目作出的判定：报告中的会话头可能早于这一轮被接受，也可能还没等到同一次推送里的
+    // 当前位置条目。
+    let ended = viewed == Viewed::Ended
+        || report
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.progress.is_closed());
     if ended
         && viewed != Viewed::ClosingShown
         && let (Some(turn_id), Some(summary)) = (report.turn_id, &report.summary)

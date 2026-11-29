@@ -1203,13 +1203,6 @@ fn own_messages_carry_their_level() {
     }
 }
 
-fn running_summary(id: TurnId) -> Option<lattice_local::TurnSummary> {
-    match step(2, id, 0).entry() {
-        ConversationEntry::Step { summary, .. } => summary,
-        ConversationEntry::Input { .. } | ConversationEntry::ContextOp { .. } => unreachable!(),
-    }
-}
-
 #[test]
 fn detach_lines_describe_receipts_cancel_and_outcome_in_words() {
     let id = turn(9);
@@ -1256,23 +1249,6 @@ fn detach_lines_describe_receipts_cancel_and_outcome_in_words() {
             .join("\n")
             .contains("失败")
     );
-    // 这一轮已结束时“已接管；持久终态仍待确认”不成立，由结局代替；未结束时照常给出。
-    let taken = |viewed| {
-        detach_lines(
-            DetachReport {
-                cancel: Some(CancelStatus::Taken),
-                cancel_error: None,
-                submission_diagnostic: None,
-                ..report(None, running_summary(id), true)
-            },
-            viewed,
-        )
-        .join("\n")
-    };
-    for viewed in [Viewed::ClosingShown, Viewed::Ended] {
-        assert!(!taken(viewed).contains("持久终态仍待确认"), "{viewed:?}");
-    }
-    assert!(taken(Viewed::Unknown).contains("后台已接管取消；持久终态仍待确认"));
     // 退出报告中的未被接受同样按来源区分：不来自查询的是发出前取消。
     let not_accepted = |recovered| {
         detach_lines(
@@ -1884,19 +1860,6 @@ fn cancel_taken_notice_gives_way_to_the_closing() {
     let shown = transcript(&app);
     assert!(!shown.contains("后台已接管取消"), "{shown}");
     assert!(docked(&app).is_empty() || !docked(&app).contains("后台已接管取消"));
-    // 下一次提交时旧句柄交付的退出报告带着同一个已接管，结局已显示，不再以历史交接重述。
-    app.apply_handoff(DetachReport {
-        session_id: sid(),
-        turn_id: Some(t),
-        submission: None,
-        submission_diagnostic: None,
-        cancel: Some(CancelStatus::Taken),
-        cancel_error: None,
-        head: None,
-        summary: None,
-    });
-    let shown = transcript(&app);
-    assert!(!shown.contains("持久终态仍待确认"), "{shown}");
 }
 
 /// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中写“运行中”。
