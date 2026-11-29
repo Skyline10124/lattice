@@ -14,7 +14,7 @@ use tokio::sync::{oneshot, watch};
 
 fn release_dock(app: &mut App) {
     assert!(app.dock.message_id().is_some(), "Dock 应有暂驻消息");
-    app.apply_action(KeyAction::Insert(' '));
+    app.apply_action(KeyAction::Clear);
     assert!(app.dock.shows_input());
 }
 
@@ -179,28 +179,26 @@ fn browse_hint_tells_what_the_cursor_position_allows() {
     );
 }
 
-/// WARN 标题线右端按焦点写关闭方式：焦点在 Dock 时打字即释放，浏览时只有 Space 释放。
+/// 浏览对话记录时 Esc 先关闭暂驻消息、焦点不动，再按一次才回到输入区；Space 被忽略。
 #[test]
-fn message_close_hint_follows_focus() {
+fn esc_in_browse_closes_the_message_before_leaving() {
     let mut h = comment_app();
     let app = &mut h.app;
-    app.focus = Focus::Dock;
-    app.push_status(status(NoticeLevel::Warn, "careful"));
-    let title_of = |screen: &str| {
-        screen
-            .lines()
-            .find(|line| line.starts_with("── WARN"))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let screen = draw_screen(app);
-    assert!(title_of(&screen).contains("输入以关闭"), "{screen}");
-
     comment_browse(app, "comment target");
+    app.push_status(status(NoticeLevel::Warn, "careful"));
     let screen = draw_screen(app);
-    let title = title_of(&screen);
-    assert!(title.contains("Space 关闭"), "{screen}");
-    assert!(!title.contains("输入以关闭"), "{screen}");
+    let title = screen
+        .lines()
+        .find(|line| line.starts_with("── WARN"))
+        .unwrap_or_default();
+    assert!(title.contains("Esc 关闭"), "{screen}");
+    app.apply_action(KeyAction::Insert(' '));
+    assert!(app.dock.message_id().is_some(), "浏览时 Space 不关闭消息");
+    app.apply_action(KeyAction::Clear);
+    assert!(app.dock.message_id().is_none());
+    assert!(matches!(app.focus, Focus::Transcript(_)));
+    app.apply_action(KeyAction::Clear);
+    assert_eq!(app.focus, Focus::Dock);
 }
 
 #[test]
@@ -2052,7 +2050,7 @@ async fn configuration_failure_shows_the_error_and_keeps_the_input() {
             .await;
         assert_eq!(shown.input, "needs config");
         assert_eq!(shown.phase, TurnPhase::Idle);
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.ctrl('d');
     };
@@ -2148,7 +2146,7 @@ async fn late_receipt_after_unknown_continues_streaming_or_shows_the_rejection()
             remote
                 .wait_within(Duration::from_secs(10), |f| f.dock.contains("提交结果未知"))
                 .await;
-            remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+            remote.press(KeyCode::Esc, KeyModifiers::NONE);
             for c in "new draft".chars() {
                 remote.press(KeyCode::Char(c), KeyModifiers::NONE);
             }
@@ -2183,7 +2181,7 @@ async fn late_receipt_after_unknown_continues_streaming_or_shows_the_rejection()
                 assert!(shown.dock.contains("Ctrl+↑"), "{}", shown.dock);
                 assert_eq!(shown.session, sid());
                 assert_eq!(count(&peer.seen.borrow(), "watch"), 1);
-                remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+                remote.press(KeyCode::Esc, KeyModifiers::NONE);
                 remote.press(KeyCode::Esc, KeyModifiers::NONE);
                 remote.ctrl('d');
             }
@@ -2278,7 +2276,7 @@ async fn idle_timer_runs_only_while_the_head_shows_an_owner() {
                 let shown = remote.wait(|f| !f.connected).await;
                 assert_eq!(shown.phase, TurnPhase::Streaming);
                 assert!(shown.dock.contains("无增量"), "{}", shown.dock);
-                remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+                remote.press(KeyCode::Esc, KeyModifiers::NONE);
             } else {
                 assert!(remote.processed().await.connected, "会话空闲时不计时");
             }
@@ -2418,7 +2416,7 @@ async fn model_and_effort_panels_configure_session_and_submit_uses_configured_he
         let rejected = remote.wait(|f| f.dock.contains("chosen busy")).await;
         assert_eq!(rejected.input, "selected prompt");
         assert!(rejected.statusline.contains("chosen") && rejected.statusline.contains("off"));
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.ctrl('d');
     };
@@ -2599,7 +2597,7 @@ async fn head_change_retargets_effort_and_ignores_old_results_while_new_query_is
             let request = &requests(&seen, "submit").next().unwrap()["request"];
             assert_eq!(request["expected_settings"], json!(settings_version(0x22)));
             remote.wait(|f| f.dock.contains("probe captured")).await;
-            remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+            remote.press(KeyCode::Esc, KeyModifiers::NONE);
             remote.press(KeyCode::Esc, KeyModifiers::NONE);
             remote.ctrl('d');
         };
@@ -3254,7 +3252,7 @@ async fn modified_image_file_after_paste_blocks_submit_and_preserves_input() {
             shown.dock
         );
 
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote
             .wait(|f| f.dock.is_empty() && f.panel.contains("请看图[IMAGE 1 · png · 17 B]"))
             .await;
@@ -3325,7 +3323,7 @@ async fn deleted_image_file_after_paste_blocks_submit_and_preserves_input() {
             .unwrap_or_else(|| panic!("错误应说明输入已保留：{}", shown.dock));
         assert!(!reason.trim().is_empty(), "错误应保留具体读取失败原因");
 
-        remote.press(KeyCode::Char(' '), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote
             .wait(|f| f.dock.is_empty() && f.panel.contains("截图说明[IMAGE 1 · png · 15 B]"))
             .await;

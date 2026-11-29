@@ -91,7 +91,7 @@ impl TuiMockScenario {
             // `Cycle` 按请求轮转、永不收敛到最后一个脚本，因此同一 TUI
             // 会话里的每一次提示词都会重演“首次返回 500、重试后成功”；用于
             // 真机验证告警 Dock 在轮次成功后不会自动消失（§14.3 无自动恢复），
-            // 直到按 Space 释放。
+            // 直到按 Esc 关闭。
             Self::Flaky => SseScript::Cycle {
                 scripts: vec![
                     SseScript::HttpError {

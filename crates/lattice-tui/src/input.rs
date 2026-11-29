@@ -933,8 +933,8 @@ mod tests {
         );
 
         // 释放错误后连续粘贴小图片：前 8 张正常插入，第 9 张因加入后超张数推 Error 且不插入。
-        app.apply_action(KeyAction::Insert(' '));
-        assert!(app.dock.message().is_none(), "空格应释放上一条错误状态");
+        app.apply_action(KeyAction::Clear);
+        assert!(app.dock.message().is_none(), "Esc 应释放上一条错误状态");
         for idx in 1..=8u8 {
             let small = dir.path().join(format!("small_{idx}.png"));
             let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();

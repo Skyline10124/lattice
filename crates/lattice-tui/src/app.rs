@@ -376,8 +376,6 @@ impl App {
                     self.viewport.reveal(row);
                 }
             }
-            // 焦点在对话记录时暂驻消息不阻断其余按键，但无修饰 Space 仍释放它。
-            KeyAction::Insert(' ') if self.dock.message_id().is_some() => self.dock.release(),
             action if matches!(self.focus, Focus::Transcript(_)) => match action {
                 KeyAction::Submit => {
                     if let Focus::Transcript(cursor) = self.focus {
@@ -396,7 +394,9 @@ impl App {
                         self.viewport.reveal(row);
                     }
                 }
-                // 不在编辑时 Esc 只回到输入区；删除草稿用 Delete，避免误删。
+                // 不在编辑时 Esc 先关闭暂驻消息、焦点不动，没有消息时回到输入区；
+                // 删除草稿用 Delete，避免误删。
+                KeyAction::Clear if self.dock.message_id().is_some() => self.dock.release(),
                 KeyAction::Clear => self.focus_input(lines.len()),
                 KeyAction::Delete => {
                     if let Focus::Transcript(cursor) = self.focus
@@ -2194,10 +2194,9 @@ fn help_lines(kitty: bool) -> Vec<String> {
             "输入",
             vec![
                 (newline, "换行"),
-                ("Esc", "清空输入；关闭本面板"),
+                ("Esc", "清空输入；关闭面板、警告或错误"),
                 ("Ctrl+↑/↓", "输入历史"),
                 ("Ctrl+V", "粘贴剪贴板中的图片或文字"),
-                ("Space", "关闭警告或错误，移入对话记录"),
                 ("Ctrl+C", "取消运行中 Turn；空闲清空输入；两秒内再按退出"),
             ],
         ),
@@ -2495,7 +2494,7 @@ mod tests {
         app.apply_action(KeyAction::Submit);
         app.apply_action(KeyAction::ScrollPageUp);
         app.apply_action(KeyAction::ScrollToBottom);
-        app.apply_action(KeyAction::Insert(' '));
+        app.apply_action(KeyAction::Clear);
         let (restored, _) = screen(&mut app, 30, 8);
         assert!(restored.contains("P/M9") && restored.contains("p/m9"));
         assert_eq!(app.input.text(), "hidden draft");
@@ -2672,8 +2671,8 @@ mod tests {
         assert!(transcript(&app).contains("warn-a"));
         app.push_status(status(NoticeLevel::Warn, "warn-c"));
         assert!(docked_is(&app, NoticeLevel::Warn, "warn-c"));
-        // Space：释放当前消息，Space 不进入输入，草稿不变。
-        assert!(app.apply_action(KeyAction::Insert(' ')).is_none());
+        // Esc：释放当前消息，不清空输入，草稿不变。
+        assert!(app.apply_action(KeyAction::Clear).is_none());
         assert!(app.dock.shows_input());
         assert_eq!(app.input.text(), "draft");
         let order: Vec<usize> = ["warn-0", "warn-a", "info-i", "commit-b", "warn-c"]
@@ -2705,10 +2704,10 @@ mod tests {
         shown[0]
     }
 
-    /// Dock 模块栈的四种状态与两种按键：栈顶是面板时只有 Esc 关闭，栈顶是消息时只有
-    /// 无修饰 Space 释放；另一种按键不动栈，也不改不可见的输入。
+    /// Dock 模块栈的四种状态：Esc 每次只关闭栈顶的面板或消息，不改不可见的输入；
+    /// 栈顶是帮助面板时无修饰 Space 被忽略。
     #[test]
-    fn dock_stack_shows_the_top_module_and_routes_space_and_esc() {
+    fn dock_stack_shows_the_top_module_and_esc_closes_it() {
         #[derive(Debug)]
         enum Step {
             Help,
@@ -2727,10 +2726,8 @@ mod tests {
                 "输入区、消息",
                 vec![
                     (Notice(NoticeLevel::Warn), "WARN"),
-                    (Esc, "WARN"),
                     (Notice(NoticeLevel::Error), "ERROR"),
-                    (Esc, "ERROR"),
-                    (Space, "USER"),
+                    (Esc, "USER"),
                 ],
             ),
             (
@@ -2738,8 +2735,7 @@ mod tests {
                 vec![
                     (Help, "HELP"),
                     (Notice(NoticeLevel::Warn), "WARN"),
-                    (Esc, "WARN"),
-                    (Space, "HELP"),
+                    (Esc, "HELP"),
                     (Space, "HELP"),
                     (Esc, "USER"),
                 ],
@@ -2922,14 +2918,22 @@ mod tests {
                 "retry please now ",
                 "{level:?}：Shift+Space 插入空格"
             );
-            // 无修饰 Space 仍只释放消息。
+            // 无修饰 Space 与其他字符一样关闭消息后照常输入。
             app.push_status(status(level.clone(), "space"));
             handle_input_event(
                 &mut app,
                 Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
             );
             assert!(app.dock.message_id().is_none());
-            assert_eq!(app.input.text(), "retry please now ");
+            assert_eq!(app.input.text(), "retry please now  ");
+            // Esc 只关闭消息，不清空输入。
+            app.push_status(status(level.clone(), "esc"));
+            handle_input_event(
+                &mut app,
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            );
+            assert!(app.dock.message_id().is_none());
+            assert_eq!(app.input.text(), "retry please now  ");
         }
         // 消息压在选择面板上时，字符进入露出的面板过滤框，而不是不可见的输入区。
         let mut app = test_app(true);
@@ -2964,7 +2968,6 @@ mod tests {
             app.input.set_text("draft");
             app.push_status(status(level, "blocked"));
             for code in [
-                KeyCode::Esc,
                 KeyCode::Enter,
                 KeyCode::Backspace,
                 KeyCode::Delete,
@@ -3039,7 +3042,7 @@ mod tests {
             assert_eq!(app.input.text(), "draft");
             handle_input_event(
                 &mut app,
-                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             );
             assert!(app.dock.shows_input());
             assert_eq!(app.input.text(), "draft", "释放键被消费");
