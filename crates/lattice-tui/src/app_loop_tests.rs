@@ -179,6 +179,30 @@ fn browse_hint_tells_what_the_cursor_position_allows() {
     );
 }
 
+/// WARN 标题线右端按焦点写关闭方式：焦点在 Dock 时打字即释放，浏览时只有 Space 释放。
+#[test]
+fn message_close_hint_follows_focus() {
+    let mut h = comment_app();
+    let app = &mut h.app;
+    app.focus = Focus::Dock;
+    app.push_status(status(NoticeLevel::Warn, "careful"));
+    let title_of = |screen: &str| {
+        screen
+            .lines()
+            .find(|line| line.starts_with("── WARN"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let screen = draw_screen(app);
+    assert!(title_of(&screen).contains("输入以关闭"), "{screen}");
+
+    comment_browse(app, "comment target");
+    let screen = draw_screen(app);
+    let title = title_of(&screen);
+    assert!(title.contains("Space 关闭"), "{screen}");
+    assert!(!title.contains("输入以关闭"), "{screen}");
+}
+
 #[test]
 fn quit_with_unsent_comments_needs_a_second_request() {
     let mut h = comment_app();

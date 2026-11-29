@@ -386,6 +386,8 @@ struct PanelModule<'a> {
 
 struct MessageModule<'a> {
     status: &'a Status,
+    /// 焦点在 Dock 时打字即释放消息；浏览对话记录时只有 Space 释放。
+    focused: bool,
 }
 
 pub(crate) enum DockIntent {
@@ -403,7 +405,10 @@ pub(crate) enum DockIntent {
 impl<'a> Dock<'a> {
     pub(crate) fn new(app: &'a App) -> Self {
         let top = match (app.dock.message(), &app.dock.panel) {
-            (Some(status), _) => Module::Message(MessageModule { status }),
+            (Some(status), _) => Module::Message(MessageModule {
+                status,
+                focused: matches!(app.focus, Focus::Dock),
+            }),
             (None, Some(panel)) => Module::Panel(PanelModule { panel }),
             (None, None) => Module::Input(InputModule {
                 input: &app.input,
@@ -670,11 +675,16 @@ impl MessageModule<'_> {
             // `DockState::offer` 不接 Info；这一支只为穷尽匹配，沿用对话记录中的暗色。
             NoticeLevel::Info => ("INFO", Role::DimMeta, Role::DimMeta),
         };
+        let hint = if self.focused {
+            "输入以关闭"
+        } else {
+            "Space 关闭"
+        };
         frame.render_widget(
             Paragraph::new(title_line(
                 label,
                 title_role,
-                &["Space 关闭".into()],
+                &[hint.into()],
                 title.width as usize,
             )),
             title,
