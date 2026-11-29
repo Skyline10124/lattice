@@ -293,11 +293,24 @@ impl Drop for CleanupGuard {
 }
 struct UpgradeGuard {
     backend: Arc<Backend>,
+    unknown: bool,
+}
+
+impl crate::stores::UpgradeRegistration for UpgradeGuard {
+    fn outcome_unknown(&mut self) {
+        self.unknown = true;
+    }
 }
 
 impl Drop for UpgradeGuard {
     fn drop(&mut self) {
-        lock(&self.backend.admission).store_upgrade = None;
+        let mut state = lock(&self.backend.admission);
+        // 提交结果未知或升级 worker panic 时结果不明；与排空超时共用同一记录，只计一次。
+        if let Some(operation) = state.store_upgrade.take()
+            && (self.unknown || std::thread::panicking())
+        {
+            state.count_unconfirmed(&operation);
+        }
         self.backend.changed.send_modify(|v| *v += 1);
     }
 }
@@ -1453,6 +1466,7 @@ impl Backend {
             state.store_upgrade = Some(Arc::new(OperationRecord::default()));
             UpgradeGuard {
                 backend: self.clone(),
+                unknown: false,
             }
         };
         self.stores

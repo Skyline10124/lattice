@@ -137,6 +137,17 @@ impl
     }
 }
 
+/// 后台登记的在途升级；随升级 worker 结束释放。
+pub(crate) trait UpgradeRegistration: Send + 'static {
+    /// 升级结果为 `CommitOutcomeUnknown` 时调用，早于释放登记。
+    fn outcome_unknown(&mut self);
+}
+
+#[cfg(test)]
+impl UpgradeRegistration for () {
+    fn outcome_unknown(&mut self) {}
+}
+
 #[cfg(test)]
 pub(crate) trait StoreUpgradeOps: Send + Sync {
     fn query(
@@ -417,7 +428,7 @@ impl StoreManager {
 
     pub(crate) async fn upgrade_store(
         self: &Arc<Self>,
-        guard: impl Send + 'static,
+        guard: impl UpgradeRegistration,
     ) -> Result<lattice_ipc::StoreUpgradeResult> {
         use crate::local::presentation;
         use lattice_ipc::StoreUpgradeResult as W;
@@ -450,7 +461,7 @@ impl StoreManager {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
             // 排空登记晚于租约收尾释放，避免停机先观察到在途操作归零。
-            let _guard = guard;
+            let mut guard = guard;
             let mut lease = UpgradeLease {
                 manager: manager.clone(),
                 write: Some(write),
@@ -490,12 +501,12 @@ impl StoreManager {
                     to_version,
                     backup_path,
                 } => {
-                    return Ok(manager.verify_upgrade(
-                        &mut lease,
-                        from_version,
-                        to_version,
-                        backup_path,
-                    ));
+                    let result =
+                        manager.verify_upgrade(&mut lease, from_version, to_version, backup_path);
+                    if matches!(result, W::CommitOutcomeUnknown { .. }) {
+                        guard.outcome_unknown();
+                    }
+                    return Ok(result);
                 }
             };
             lease.finish(StoreState::Unopened);
