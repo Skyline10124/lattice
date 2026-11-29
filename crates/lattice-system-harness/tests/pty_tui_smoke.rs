@@ -58,6 +58,7 @@ fn two_step_script() -> lattice_system_harness::SseScript {
 
 /// 成功的工具行：`✓ <工具名> <截断的参数> · <字节数> B`，返回它在屏幕文字中的位置。
 /// 屏幕文字按空白拼成一行，工具行的结尾以下一个 `✓` 之前为界。
+#[cfg(feature = "fake-tools")]
 fn tool_line(frame: &str, name: &str, bytes: usize) -> Option<usize> {
     let start = frame.find(&format!("✓ {name} "))?;
     let rest = &frame[start + '✓'.len_utf8()..];
