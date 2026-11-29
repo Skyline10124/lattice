@@ -47,9 +47,11 @@ pub use lattice_ipc::{
     RecoveryNeed, RequestConflict, Result, RetryNotice, RetryPolicy, RetryPolicyError,
     RevocationStatus, SessionHead, SessionListRow, SessionLog, SessionRecord, SessionUsage,
     SettingsVersion, SlotDetail, SlotReason, SlotState, StepDetail, StepEnd, StepKey, StepProgress,
-    StoreDiagnostic, SubmissionReceipt, SubmissionResult, SubmissionUpdate, TextSegment,
-    TextUpdate, TriggerRequest, TurnDetail, TurnInputItem, TurnLookup, TurnRef, TurnRequest,
-    TurnSummary, TurnTimeout, TurnTimeoutError, TurnUsageRow, TurnView, UsageSummary,
+    StoreBackupCleanupWarning, StoreDiagnostic, StoreFormatStatus, StoreHardCutInfo,
+    StoreNoMigrationPathInfo, StoreNoMigrationReason, StoreUpgradeFailureStage, StoreUpgradePlan,
+    StoreUpgradeReport, StoreUpgradeResult, SubmissionReceipt, SubmissionResult, SubmissionUpdate,
+    TextSegment, TextUpdate, TriggerRequest, TurnDetail, TurnInputItem, TurnLookup, TurnRef,
+    TurnRequest, TurnSummary, TurnTimeout, TurnTimeoutError, TurnUsageRow, TurnView, UsageSummary,
     UserInputPart, ViewUpdate, WATCH_TURNS, parse_drain_timeout,
 };
 pub use lattice_store::{PrivateDirectory, StateLayout, xdg_state_root};

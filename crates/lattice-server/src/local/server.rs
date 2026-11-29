@@ -198,6 +198,7 @@ pub(super) struct Admission {
     sessions: HashMap<SessionId, Arc<Owner>>,
     owners: Vec<Arc<Owner>>,
     cleanups: Vec<Arc<OperationRecord>>,
+    store_upgrade: Option<Arc<OperationRecord>>,
     pub(super) diagnostics: HashMap<TurnId, LocalError>,
     unconfirmed_operations: usize,
 }
@@ -210,6 +211,7 @@ impl Default for Admission {
             sessions: HashMap::new(),
             owners: Vec::new(),
             cleanups: Vec::new(),
+            store_upgrade: None,
             diagnostics: HashMap::new(),
             unconfirmed_operations: 0,
         }
@@ -289,6 +291,17 @@ impl Drop for CleanupGuard {
         self.backend.changed.send_modify(|v| *v += 1);
     }
 }
+struct UpgradeGuard {
+    backend: Arc<Backend>,
+}
+
+impl Drop for UpgradeGuard {
+    fn drop(&mut self) {
+        lock(&self.backend.admission).store_upgrade = None;
+        self.backend.changed.send_modify(|v| *v += 1);
+    }
+}
+
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().expect("backend lock poisoned")
 }
@@ -385,7 +398,7 @@ impl Backend {
         let StopPhase::Draining { deadline } = state.stop else {
             return DrainDecision::Running;
         };
-        if state.owners.is_empty() && state.cleanups.is_empty() {
+        if state.owners.is_empty() && state.cleanups.is_empty() && state.store_upgrade.is_none() {
             let status = self.status_locked(&state);
             state.stop = StopPhase::Finished { status };
             self.changed.send_modify(|v| *v += 1);
@@ -398,6 +411,7 @@ impl Backend {
                 .iter()
                 .map(|owner| owner.operation.clone())
                 .chain(state.cleanups.iter().cloned())
+                .chain(state.store_upgrade.iter().cloned())
                 .collect();
             for op in &active_ops {
                 state.count_unconfirmed(op);
@@ -526,7 +540,7 @@ impl Backend {
     #[cfg(test)]
     fn has_active_work(&self) -> bool {
         let state = lock(&self.admission);
-        !state.owners.is_empty() || !state.cleanups.is_empty()
+        !state.owners.is_empty() || !state.cleanups.is_empty() || state.store_upgrade.is_some()
     }
     #[cfg(test)]
     fn has_cleanups(&self) -> bool {
@@ -1417,8 +1431,40 @@ impl Backend {
             }
         }
     }
+    async fn store_format(self: &Arc<Self>) -> Result<StoreFormatStatus> {
+        self.stores
+            .query_store_format()
+            .await
+            .map_err(LocalError::from)
+    }
+
+    async fn upgrade_store(self: &Arc<Self>) -> Result<StoreUpgradeResult> {
+        let guard = {
+            let mut state = lock(&self.admission);
+            if state.is_stopping() {
+                return Err(LocalError::new(
+                    LocalErrorKind::Stopping,
+                    "后台正在停止，拒绝升级会话库",
+                ));
+            }
+            if state.store_upgrade.is_some() {
+                return Err(ApiError::StoreUpgrading.into());
+            }
+            state.store_upgrade = Some(Arc::new(OperationRecord::default()));
+            UpgradeGuard {
+                backend: self.clone(),
+            }
+        };
+        self.stores
+            .upgrade_store(guard)
+            .await
+            .map_err(LocalError::from)
+    }
+
     async fn dispatch(self: &Arc<Self>, request: Request) -> Result<Response> {
         match request {
+            Request::StoreFormat {} => self.store_format().await.map(Response::StoreFormat),
+            Request::UpgradeStore {} => self.upgrade_store().await.map(Response::UpgradeStore),
             Request::Status => Ok(Response::Status(self.status())),
             Request::AuthSet { provider, key } => {
                 let auth = super::auth::store(self.home.as_deref())?;
@@ -2544,3 +2590,7 @@ pub(super) fn redact_model_candidates(
 #[cfg(test)]
 #[path = "server_cancel_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "server_store_upgrade_tests.rs"]
+mod store_upgrade_tests;

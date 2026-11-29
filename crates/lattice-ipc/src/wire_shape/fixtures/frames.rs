@@ -35,9 +35,11 @@ use crate::{
     FeedRequest, ImAuthRemoveReply, ImAuthSetReply, ImAuthStatus, ImCredentialStatus,
     ImMountResult, ImPlatformAuthStatus, InspectReply, LocalError, LocalErrorKind, LocalHistory,
     LoginAction, LoginResponse, ModelCandidateQuery, RecoveryCause, RecoveryNeed, Request,
-    Response, RevocationStatus, SessionHead, SessionListRow, StoreDiagnostic, TextSegment,
-    TextUpdate, TriggerRequest, TurnInputItem, TurnLookup, TurnRef, TurnRequest, TurnView,
-    UserInputPart, ViewUpdate,
+    Response, RevocationStatus, SessionHead, SessionListRow, StoreBackupCleanupWarning,
+    StoreDiagnostic, StoreFormatStatus, StoreHardCutInfo, StoreNoMigrationPathInfo,
+    StoreNoMigrationReason, StoreUpgradeFailureStage, StoreUpgradePlan, StoreUpgradeReport,
+    StoreUpgradeResult, TextSegment, TextUpdate, TriggerRequest, TurnInputItem, TurnLookup,
+    TurnRef, TurnRequest, TurnView, UserInputPart, ViewUpdate,
 };
 
 fn daemon_status_sample() -> DaemonStatus {
@@ -347,6 +349,7 @@ fn trigger_request_minimal() -> TriggerRequest {
 }
 
 pub(super) fn register(book: &mut CaseBook) {
+    register_store_upgrade(book);
     let success = scenario_success_tool_then_finish();
     let retried = scenario_retry_then_success();
     let tool_failed = scenario_tool_failed();
@@ -692,6 +695,8 @@ pub(super) fn register(book: &mut CaseBook) {
         book,
         "request",
         Request {
+            ("store_format", Request::StoreFormat {} => Request::StoreFormat {}),
+            ("upgrade_store", Request::UpgradeStore {} => Request::UpgradeStore {}),
             ("status", Request::Status => Request::Status),
             ("stop", Request::Stop => Request::Stop),
             (
@@ -987,6 +992,8 @@ pub(super) fn register(book: &mut CaseBook) {
         book,
         "response",
         Response {
+            ("store_format", Response::StoreFormat(_) => Response::StoreFormat(StoreFormatStatus::Current { version: 11 })),
+            ("upgrade_store", Response::UpgradeStore(_) => Response::UpgradeStore(StoreUpgradeResult::AlreadyCurrent { version: 11 })),
             ("status", Response::Status(_) => Response::Status(daemon_status_sample())),
             ("auth_updated", Response::AuthUpdated => Response::AuthUpdated),
             ("auth_removed", Response::AuthRemoved(_) => Response::AuthRemoved(auth_removal_full.clone())),
@@ -1309,5 +1316,124 @@ pub(super) fn register(book: &mut CaseBook) {
     book.insert(
         "frame/login/outcome_cancelled",
         &LoginResponse::AuthLoginResult(AuthLoginOutcome::Cancelled {}),
+    );
+}
+
+fn register_store_upgrade(book: &mut CaseBook) {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let backup = PathBuf::from(OsStr::from_bytes(
+        b"/var/lib/lattice-\xff\xfe/lattice.redb.v11.bak",
+    ));
+    let plan = StoreUpgradePlan {
+        from_version: 11,
+        to_version: 12,
+        backup_path: backup.clone(),
+        old_backups: vec![
+            PathBuf::from("/var/lib/lattice.redb.v9.bak"),
+            PathBuf::from("/var/lib/lattice.redb.v10.bak"),
+        ],
+    };
+    let warning = StoreBackupCleanupWarning {
+        path: plan.old_backups[0].clone(),
+        reason: "删除副本失败".into(),
+    };
+    let report = StoreUpgradeReport {
+        from_version: 11,
+        to_version: 12,
+        backup_path: backup.clone(),
+        removed_old_backups: vec![plan.old_backups[1].clone()],
+        cleanup_warnings: vec![warning.clone()],
+    };
+    let hard_cut = StoreHardCutInfo {
+        from_version: 11,
+        to_version: 12,
+        cut_version: 12,
+        reason: "旧字段无法转换".into(),
+    };
+    let below = StoreNoMigrationPathInfo {
+        found_version: 10,
+        supported_version: 11,
+        reason: StoreNoMigrationReason::BelowRetentionFloor { min_version: 11 },
+    };
+    let newer = StoreNoMigrationPathInfo {
+        found_version: 12,
+        supported_version: 11,
+        reason: StoreNoMigrationReason::NewerThanSupported,
+    };
+    book.insert_struct_pair(
+        "store_upgrade_plan",
+        &plan,
+        &StoreUpgradePlan {
+            old_backups: vec![],
+            ..plan.clone()
+        },
+    );
+    book.insert_struct_pair(
+        "store_upgrade_report",
+        &report,
+        &StoreUpgradeReport {
+            removed_old_backups: vec![],
+            cleanup_warnings: vec![],
+            ..report.clone()
+        },
+    );
+    book.insert("fragment/store_backup_cleanup_warning/sample", &warning);
+    book.insert("fragment/store_hard_cut_info/sample", &hard_cut);
+    book.insert(
+        "fragment/store_no_migration_path_info/below_retention_floor",
+        &below,
+    );
+    book.insert(
+        "fragment/store_no_migration_path_info/newer_than_supported",
+        &newer,
+    );
+    enum_fragments!(book, "store_no_migration_reason", StoreNoMigrationReason {
+        ("below_retention_floor", StoreNoMigrationReason::BelowRetentionFloor { .. } => below.reason),
+        ("newer_than_supported", StoreNoMigrationReason::NewerThanSupported => newer.reason),
+    });
+    enum_fragments!(book, "store_format_status", StoreFormatStatus {
+        ("not_initialized", StoreFormatStatus::NotInitialized => StoreFormatStatus::NotInitialized),
+        ("current", StoreFormatStatus::Current { .. } => StoreFormatStatus::Current { version: 11 }),
+        ("upgrade_available", StoreFormatStatus::UpgradeAvailable { .. } => StoreFormatStatus::UpgradeAvailable { plan: plan.clone() }),
+        ("hard_cut", StoreFormatStatus::HardCut { .. } => StoreFormatStatus::HardCut { info: hard_cut.clone() }),
+        ("no_migration_path", StoreFormatStatus::NoMigrationPath { .. } => StoreFormatStatus::NoMigrationPath { info: below }),
+    });
+    enum_fragments!(book, "store_upgrade_failure_stage", StoreUpgradeFailureStage {
+        ("backup", StoreUpgradeFailureStage::Backup => StoreUpgradeFailureStage::Backup),
+        ("prepare_transaction", StoreUpgradeFailureStage::PrepareTransaction => StoreUpgradeFailureStage::PrepareTransaction),
+        ("transform", StoreUpgradeFailureStage::Transform => StoreUpgradeFailureStage::Transform),
+        ("validate", StoreUpgradeFailureStage::Validate => StoreUpgradeFailureStage::Validate),
+    });
+    enum_fragments!(book, "store_upgrade_result", StoreUpgradeResult {
+        ("already_current", StoreUpgradeResult::AlreadyCurrent { .. } => StoreUpgradeResult::AlreadyCurrent { version: 11 }),
+        ("upgraded", StoreUpgradeResult::Upgraded { .. } => StoreUpgradeResult::Upgraded { report: report.clone() }),
+        ("hard_cut", StoreUpgradeResult::HardCut { .. } => StoreUpgradeResult::HardCut { info: hard_cut.clone() }),
+        ("no_migration_path", StoreUpgradeResult::NoMigrationPath { .. } => StoreUpgradeResult::NoMigrationPath { info: newer }),
+        ("before_commit_failed", StoreUpgradeResult::BeforeCommitFailed { .. } => StoreUpgradeResult::BeforeCommitFailed { from_version: 11, to_version: 12, failed_version: 12, stage: StoreUpgradeFailureStage::Validate, backup_path: Some(backup.clone()), reason: "会话库校验发现损坏".into(), store: Some(Box::new(StoreDiagnostic::Corruption { table: "nodes".into(), key: "1".into() })) }),
+        ("commit_verified_upgraded", StoreUpgradeResult::CommitVerifiedUpgraded { .. } => StoreUpgradeResult::CommitVerifiedUpgraded { from_version: 11, to_version: 12, backup_path: backup.clone() }),
+        ("commit_verified_not_upgraded", StoreUpgradeResult::CommitVerifiedNotUpgraded { .. } => StoreUpgradeResult::CommitVerifiedNotUpgraded { from_version: 11, to_version: 12, backup_path: backup.clone() }),
+        ("commit_outcome_unknown", StoreUpgradeResult::CommitOutcomeUnknown { .. } => StoreUpgradeResult::CommitOutcomeUnknown { from_version: 11, to_version: 12, backup_path: backup.clone(), reason: "无法核对提交结果".into(), store: Some(Box::new(StoreDiagnostic::Corruption { table: "nodes".into(), key: "1".into() })) }),
+    });
+    book.insert(
+        "frame/response/upgrade_store/before_commit_failed_minimal",
+        &Response::UpgradeStore(StoreUpgradeResult::BeforeCommitFailed {
+            from_version: 11,
+            to_version: 12,
+            failed_version: 11,
+            stage: StoreUpgradeFailureStage::Backup,
+            backup_path: None,
+            reason: "写出副本失败".into(),
+            store: None,
+        }),
+    );
+    book.insert(
+        "frame/response/upgrade_store/commit_outcome_unknown_minimal",
+        &Response::UpgradeStore(StoreUpgradeResult::CommitOutcomeUnknown {
+            from_version: 11,
+            to_version: 12,
+            backup_path: backup,
+            reason: "无法核对提交结果".into(),
+            store: None,
+        }),
     );
 }

@@ -26,6 +26,8 @@ pub enum ApiError {
     Busy(String),
     #[error("store unavailable: {0}")]
     StoreUnavailable(String),
+    #[error("会话库正在升级，暂不接受访问会话库的请求")]
+    StoreUpgrading,
     #[error("session store: {0}")]
     Store(Arc<StoreError>),
     #[error("store worker failed; result unknown")]
@@ -65,7 +67,8 @@ impl ApiError {
             | Self::Conflict(_)
             | Self::Internal(_)
             | Self::Busy(_)
-            | Self::StoreUnavailable(_) => false,
+            | Self::StoreUnavailable(_)
+            | Self::StoreUpgrading => false,
         }
     }
     /// 失败的写入可能已经生效。禁写在写事务开始前拒绝，确定未生效，不属于此类。
@@ -83,7 +86,8 @@ impl ApiError {
             | Self::Conflict(_)
             | Self::Internal(_)
             | Self::Busy(_)
-            | Self::StoreUnavailable(_) => false,
+            | Self::StoreUnavailable(_)
+            | Self::StoreUpgrading => false,
         }
     }
 }

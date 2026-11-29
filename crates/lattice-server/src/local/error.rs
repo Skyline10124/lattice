@@ -25,6 +25,9 @@ impl From<ApiError> for LocalError {
             ApiError::Busy(_) => (Busy, "session is busy"),
             ApiError::StoreUnavailable(_) => (StoreUnavailable, "store unavailable"),
             ApiError::Internal(_) => (Internal, "operation failed; inspect durable state"),
+            ApiError::StoreUpgrading => {
+                (StoreUnavailable, "会话库正在升级，暂不接受访问会话库的请求")
+            }
             ApiError::WorkerFailed => return Self::recovery(RecoveryCause::WorkerFailed),
             ApiError::Store(error) => {
                 let mut result = Self::new(StoreUnavailable, "session store unavailable");
@@ -260,6 +263,20 @@ mod tests {
             local_err.kind,
             LocalErrorKind::BadRequest,
             "上下文错误经 LocalError 转换后必须为 BadRequest"
+        );
+    }
+
+    #[test]
+    fn store_upgrading_is_a_definite_rejection() {
+        let error = ApiError::StoreUpgrading;
+        assert!(!error.requires_reopen());
+        assert!(!error.outcome_unknown());
+        assert_eq!(
+            LocalError::from(error),
+            LocalError::new(
+                LocalErrorKind::StoreUnavailable,
+                "会话库正在升级，暂不接受访问会话库的请求"
+            )
         );
     }
 }
