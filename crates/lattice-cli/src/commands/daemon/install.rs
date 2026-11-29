@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use super::store_upgrade::{self, UpgradeCommand};
 use clap::Args;
 use lattice_local::{
     DrainTimeout, LocalClient, LocalError, LocalErrorKind, StateLayout, StatusProbe,
@@ -29,6 +30,13 @@ const SERVICE_UNIT_NAME: &str = "lattice.service";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct RestartArgs {
+    /// 发现旧版会话库时直接升级，跳过终端确认
+    #[arg(long = "upgrade-store")]
+    pub(crate) upgrade_store: bool,
+}
+
 #[derive(Args, Debug, Clone)]
 pub(crate) struct InstallArgs {
     /// 停机排空上限，支持 ms/s/m，默认 60s
@@ -41,17 +49,29 @@ pub(crate) struct InstallArgs {
         value_parser = parse_drain_timeout
     )]
     pub(crate) drain_timeout: DrainTimeout,
+    /// 发现旧版会话库时直接升级，跳过终端确认
+    #[arg(long = "upgrade-store")]
+    pub(crate) upgrade_store: bool,
 }
 
 pub(super) async fn run(args: InstallArgs) -> ExitCode {
     match execute_install(args.drain_timeout.as_duration()).await {
-        Ok((unit_path, notice)) => {
-            println!("已写入 unit 文件：{}", unit_path.display());
-            println!("已启用并启动服务 {SERVICE_UNIT_NAME}。");
-            if let Some(notice) = notice {
-                eprintln!("{notice}");
+        Ok(verified) => {
+            let mut out = io::stdout();
+            let _ = writeln!(out, "已写入 unit 文件：{}", verified.unit_path.display());
+            let _ = writeln!(out, "已启用并启动服务 {SERVICE_UNIT_NAME}。");
+            let _ = out.flush();
+            if let Some(notice) = verified.notice {
+                let mut err = io::stderr();
+                let _ = writeln!(err, "{notice}");
+                let _ = err.flush();
             }
-            ExitCode::SUCCESS
+            store_upgrade::check_and_upgrade_store(
+                &verified.state_root,
+                UpgradeCommand::Install,
+                args.upgrade_store,
+            )
+            .await
         }
         Err(error) => {
             eprintln!("错误：{}", error.message);
@@ -83,21 +103,33 @@ impl ServiceAction {
 }
 
 pub(super) async fn run_start() -> ExitCode {
-    run_service_action(ServiceAction::Start).await
+    run_service_action(ServiceAction::Start, false).await
 }
 
-pub(super) async fn run_restart() -> ExitCode {
-    run_service_action(ServiceAction::Restart).await
+pub(super) async fn run_restart(args: RestartArgs) -> ExitCode {
+    run_service_action(ServiceAction::Restart, args.upgrade_store).await
 }
 
-async fn run_service_action(action: ServiceAction) -> ExitCode {
+async fn run_service_action(action: ServiceAction, upgrade_store: bool) -> ExitCode {
     match execute_service_action(action).await {
-        Ok(notice) => {
-            println!("{}", action.success_message());
-            if let Some(notice) = notice {
-                eprintln!("{notice}");
+        Ok(verified) => {
+            let mut out = io::stdout();
+            let _ = writeln!(out, "{}", action.success_message());
+            let _ = out.flush();
+            if let Some(notice) = verified.notice {
+                let mut err = io::stderr();
+                let _ = writeln!(err, "{notice}");
+                let _ = err.flush();
             }
-            ExitCode::SUCCESS
+            if action == ServiceAction::Start {
+                return ExitCode::SUCCESS;
+            }
+            store_upgrade::check_and_upgrade_store(
+                &verified.state_root,
+                UpgradeCommand::Restart,
+                upgrade_store,
+            )
+            .await
         }
         Err(error) => {
             eprintln!("错误：{}", error.message);
@@ -116,13 +148,25 @@ fn resolve_state_root() -> Result<PathBuf, LocalError> {
     })
 }
 
-async fn execute_service_action(action: ServiceAction) -> Result<Option<String>, LocalError> {
+struct ServiceVerified {
+    state_root: PathBuf,
+    notice: Option<String>,
+}
+
+struct InstallVerified {
+    unit_path: PathBuf,
+    state_root: PathBuf,
+    notice: Option<String>,
+}
+
+async fn execute_service_action(action: ServiceAction) -> Result<ServiceVerified, LocalError> {
     let state_root = resolve_state_root()?;
     let verb = action.systemctl_verb();
     let Err(reason) =
         run_systemctl(vec!["--user".into(), verb.into(), SERVICE_UNIT_NAME.into()]).await
     else {
-        return verify_service_action_backend(action, &state_root).await;
+        let notice = verify_service_action_backend(action, &state_root).await?;
+        return Ok(ServiceVerified { state_root, notice });
     };
 
     if is_unit_not_found().await {
@@ -175,7 +219,7 @@ fn exit_code_for_kind(kind: LocalErrorKind) -> u8 {
     }
 }
 
-async fn execute_install(drain_timeout: Duration) -> Result<(PathBuf, Option<String>), LocalError> {
+async fn execute_install(drain_timeout: Duration) -> Result<InstallVerified, LocalError> {
     let current_exe = std::env::current_exe().map_err(|error| {
         LocalError::new(
             LocalErrorKind::BadRequest,
@@ -243,7 +287,11 @@ async fn execute_install(drain_timeout: Duration) -> Result<(PathBuf, Option<Str
     )
     .await?;
 
-    Ok((unit_path, notice))
+    Ok(InstallVerified {
+        unit_path,
+        state_root,
+        notice,
+    })
 }
 
 /// 定位并核验与 `current_exe` 同目录下的 `lattice-daemon`：必须存在、是普通文件且对当前有效用户身份可执行。

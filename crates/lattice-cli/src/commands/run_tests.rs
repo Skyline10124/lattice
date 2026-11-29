@@ -590,3 +590,32 @@ fn human_and_json_tool_failure_renders_tool_error_without_legacy_evidence() {
         "fake-tool-v1"
     );
 }
+
+#[test]
+fn unsupported_store_versions_keep_json_and_add_human_guidance() {
+    for (found, supported, hint) in [
+        (
+            10,
+            11,
+            "提示：会话库格式版本 10 低于后台支持的版本 11；执行 `lattice daemon restart`，按提示升级会话库。",
+        ),
+        (
+            12,
+            11,
+            "提示：会话库格式版本 12 高于后台支持的版本 11；请换用支持格式版本 12 的新版本。",
+        ),
+    ] {
+        let expected = json!({"type":"error", "kind":"store_unavailable", "message":"格式不符", "recovery":null,
+            "store":{"type":"unsupported_version", "path":"/tmp/lattice.redb", "table":"meta", "key":"store_format_version", "found":found, "supported":supported}});
+        let error: LocalError = serde_json::from_value(expected.clone()).unwrap();
+        let (code, record) = error_record(&error.into());
+        assert_eq!(code, 1);
+        assert_eq!(record, expected, "JSON 错误形状与内容应保持不变");
+        let mut human = Vec::new();
+        render_human_error(&record, &mut human).unwrap();
+        assert_eq!(
+            String::from_utf8(human).unwrap(),
+            format!("error: 格式不符\n{}\n{hint}\n", expected["store"])
+        );
+    }
+}

@@ -1421,3 +1421,129 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod store_upgrade_cli_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_store_options_and_help() {
+        for args in [
+            vec!["daemon", "restart"],
+            vec!["daemon", "restart", "--upgrade-store"],
+            vec!["daemon", "install"],
+            vec!["daemon", "install", "--upgrade-store"],
+            vec![
+                "daemon",
+                "install",
+                "--drain-timeout",
+                "30s",
+                "--upgrade-store",
+            ],
+        ] {
+            let cli = parse_cli(std::iter::once("lattice").chain(args.clone()))
+                .unwrap_or_else(|_| panic!("参数应被接受：{args:?}"));
+            let upgrade_store = match cli.command {
+                Some(Commands::Daemon {
+                    action: commands::daemon::DaemonAction::Restart(parsed),
+                }) => parsed.upgrade_store,
+                Some(Commands::Daemon {
+                    action: commands::daemon::DaemonAction::Install(parsed),
+                }) => {
+                    let seconds = if args.contains(&"30s") { 30 } else { 60 };
+                    assert_eq!(
+                        parsed.drain_timeout.as_duration(),
+                        std::time::Duration::from_secs(seconds)
+                    );
+                    parsed.upgrade_store
+                }
+                _ => panic!("应解析为重启或安装命令"),
+            };
+            assert_eq!(
+                upgrade_store,
+                args.contains(&"--upgrade-store"),
+                "升级标志解析不符：{args:?}"
+            );
+        }
+        for sub in ["restart", "install", "start"] {
+            let mut command = cli_command();
+            let help = command
+                .find_subcommand_mut("daemon")
+                .unwrap()
+                .find_subcommand_mut(sub)
+                .unwrap()
+                .render_help()
+                .to_string();
+            assert_eq!(
+                help.contains("--upgrade-store"),
+                sub != "start",
+                "升级选项归属错误：{sub}"
+            );
+            if sub != "start" {
+                assert!(
+                    help.contains("发现旧版会话库时直接升级，跳过终端确认"),
+                    "缺少升级说明：{sub}"
+                );
+            }
+            assert!(!help.contains("-j, --json"), "不支持 JSON 的命令应隐藏选项");
+        }
+    }
+
+    #[test]
+    fn upgrade_store_argument_errors() {
+        for (args, json, command, reason) in [
+            (
+                vec!["lattice", "daemon", "restart", "--upgrade-store", "--json"],
+                true,
+                "restart",
+                "不支持 `--json`",
+            ),
+            (
+                vec!["lattice", "--json", "daemon", "restart", "--upgrade-store"],
+                true,
+                "restart",
+                "不支持 `--json`",
+            ),
+            (
+                vec!["lattice", "daemon", "install", "--upgrade-store", "--json"],
+                true,
+                "install",
+                "不支持 `--json`",
+            ),
+            (
+                vec!["lattice", "daemon", "start", "--upgrade-store"],
+                false,
+                "start",
+                "未知参数",
+            ),
+            (
+                vec!["lattice", "daemon", "start", "--upgrade-store", "--json"],
+                true,
+                "start",
+                "未知参数",
+            ),
+        ] {
+            let raw: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            let error = parse_cli(raw.clone()).err().expect("应拒绝非法参数");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                render_cli_parse_error(&raw, &error, &mut out, &mut err),
+                Some(2)
+            );
+            let message = if json {
+                assert!(err.is_empty(), "JSON 错误不应写 stderr");
+                let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(value["kind"], "bad_request");
+                value["message"].as_str().unwrap().to_owned()
+            } else {
+                assert!(out.is_empty(), "文本错误不应写 stdout");
+                String::from_utf8(err).unwrap()
+            };
+            assert!(message.contains(reason), "错误原因不符：{message}");
+            assert!(
+                message.contains(&format!("lattice daemon {command} --help")),
+                "帮助指引不符：{message}"
+            );
+        }
+    }
+}

@@ -8,3 +8,90 @@ pub mod models;
 pub mod run;
 pub(crate) mod secret_input;
 pub mod session;
+
+pub(crate) fn store_diagnostic_hint(store: &lattice_local::StoreDiagnostic) -> Option<String> {
+    use lattice_local::StoreDiagnostic;
+    match store {
+        StoreDiagnostic::UnsupportedVersion {
+            found, supported, ..
+        } if found < supported => Some(format!(
+            "提示：会话库格式版本 {found} 低于后台支持的版本 {supported}；执行 `lattice daemon restart`，按提示升级会话库。"
+        )),
+        StoreDiagnostic::UnsupportedVersion {
+            found, supported, ..
+        } if found > supported => Some(format!(
+            "提示：会话库格式版本 {found} 高于后台支持的版本 {supported}；请换用支持格式版本 {found} 的新版本。"
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn write_human_store_diagnostic(
+    store: &lattice_local::StoreDiagnostic,
+    err: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if let Ok(raw) = serde_json::to_string(store) {
+        writeln!(err, "{raw}")?;
+    }
+    if let Some(hint) = store_diagnostic_hint(store) {
+        writeln!(err, "{hint}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lattice_local::StoreDiagnostic;
+
+    #[test]
+    fn store_diagnostic_hint_cases() {
+        let version = |found| StoreDiagnostic::UnsupportedVersion {
+            path: "/tmp/lattice.redb".into(),
+            table: "meta".into(),
+            key: "store_format_version".into(),
+            found,
+            supported: 11,
+        };
+        for (store, expected) in [
+            (
+                version(10),
+                Some(
+                    "提示：会话库格式版本 10 低于后台支持的版本 11；执行 `lattice daemon restart`，按提示升级会话库。",
+                ),
+            ),
+            (
+                version(12),
+                Some(
+                    "提示：会话库格式版本 12 高于后台支持的版本 11；请换用支持格式版本 12 的新版本。",
+                ),
+            ),
+            (version(11), None),
+            (
+                StoreDiagnostic::LegacyStores {
+                    paths: vec!["/tmp/sessions.git".into()],
+                },
+                None,
+            ),
+            (
+                StoreDiagnostic::Corruption {
+                    table: "meta".into(),
+                    key: "store_kind".into(),
+                },
+                None,
+            ),
+            (
+                StoreDiagnostic::NotInitialized {
+                    path: "/tmp/lattice.redb".into(),
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(
+                store_diagnostic_hint(&store).as_deref(),
+                expected,
+                "库诊断提示不符：{store:?}"
+            );
+        }
+    }
+}
