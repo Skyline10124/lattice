@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use super::store_upgrade::{self, UpgradeCommand};
+use super::store_upgrade;
 use clap::Args;
 use lattice_local::{
     DrainTimeout, LocalClient, LocalError, LocalErrorKind, StateLayout, StatusProbe,
@@ -66,12 +66,7 @@ pub(super) async fn run(args: InstallArgs) -> ExitCode {
                 let _ = writeln!(err, "{notice}");
                 let _ = err.flush();
             }
-            store_upgrade::check_and_upgrade_store(
-                &verified.state_root,
-                UpgradeCommand::Install,
-                args.upgrade_store,
-            )
-            .await
+            store_upgrade::check_and_upgrade_store(&verified.state_root, args.upgrade_store).await
         }
         Err(error) => {
             eprintln!("错误：{}", error.message);
@@ -124,12 +119,7 @@ async fn run_service_action(action: ServiceAction, upgrade_store: bool) -> ExitC
             if action == ServiceAction::Start {
                 return ExitCode::SUCCESS;
             }
-            store_upgrade::check_and_upgrade_store(
-                &verified.state_root,
-                UpgradeCommand::Restart,
-                upgrade_store,
-            )
-            .await
+            store_upgrade::check_and_upgrade_store(&verified.state_root, upgrade_store).await
         }
         Err(error) => {
             eprintln!("错误：{}", error.message);

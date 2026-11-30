@@ -2164,9 +2164,9 @@ fn check_daemon_store_preflight(old_store: bool) {
             assert_stdout_contains_all(&out, &[success]).map_err(|e| e.to_string())?;
             if old_store {
                 for snippet in [
-                    "低于自动转换起点版本 11",
-                    "旧会话将无法被当前版本读取",
-                    "如需归档旧库",
+                    "错误：无法升级会话库。它的格式版本为 10，LATTICE 只能升级版本 11 及以后的会话库。",
+                    "会话库保持原样，但这个版本的 LATTICE 无法读取其中的会话。",
+                    "若要开始使用新的会话库，请将",
                     "lattice.redb.v<版本号>.bak",
                     "无需重启后台",
                 ] {
@@ -2196,7 +2196,7 @@ fn check_daemon_store_preflight(old_store: bool) {
             evidence.record_command("v10 会话查询的人类可读提示", &human);
             assert_exit_code(&human, 1).map_err(|e| e.to_string())?;
             assert_stderr_contains(&human, "unsupported_version").map_err(|e| e.to_string())?;
-            assert_stderr_contains(&human, "提示：会话库格式版本 10 低于后台支持的版本 11；执行 `lattice daemon restart`，按提示升级会话库。").map_err(|e| e.to_string())?;
+            assert_stderr_contains(&human, "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。").map_err(|e| e.to_string())?;
             let json = rig.run_lattice(
                 &world,
                 &["--json", "session", "list"],

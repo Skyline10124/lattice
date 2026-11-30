@@ -542,11 +542,11 @@ mod store_diagnostic_tests {
         for (found, hint) in [
             (
                 10,
-                "提示：会话库格式版本 10 低于后台支持的版本 11；执行 `lattice daemon restart`，按提示升级会话库。",
+                "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。",
             ),
             (
                 12,
-                "提示：会话库格式版本 12 高于后台支持的版本 11；请换用支持格式版本 12 的新版本。",
+                "提示：会话库的格式版本为 12，比后台支持的版本 11 新。请安装支持格式版本 12 的 LATTICE。",
             ),
         ] {
             let expected = serde_json::json!({"kind":"store_unavailable", "message":"格式不符", "recovery":null,

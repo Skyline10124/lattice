@@ -15,12 +15,12 @@ pub(crate) fn store_diagnostic_hint(store: &lattice_local::StoreDiagnostic) -> O
         StoreDiagnostic::UnsupportedVersion {
             found, supported, ..
         } if found < supported => Some(format!(
-            "提示：会话库格式版本 {found} 低于后台支持的版本 {supported}；执行 `lattice daemon restart`，按提示升级会话库。"
+            "提示：会话库的格式版本为 {found}，比后台支持的版本 {supported} 旧。请执行 `lattice daemon restart`，然后按提示操作。"
         )),
         StoreDiagnostic::UnsupportedVersion {
             found, supported, ..
         } if found > supported => Some(format!(
-            "提示：会话库格式版本 {found} 高于后台支持的版本 {supported}；请换用支持格式版本 {found} 的新版本。"
+            "提示：会话库的格式版本为 {found}，比后台支持的版本 {supported} 新。请安装支持格式版本 {found} 的 LATTICE。"
         )),
         _ => None,
     }
@@ -57,13 +57,13 @@ mod tests {
             (
                 version(10),
                 Some(
-                    "提示：会话库格式版本 10 低于后台支持的版本 11；执行 `lattice daemon restart`，按提示升级会话库。",
+                    "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。",
                 ),
             ),
             (
                 version(12),
                 Some(
-                    "提示：会话库格式版本 12 高于后台支持的版本 11；请换用支持格式版本 12 的新版本。",
+                    "提示：会话库的格式版本为 12，比后台支持的版本 11 新。请安装支持格式版本 12 的 LATTICE。",
                 ),
             ),
             (version(11), None),
