@@ -466,7 +466,11 @@ struct CompatiblePeerFixture {
 }
 
 impl CompatiblePeerFixture {
-    fn spawn(listener: UnixListener, deadline: Instant) -> Result<Self, String> {
+    fn spawn(
+        listener: UnixListener,
+        deadline: Instant,
+        expect_store_format: bool,
+    ) -> Result<Self, String> {
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("设置模拟 socket 非阻塞失败：{e}"))?;
@@ -474,111 +478,139 @@ impl CompatiblePeerFixture {
         let done_in_thread = Arc::clone(&cli_done);
 
         let handle = std::thread::spawn(move || -> Result<(), String> {
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        if done_in_thread.load(Ordering::Acquire) {
-                            match listener.accept() {
-                                Ok((stream, _)) => break stream,
-                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                    return Err(
+            let operations = if expect_store_format {
+                vec!["status", "store_format"]
+            } else {
+                vec!["status"]
+            };
+            for operation in operations {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            if done_in_thread.load(Ordering::Acquire) {
+                                match listener.accept() {
+                                    Ok((stream, _)) => break stream,
+                                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                        return Err(
                                         "CLI 已结束，但未连接状态根 api.sock 探测同协议异构建后台"
                                             .to_owned(),
                                     );
-                                }
-                                Err(err) => {
-                                    return Err(format!(
-                                        "同协议异构建模拟 socket accept 失败：{err}"
-                                    ));
+                                    }
+                                    Err(err) => {
+                                        return Err(format!(
+                                            "同协议异构建模拟 socket accept 失败：{err}"
+                                        ));
+                                    }
                                 }
                             }
+                            if Instant::now() >= deadline {
+                                return Err("等待 CLI 连接同协议异构建模拟 socket 超出期限".into());
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => {
+                            return Err(format!("同协议异构建模拟 socket accept 失败：{err}"));
+                        }
+                    }
+                };
+
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|e| format!("切换模拟连接为带超时阻塞模式失败：{e}"))?;
+                apply_stream_deadline(&stream, deadline)?;
+
+                let mut req_magic = [0_u8; 8];
+                stream
+                    .read_exact(&mut req_magic)
+                    .map_err(|e| format!("期限内读取客户端探测帧魔数失败：{e}"))?;
+
+                if &req_magic[..7] != b"LTLOCAL" {
+                    return Err(format!("客户端请求魔数无效：{req_magic:?}"));
+                }
+                let frontend_version = req_magic[7];
+                let mut length = [0; 4];
+                apply_stream_deadline(&stream, deadline)?;
+                stream
+                    .read_exact(&mut length)
+                    .map_err(|e| format!("读取请求长度失败：{e}"))?;
+                let mut request = vec![0; u32::from_be_bytes(length) as usize];
+                apply_stream_deadline(&stream, deadline)?;
+                stream
+                    .read_exact(&mut request)
+                    .map_err(|e| format!("读取请求 JSON 失败：{e}"))?;
+                let request: serde_json::Value =
+                    serde_json::from_slice(&request).map_err(|e| e.to_string())?;
+                if request != serde_json::json!({"operation": operation}) {
+                    return Err(format!("预期 {operation} 请求，实际：{request}"));
+                }
+                let response = if operation == "store_format" {
+                    serde_json::json!({"response":"store_format", "value":{"status":"not_initialized"}})
+                } else {
+                    serde_json::json!({
+                        "response": "status",
+                        "value": {
+                            "epoch": "epoch-diff-build",
+                            "build_id": "000000000000",
+                            "protocol_version": frontend_version,
+                            "store_format_version": 11,
+                            "stopping": false,
+                            "owners": 0,
+                            "unconfirmed_operations": 0,
+                            "components": [],
+                        },
+                    })
+                };
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "message_id": 0,
+                    "offset": 0,
+                    "json_fragment": response.to_string(),
+                    "complete": true,
+                }))
+                .map_err(|e| e.to_string())?;
+                let mut frame = req_magic.to_vec();
+                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                apply_stream_deadline(&stream, deadline)?;
+                stream
+                    .write_all(&frame)
+                    .map_err(|e| format!("期限内写入同协议异构建帧失败：{e}"))?;
+                stream
+                    .flush()
+                    .map_err(|e| format!("刷新同协议异构建帧失败：{e}"))?;
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+
+                let mut sink = [0_u8; 256];
+                loop {
+                    apply_stream_deadline(&stream, deadline)?;
+                    match stream.read(&mut sink) {
+                        Ok(0) => break,
+                        Ok(_) => continue,
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            return Err(format!("等待客户端关闭同协议异构建探测连接超时：{err}"));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            loop {
+                match listener.accept() {
+                    Ok(_) => return Err("CLI 发出了计划外的额外连接".into()),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if done_in_thread.load(Ordering::Acquire) {
+                            break;
                         }
                         if Instant::now() >= deadline {
-                            return Err("等待 CLI 连接同协议异构建模拟 socket 超出期限".into());
+                            return Err("等待 CLI 完成超出期限".into());
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    Err(err) => return Err(format!("同协议异构建模拟 socket accept 失败：{err}")),
-                }
-            };
-
-            stream
-                .set_nonblocking(false)
-                .map_err(|e| format!("切换模拟连接为带超时阻塞模式失败：{e}"))?;
-            apply_stream_deadline(&stream, deadline)?;
-
-            let mut req_magic = [0_u8; 8];
-            stream
-                .read_exact(&mut req_magic)
-                .map_err(|e| format!("期限内读取客户端探测帧魔数失败：{e}"))?;
-
-            if &req_magic[..7] != b"LTLOCAL" {
-                return Err(format!("客户端请求魔数无效：{req_magic:?}"));
-            }
-            let frontend_version = req_magic[7];
-            let mut length = [0; 4];
-            apply_stream_deadline(&stream, deadline)?;
-            stream
-                .read_exact(&mut length)
-                .map_err(|e| format!("读取请求长度失败：{e}"))?;
-            let mut request = vec![0; u32::from_be_bytes(length) as usize];
-            apply_stream_deadline(&stream, deadline)?;
-            stream
-                .read_exact(&mut request)
-                .map_err(|e| format!("读取请求 JSON 失败：{e}"))?;
-            let request: serde_json::Value =
-                serde_json::from_slice(&request).map_err(|e| e.to_string())?;
-            if request != serde_json::json!({"operation": "status"}) {
-                return Err(format!("预期状态探测请求，实际：{request}"));
-            }
-            let response = serde_json::json!({
-                "response": "status",
-                "value": {
-                    "epoch": "epoch-diff-build",
-                    "build_id": "000000000000",
-                    "protocol_version": frontend_version,
-                    "store_format_version": 11,
-                    "stopping": false,
-                    "owners": 0,
-                    "unconfirmed_operations": 0,
-                    "components": [],
-                },
-            });
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "message_id": 0,
-                "offset": 0,
-                "json_fragment": response.to_string(),
-                "complete": true,
-            }))
-            .map_err(|e| e.to_string())?;
-            let mut frame = req_magic.to_vec();
-            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            frame.extend_from_slice(&payload);
-            apply_stream_deadline(&stream, deadline)?;
-            stream
-                .write_all(&frame)
-                .map_err(|e| format!("期限内写入同协议异构建帧失败：{e}"))?;
-            stream
-                .flush()
-                .map_err(|e| format!("刷新同协议异构建帧失败：{e}"))?;
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-
-            let mut sink = [0_u8; 256];
-            loop {
-                apply_stream_deadline(&stream, deadline)?;
-                match stream.read(&mut sink) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        return Err(format!("等待客户端关闭同协议异构建探测连接超时：{err}"));
-                    }
-                    Err(_) => break,
+                    Err(error) => return Err(format!("核对额外连接失败：{error}")),
                 }
             }
             Ok(())
@@ -837,6 +869,20 @@ fn fast_daemon_install_rejects_bad_daemon_binary_or_overflow_without_side_effect
         // 1. 同目录缺失 `lattice-daemon`：退出 2，不写 unit，不调用 systemctl。
         budget.check(&spec.name);
         let missing_rig = InstallRig::setup(&world, "missing-daemon", false)?;
+        let invalid_start = missing_rig.run_lattice(
+            &world,
+            &["daemon", "start", "--upgrade-store"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command("start 拒绝升级选项且不调用 systemctl", &invalid_start);
+        assert_exit_code(&invalid_start, 2).map_err(|e| e.to_string())?;
+        assert_stderr_contains(&invalid_start, "未知参数").map_err(|e| e.to_string())?;
+        assert_stderr_contains(&invalid_start, "lattice daemon start --help")
+            .map_err(|e| e.to_string())?;
+        if !missing_rig.systemctl_calls().is_empty() {
+            return Err("start 参数错误不应调用 systemctl".into());
+        }
+
         let out_missing = missing_rig.run_lattice(
             &world,
             &["daemon", "install"],
@@ -1544,7 +1590,8 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
         for action in ["restart", "install", "start"] {
             budget.check(&spec.name);
             let deadline = Instant::now() + budget.cap_timeout(Duration::from_secs(10));
-            let peer = CompatiblePeerFixture::spawn(bind_peer_listener()?, deadline)?;
+            let peer =
+                CompatiblePeerFixture::spawn(bind_peer_listener()?, deadline, action != "start")?;
             let outcome = rig.run_lattice(
                 &world,
                 &["daemon", action],
@@ -2025,4 +2072,165 @@ WantedBy=default.target\n"
         Ok(())
     })();
     evidence.finish_report(result.err()).unwrap();
+}
+
+fn write_v10_meta_store(path: &Path) -> Result<(), String> {
+    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+    let db = redb::Database::create(path).map_err(|e| e.to_string())?;
+    let tx = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut table = tx.open_table(meta).map_err(|e| e.to_string())?;
+        for (key, json) in [
+            ("store_kind", br#""lattice-session""#.as_slice()),
+            ("store_format_version", b"10".as_slice()),
+        ] {
+            let mut bytes = 10u32.to_be_bytes().to_vec();
+            bytes.extend_from_slice(json);
+            table
+                .insert(key, bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+fn check_v10_meta_unchanged(path: &Path) -> Result<(), String> {
+    use redb::{ReadableDatabase, ReadableTableMetadata, TableHandle};
+    let db = redb::ReadOnlyDatabase::open(path).map_err(|e| e.to_string())?;
+    let tx = db.begin_read().map_err(|e| e.to_string())?;
+    let tables: Vec<_> = tx
+        .list_tables()
+        .map_err(|e| e.to_string())?
+        .map(|table| table.name().to_owned())
+        .collect();
+    if tables != ["meta"] {
+        return Err(format!("旧库表集合被改动：{tables:?}"));
+    }
+    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+    let table = tx.open_table(meta).map_err(|e| e.to_string())?;
+    if table.len().map_err(|e| e.to_string())? != 2 {
+        return Err("旧库 meta 记录数被改动".into());
+    }
+    for (key, json) in [
+        ("store_kind", br#""lattice-session""#.as_slice()),
+        ("store_format_version", b"10".as_slice()),
+    ] {
+        let mut expected = 10u32.to_be_bytes().to_vec();
+        expected.extend_from_slice(json);
+        let value = table
+            .get(key)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("旧库缺少 {key}"))?;
+        if value.value() != expected {
+            return Err(format!("旧库记录被改动：{key}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_daemon_store_preflight(old_store: bool) {
+    let spec = ScenarioSpec::direct_local(if old_store {
+        "daemon-store-v10"
+    } else {
+        "daemon-store-missing"
+    });
+    let world = ScenarioWorld::new(&spec.name).expect("创建场景世界失败");
+    let budget = world.budget(&spec);
+    let mut evidence = ScenarioEvidence::new(&world, &spec.name, Vec::<String>::new()).unwrap();
+    let result = (|| -> Result<(), String> {
+        let rig = InstallRig::setup(&world, "store-preflight", true)?;
+        read_build_versions(&rig, &world, &budget, &mut evidence)?;
+        let store_path = world.session_store_dir().join("lattice.redb");
+        if old_store {
+            write_v10_meta_store(&store_path)?;
+        }
+        world
+            .start_daemon()
+            .map_err(|e| format!("启动场景后台失败：{e}"))?;
+        for args in [
+            vec!["daemon", "restart"],
+            vec!["daemon", "restart", "--upgrade-store"],
+            vec!["daemon", "install"],
+            vec!["daemon", "install", "--upgrade-store"],
+        ] {
+            let out = rig.run_lattice(&world, &args, budget.cap_timeout(spec.step_timeout()))?;
+            evidence.record_command(format!("核对库格式：{args:?}"), &out);
+            assert_exit_code(&out, if old_store { 1 } else { 0 }).map_err(|e| e.to_string())?;
+            let success = if args[1] == "restart" {
+                "已重启服务 lattice.service。"
+            } else {
+                "已启用并启动服务 lattice.service。"
+            };
+            assert_stdout_contains_all(&out, &[success]).map_err(|e| e.to_string())?;
+            if old_store {
+                for snippet in [
+                    "错误：无法升级会话库。它的格式版本为 10，LATTICE 只能升级版本 11 及以后的会话库。",
+                    "会话库保持原样，但这个版本的 LATTICE 无法读取其中的会话。",
+                    "若要开始使用新的会话库，请将",
+                    "lattice.redb.v<版本号>.bak",
+                    "无需重启后台",
+                ] {
+                    assert_stderr_contains(&out, snippet).map_err(|e| e.to_string())?;
+                }
+                check_v10_meta_unchanged(&store_path)?;
+            } else if !out.stderr.is_empty() || store_path.exists() {
+                return Err("库不存在时应成功且无 stderr，不得创建会话库".into());
+            }
+            for entry in fs::read_dir(world.session_store_dir()).map_err(|e| e.to_string())? {
+                if entry
+                    .map_err(|e| e.to_string())?
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "bak")
+                {
+                    return Err("格式预检不应生成升级副本".into());
+                }
+            }
+        }
+        if old_store {
+            let human = rig.run_lattice(
+                &world,
+                &["session", "list"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command("v10 会话查询的人类可读提示", &human);
+            assert_exit_code(&human, 1).map_err(|e| e.to_string())?;
+            assert_stderr_contains(&human, "unsupported_version").map_err(|e| e.to_string())?;
+            assert_stderr_contains(&human, "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。").map_err(|e| e.to_string())?;
+            let json = rig.run_lattice(
+                &world,
+                &["--json", "session", "list"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command("v10 会话查询的 JSON 错误保持不变", &json);
+            assert_exit_code(&json, 1).map_err(|e| e.to_string())?;
+            if !json.stderr.is_empty() {
+                return Err("JSON 错误的 stderr 应为空".into());
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&json.stdout).map_err(|e| e.to_string())?;
+            if value["kind"] != "store_unavailable"
+                || value["store"]["type"] != "unsupported_version"
+                || value["type"] != "error"
+            {
+                return Err(format!("JSON 错误形状不符：{value}"));
+            }
+            check_v10_meta_unchanged(&store_path)?;
+        }
+        world
+            .stop_daemon()
+            .map_err(|e| format!("停止场景后台失败：{e:?}"))?;
+        Ok(())
+    })();
+    evidence.finish_report(result.err()).unwrap();
+}
+
+#[test]
+fn fast_daemon_store_preflight_not_initialized() {
+    check_daemon_store_preflight(false);
+}
+
+#[test]
+fn fast_daemon_store_preflight_v10() {
+    check_daemon_store_preflight(true);
 }

@@ -877,6 +877,8 @@ fn fast_lattice_daemon_group_chinese_help_and_argument_validation() {
                     &[
                         "重启已安装的用户级 systemd 服务",
                         "用法：lattice daemon restart [选项]",
+                        "--upgrade-store",
+                        "发现旧版会话库时直接升级，跳过终端确认",
                         "选项：",
                         "-h, --help",
                         "显示帮助",
@@ -898,6 +900,8 @@ fn fast_lattice_daemon_group_chinese_help_and_argument_validation() {
                     &[
                         "安装并启动用户级 systemd 服务",
                         "用法：lattice daemon install [选项]",
+                        "--upgrade-store",
+                        "发现旧版会话库时直接升级，跳过终端确认",
                         "选项：",
                         "--drain-timeout <时长>",
                         "-h, --help",
@@ -922,6 +926,9 @@ fn fast_lattice_daemon_group_chinese_help_and_argument_validation() {
                 assert_stdout_contains_all(&sub_out, expected_snippets)
                     .map_err(|e| format!("{sub} {flag}: {e}"))?;
                 let sub_stdout = String::from_utf8_lossy(&sub_out.stdout);
+                if sub == "start" && sub_stdout.contains("--upgrade-store") {
+                    return Err("start 帮助不应包含升级选项".into());
+                }
                 for forbidden in forbidden_english {
                     if sub_stdout.contains(forbidden) {
                         return Err(format!(
@@ -942,6 +949,11 @@ fn fast_lattice_daemon_group_chinese_help_and_argument_validation() {
 
         for (label, args, expected_stderr) in [
             ("缺少子命令", vec!["daemon"], "缺少子命令"),
+            (
+                "start 拒绝升级选项",
+                vec!["daemon", "start", "--upgrade-store"],
+                "未知参数；执行 `lattice daemon start --help` 查看用法",
+            ),
             (
                 "已移除的 serve 子命令",
                 vec!["daemon", "serve"],
@@ -975,6 +987,16 @@ fn fast_lattice_daemon_group_chinese_help_and_argument_validation() {
         // JSON 模式下 `lattice daemon` 组的参数错误与 `install --json` 均保持既有 JSON 错误形状、输出中文且保持脱敏。
         for (label, args, expected_msg) in [
             ("JSON 缺少子命令", vec!["--json", "daemon"], "缺少子命令"),
+            (
+                "restart 升级拒绝 JSON",
+                vec!["daemon", "restart", "--upgrade-store", "--json"],
+                "不支持 `--json`",
+            ),
+            (
+                "install 升级拒绝 JSON",
+                vec!["daemon", "install", "--upgrade-store", "--json"],
+                "不支持 `--json`",
+            ),
             (
                 "JSON 未知子命令",
                 vec!["--json", "daemon", "serve"],

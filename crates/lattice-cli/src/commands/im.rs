@@ -85,16 +85,19 @@ fn resolve_client() -> Result<LocalClient, LocalError> {
     Ok(LocalClient::new(layout))
 }
 
+fn render_im_error(error: &LocalError, err: &mut impl Write) -> std::io::Result<()> {
+    writeln!(err, "错误：{}", error.message)?;
+    if let Some(store) = &error.store {
+        super::write_human_store_diagnostic(store, err)?;
+    }
+    Ok(())
+}
+
 fn report_im_error(error: LocalError, json: bool) -> anyhow::Result<ExitCode> {
     if json {
         return Err(error.into());
     }
-    eprintln!("错误：{}", error.message);
-    if let Some(store) = &error.store
-        && let Ok(raw) = serde_json::to_string(store)
-    {
-        eprintln!("{raw}");
-    }
+    let _ = render_im_error(&error, &mut std::io::stderr());
     let code = match error.kind {
         LocalErrorKind::BadRequest | LocalErrorKind::NotFound | LocalErrorKind::Conflict => 2,
         _ => 1,
@@ -512,6 +515,49 @@ mod tests {
                 0
             );
             assert_eq!(echoed, 0, "无回显终端录入不得把凭据回显到 PTY master");
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_store_versions_keep_json_and_add_human_guidance() {
+        for (found, hint) in [
+            (
+                10,
+                "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。",
+            ),
+            (
+                12,
+                "提示：会话库的格式版本为 12，比后台支持的版本 11 新。请安装支持格式版本 12 的 LATTICE。",
+            ),
+        ] {
+            let expected = serde_json::json!({"kind":"store_unavailable", "message":"格式不符", "recovery":null,
+                "store":{"type":"unsupported_version", "path":"/tmp/lattice.redb", "table":"meta", "key":"store_format_version", "found":found, "supported":11}});
+            let error: LocalError = serde_json::from_value(expected.clone()).unwrap();
+            let json_error = report_im_error(error.clone(), true).unwrap_err();
+            assert_eq!(
+                serde_json::to_value(json_error.downcast_ref::<LocalError>().unwrap()).unwrap(),
+                expected,
+                "JSON 错误应保持不变"
+            );
+            let mut human = Vec::new();
+            render_im_error(&error, &mut human).unwrap();
+            let text = String::from_utf8(human).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.first().copied(), Some("错误：格式不符"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(lines[1]).unwrap(),
+                expected["store"]
+            );
+            assert_eq!(
+                lines.get(2).copied(),
+                Some(hint),
+                "人类可读错误应追加版本提示"
+            );
         }
     }
 }
