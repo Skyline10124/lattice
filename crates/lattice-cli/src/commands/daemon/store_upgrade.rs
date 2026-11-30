@@ -68,7 +68,7 @@ async fn run_store_upgrade_flow<R: BufRead, WOut: Write, WErr: Write>(
             write_upgrade_plan(&plan, false, err);
             let _ = writeln!(
                 err,
-                "由于没有在终端中运行，会话库未升级，保持原样。后台已在运行，但在升级之前，无法使用其中的会话。"
+                "由于不在终端中运行，会话库未升级，保持原样。后台已在运行，但在升级之前，无法使用其中的会话。"
             );
             write_retry_guidance("升级", err);
             return ExitCode::FAILURE;
@@ -302,7 +302,7 @@ fn report_upgrade_result(
         } => {
             let _ = writeln!(
                 err,
-                "错误：无法将会话库从版本 {from_version} 升级到版本 {to_version}。会话库保持原样，已有的副本也都保留着。"
+                "错误：无法将会话库从版本 {from_version} 升级到版本 {to_version}。会话库和已有的副本都保持原样。"
             );
             let _ = writeln!(
                 err,
@@ -323,10 +323,10 @@ fn report_upgrade_result(
         } => {
             let _ = writeln!(
                 out,
-                "会话库已从版本 {from_version} 升级到版本 {to_version}。升级时出现了错误，但重新检查后确认升级已经完成。"
+                "会话库已从版本 {from_version} 升级到版本 {to_version}。"
             );
             let _ = writeln!(out, "升级前的副本已保存到：{}", backup_path.display());
-            let _ = writeln!(out, "这次没有自动删除更早的副本。");
+            let _ = writeln!(out, "由于升级过程中出现错误，更早的副本都已保留。");
             ExitCode::SUCCESS
         }
         StoreUpgradeResult::CommitVerifiedNotUpgraded {
@@ -336,7 +336,7 @@ fn report_upgrade_result(
         } => {
             let _ = writeln!(
                 err,
-                "错误：会话库未能升级。重新检查后确认，它仍是版本 {from_version}，保持原样。"
+                "错误：会话库未能升级，仍是版本 {from_version}，保持原样。"
             );
             let _ = writeln!(err, "升级前的副本已保存到：{}", backup_path.display());
             write_retry_guidance("再次尝试", err);
@@ -356,7 +356,7 @@ fn report_upgrade_result(
             let _ = writeln!(err, "升级前的副本已保存到：{}", backup_path.display());
             let _ = writeln!(
                 err,
-                "请排查原因后执行 `lattice daemon restart`，再检查一次。"
+                "请排查原因，然后执行 `lattice daemon restart`，确认会话库是否已升级。"
             );
             let _ = writeln!(err, "详细信息：{reason}");
             write_store_diagnostic(store.as_deref(), err);
@@ -377,26 +377,22 @@ async fn requery_after_lost_receipt(
         Ok(StoreFormatStatus::Current { version }) => {
             let _ = writeln!(
                 out,
-                "与后台的连接中断了，但重新检查后确认，会话库已从版本 {} 升级到版本 {version}。",
+                "与后台的连接已中断，但会话库已从版本 {} 升级到版本 {version}。",
                 plan.from_version
             );
-            let _ = writeln!(
-                out,
-                "按照升级计划，升级前的副本保存在：{}",
-                plan.backup_path.display()
-            );
+            let _ = writeln!(out, "升级前的副本已保存到：{}", plan.backup_path.display());
             return ExitCode::SUCCESS;
         }
         Ok(StoreFormatStatus::UpgradeAvailable { plan: current }) => {
             let _ = writeln!(
                 err,
-                "错误：与后台的连接中断了。重新检查后确认，会话库仍是版本 {}，没有升级。",
+                "错误：与后台的连接已中断，会话库未升级，仍是版本 {}。",
                 current.from_version
             );
             write_retry_guidance("再次尝试", err);
         }
         Ok(StoreFormatStatus::HardCut { info }) => {
-            let _ = writeln!(err, "与后台的连接中断了。重新检查后确认，会话库没有升级。");
+            let _ = writeln!(err, "与后台的连接已中断，会话库未升级。");
             report_hard_cut(store_path, &info, err);
         }
         Ok(StoreFormatStatus::NoMigrationPath {
@@ -406,11 +402,11 @@ async fn requery_after_lost_receipt(
                     ..
                 },
         }) => {
-            let _ = writeln!(err, "与后台的连接中断了。重新检查后确认，会话库没有升级。");
+            let _ = writeln!(err, "与后台的连接已中断，会话库未升级。");
             report_no_migration_path(store_path, &info, err);
         }
         Ok(StoreFormatStatus::NotInitialized) => {
-            report_abnormal_requery("会话库不存在", plan, upgrade_error, err);
+            report_abnormal_requery("找不到会话库", plan, upgrade_error, err);
         }
         Ok(StoreFormatStatus::NoMigrationPath { info }) => {
             let abnormal = format!(
@@ -420,18 +416,15 @@ async fn requery_after_lost_receipt(
             report_abnormal_requery(&abnormal, plan, upgrade_error, err);
         }
         Err(error) => {
+            let _ = writeln!(err, "错误：与后台的连接已中断，无法确认会话库是否已升级。");
             let _ = writeln!(
                 err,
-                "错误：与后台的连接中断了，重新检查也没有成功，无法确认会话库是否已升级。"
-            );
-            let _ = writeln!(
-                err,
-                "如果已经保存了升级前的副本，它在：{}",
+                "升级前的副本可能已保存到：{}",
                 plan.backup_path.display()
             );
             let _ = writeln!(
                 err,
-                "等后台恢复后，请执行 `lattice daemon restart` 再检查一次。"
+                "请等后台恢复，然后执行 `lattice daemon restart`，确认会话库是否已升级。"
             );
             let _ = writeln!(
                 err,
@@ -452,14 +445,14 @@ fn report_abnormal_requery(
 ) {
     let _ = writeln!(
         err,
-        "错误：与后台的连接中断了，无法确认会话库是否已升级。重新检查时发现{abnormal}。"
+        "错误：与后台的连接已中断，无法确认会话库是否已升级。{abnormal}。"
     );
     let _ = writeln!(
         err,
-        "如果已经保存了升级前的副本，它在：{}",
+        "升级前的副本可能已保存到：{}",
         plan.backup_path.display()
     );
-    let _ = writeln!(err, "请先检查会话库，再决定下一步。");
+    let _ = writeln!(err, "请先检查会话库，再继续操作。");
     let _ = writeln!(err, "详细信息：{}", upgrade_error.message);
 }
 
@@ -474,12 +467,12 @@ fn report_upgrade_error(plan: &StoreUpgradePlan, error: &LocalError, err: &mut i
         let _ = writeln!(err, "错误：无法确认会话库是否已升级。");
         let _ = writeln!(
             err,
-            "如果已经保存了升级前的副本，它在：{}",
+            "升级前的副本可能已保存到：{}",
             plan.backup_path.display()
         );
         let _ = writeln!(
             err,
-            "请检查后台状态后，执行 `lattice daemon restart` 再检查一次。"
+            "请检查后台状态，然后执行 `lattice daemon restart`，确认会话库是否已升级。"
         );
     } else {
         let _ = writeln!(err, "错误：无法升级会话库。");
@@ -722,6 +715,9 @@ mod tests {
             );
             if expected.is_empty() {
                 assert!(text.is_empty(), "{} 的 {stream} 应为空：{text}", case.name);
+            }
+            if case.name == "重查传输错误" && stream == "stderr" {
+                assert_eq!(text, expected.concat(), "重查传输错误应逐字输出四行报告");
             }
             for snippet in expected {
                 assert!(
@@ -979,7 +975,7 @@ mod tests {
                     "11",
                     "12",
                     BACKUP,
-                    "由于没有在终端中运行，会话库未升级，保持原样。后台已在运行，但在升级之前，无法使用其中的会话。",
+                    "由于不在终端中运行，会话库未升级，保持原样。后台已在运行，但在升级之前，无法使用其中的会话。",
                     "--upgrade-store",
                     "若要升级，请加上 `--upgrade-store` 重新执行这条命令。",
                 ],
@@ -997,7 +993,7 @@ mod tests {
                     BACKUP,
                     OLD1,
                     OLD2,
-                    "由于没有在终端中运行，会话库未升级，保持原样。后台已在运行，但在升级之前，无法使用其中的会话。",
+                    "由于不在终端中运行，会话库未升级，保持原样。后台已在运行，但在升级之前，无法使用其中的会话。",
                     "--upgrade-store",
                     "若要升级，请加上 `--upgrade-store` 重新执行这条命令。",
                 ],
@@ -1144,7 +1140,7 @@ mod tests {
                 },
                 0,
                 vec![
-                    "会话库已从版本 11 升级到版本 12。升级时出现了错误，但重新检查后确认升级已经完成。\n升级前的副本已保存到：/tmp/lattice.redb.v11.bak\n这次没有自动删除更早的副本。\n",
+                    "会话库已从版本 11 升级到版本 12。\n升级前的副本已保存到：/tmp/lattice.redb.v11.bak\n由于升级过程中出现错误，更早的副本都已保留。\n",
                 ],
                 vec![],
                 false,
@@ -1159,7 +1155,7 @@ mod tests {
                 1,
                 vec![],
                 vec![
-                    "错误：会话库未能升级。重新检查后确认，它仍是版本 11，保持原样。",
+                    "错误：会话库未能升级，仍是版本 11，保持原样。",
                     BACKUP,
                     "若要再次尝试，请加上 `--upgrade-store` 重新执行这条命令。",
                 ],
@@ -1179,7 +1175,7 @@ mod tests {
                 vec![
                     "无法确认会话库是否已",
                     "详细信息：核对失败\n",
-                    "请排查原因后执行 `lattice daemon restart`，再检查一次。\n",
+                    "请排查原因，然后执行 `lattice daemon restart`，确认会话库是否已升级。\n",
                     BACKUP,
                     "\"type\":\"corruption\"",
                     "坏键",
@@ -1209,7 +1205,7 @@ mod tests {
             ),
         ] {
             let mut snippets = vec![
-                "错误：无法将会话库从版本 11 升级到版本 12。会话库保持原样，已有的副本也都保留着。\n出错的步骤：",
+                "错误：无法将会话库从版本 11 升级到版本 12。会话库和已有的副本都保持原样。\n出错的步骤：",
                 "版本 12",
                 label,
                 "详细信息：模拟提交前失败\n",
@@ -1259,13 +1255,17 @@ mod tests {
 
     #[tokio::test]
     async fn upgrade_receipt_loss_requery_matrix() {
+        let upgrade_error = "后台未回写响应即关闭了连接；若仍有较旧版本的后台在运行，请执行 `systemctl --user stop lattice` 后执行 `lattice daemon start`；未受服务托管的遗留后台需先手动结束";
+        let transport_error_report = format!(
+            "错误：与后台的连接已中断，无法确认会话库是否已升级。\n升级前的副本可能已保存到：{BACKUP}\n请等后台恢复，然后执行 `lattice daemon restart`，确认会话库是否已升级。\n详细信息：{upgrade_error}；模拟重查传输失败\n"
+        );
         for (name, reply, code, out, err, archive, close) in [
             (
                 "重查当前格式",
                 format_reply(StoreFormatStatus::Current { version: 12 }),
                 0,
                 vec![
-                    "与后台的连接中断了，但重新检查后确认，会话库已从版本 11 升级到版本 12。\n按照升级计划，升级前的副本保存在：/tmp/lattice.redb.v11.bak\n",
+                    "与后台的连接已中断，但会话库已从版本 11 升级到版本 12。\n升级前的副本已保存到：/tmp/lattice.redb.v11.bak\n",
                 ],
                 vec![],
                 false,
@@ -1277,7 +1277,7 @@ mod tests {
                 1,
                 vec![],
                 vec![
-                    "错误：与后台的连接中断了。重新检查后确认，会话库仍是版本 11，没有升级。",
+                    "错误：与后台的连接已中断，会话库未升级，仍是版本 11。",
                     "若要再次尝试，请加上 `--upgrade-store` 重新执行这条命令。",
                 ],
                 false,
@@ -1289,7 +1289,7 @@ mod tests {
                 1,
                 vec![],
                 vec![
-                    "与后台的连接中断了。重新检查后确认，会话库没有升级。\n错误：无法将会话库从版本 11 升级到版本 13",
+                    "与后台的连接已中断，会话库未升级。\n错误：无法将会话库从版本 11 升级到版本 13",
                     "格式改动无法自动转换：不可逆硬切。",
                 ],
                 true,
@@ -1300,9 +1300,7 @@ mod tests {
                 format_reply(StoreFormatStatus::NoMigrationPath { info: below() }),
                 1,
                 vec![],
-                vec![
-                    "与后台的连接中断了。重新检查后确认，会话库没有升级。\n错误：无法升级会话库。",
-                ],
+                vec!["与后台的连接已中断，会话库未升级。\n错误：无法升级会话库。"],
                 true,
                 false,
             ),
@@ -1312,7 +1310,7 @@ mod tests {
                 1,
                 vec![],
                 vec![
-                    "错误：与后台的连接中断了，无法确认会话库是否已升级。重新检查时发现会话库不存在。\n如果已经保存了升级前的副本，它在：/tmp/lattice.redb.v11.bak\n请先检查会话库，再决定下一步。\n详细信息：后台未回写响应即关闭了连接",
+                    "错误：与后台的连接已中断，无法确认会话库是否已升级。找不到会话库。\n升级前的副本可能已保存到：/tmp/lattice.redb.v11.bak\n请先检查会话库，再继续操作。\n详细信息：后台未回写响应即关闭了连接",
                 ],
                 false,
                 false,
@@ -1325,7 +1323,7 @@ mod tests {
                 1,
                 vec![],
                 vec![
-                    "错误：与后台的连接中断了，无法确认会话库是否已升级。重新检查时发现会话库的格式版本为 13，比这个版本的 LATTICE 支持的版本 12 更新。\n如果已经保存了升级前的副本，它在：/tmp/lattice.redb.v11.bak\n请先检查会话库，再决定下一步。\n详细信息：后台未回写响应即关闭了连接",
+                    "错误：与后台的连接已中断，无法确认会话库是否已升级。会话库的格式版本为 13，比这个版本的 LATTICE 支持的版本 12 更新。\n升级前的副本可能已保存到：/tmp/lattice.redb.v11.bak\n请先检查会话库，再继续操作。\n详细信息：后台未回写响应即关闭了连接",
                 ],
                 false,
                 false,
@@ -1351,7 +1349,7 @@ mod tests {
                 )),
                 1,
                 vec![],
-                vec!["无法确认会话库是否已", "模拟重查传输失败", BACKUP],
+                vec![transport_error_report.as_str()],
                 false,
                 false,
             ),
@@ -1453,7 +1451,7 @@ mod tests {
                 "升级线程失败",
                 LocalError::recovery(RecoveryCause::WorkerFailed),
                 vec![
-                    "错误：无法确认会话库是否已升级。\n如果已经保存了升级前的副本，它在：/tmp/lattice.redb.v11.bak\n请检查后台状态后，执行 `lattice daemon restart` 再检查一次。\n详细信息：session store recovery required\n",
+                    "错误：无法确认会话库是否已升级。\n升级前的副本可能已保存到：/tmp/lattice.redb.v11.bak\n请检查后台状态，然后执行 `lattice daemon restart`，确认会话库是否已升级。\n详细信息：session store recovery required\n",
                 ],
             ),
             (
