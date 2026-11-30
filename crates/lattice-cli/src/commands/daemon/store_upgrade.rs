@@ -173,8 +173,9 @@ fn confirm_upgrade_in_terminal(
 }
 
 fn parse_upgrade_confirmation(raw: &str) -> bool {
-    let answer = raw.trim();
-    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+    ["y", "yes", "y\n", "yes\n", "y\r\n", "yes\r\n"]
+        .iter()
+        .any(|answer| raw.eq_ignore_ascii_case(answer))
 }
 
 async fn execute_upgrade(
@@ -827,8 +828,10 @@ mod tests {
             ("yes", true),
             ("YES", true),
             ("Yes", true),
-            ("  y \r\n", true),
-            ("\tyes\n", true),
+            ("y\n", true),
+            ("yes\r\n", true),
+            ("  y \r\n", false),
+            ("\tyes\n", false),
             ("", false),
             ("   ", false),
             ("\n", false),
@@ -848,6 +851,17 @@ mod tests {
                 "确认解析不符：{raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_confirmation_rejects_truncated_affirmative_prefix() {
+        let reply = format!("y{}no\n", " ".repeat(255));
+        let mut input = reply.as_bytes();
+        let mut err = Vec::new();
+        assert!(
+            !confirm_upgrade_in_terminal(&plan(), &mut input, &mut err).unwrap(),
+            "被截断的肯定前缀不得视为用户确认"
+        );
     }
 
     #[tokio::test]
