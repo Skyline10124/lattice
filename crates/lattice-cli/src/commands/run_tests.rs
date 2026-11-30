@@ -597,12 +597,12 @@ fn unsupported_store_versions_keep_json_and_add_human_guidance() {
         (
             10,
             11,
-            "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。",
+            "提示：会话库格式过旧，请执行 `lattice daemon restart`",
         ),
         (
             12,
             11,
-            "提示：会话库的格式版本为 12，比后台支持的版本 11 新。请安装支持格式版本 12 的 LATTICE。",
+            "提示：会话库来自较新版本的 LATTICE，请安装最新版本的 LATTICE",
         ),
     ] {
         let expected = json!({"type":"error", "kind":"store_unavailable", "message":"格式不符", "recovery":null,

@@ -21,6 +21,20 @@ fn status(level: NoticeLevel, text: String) -> Status {
     }
 }
 
+fn store_hint(error: &LocalError) -> Option<&'static str> {
+    error
+        .store
+        .as_deref()
+        .and_then(lattice_local::store_diagnostic_hint)
+}
+
+fn with_store_hint(text: String, error: &LocalError) -> String {
+    match store_hint(error) {
+        Some(hint) => format!("{text}\n{hint}"),
+        None => text,
+    }
+}
+
 pub(crate) fn model_query_failed_status(message: &str) -> Status {
     status(NoticeLevel::Warn, format!("模型候选查询失败：{message}"))
 }
@@ -49,11 +63,11 @@ pub(crate) fn configure_failed_status(error: &LocalError) -> Status {
         ),
         lattice_local::LocalErrorKind::Transport => status(
             NoticeLevel::Warn,
-            format!("修改会话设置结果未知：{}", error.message),
+            with_store_hint(format!("修改会话设置结果未知：{}", error.message), error),
         ),
         _ => status(
             NoticeLevel::Error,
-            format!("修改会话设置失败：{}", error.message),
+            with_store_hint(format!("修改会话设置失败：{}", error.message), error),
         ),
     }
 }
@@ -204,7 +218,7 @@ pub(crate) fn rejected_status(turn_id: TurnId, error: &LocalError, kept: KeptInp
             history_hint(kept)
         )
     };
-    status(NoticeLevel::Error, text)
+    status(NoticeLevel::Error, with_store_hint(text, error))
 }
 
 pub(crate) fn submission_unknown_status(turn_id: TurnId, error: Option<&LocalError>) -> Status {
@@ -212,6 +226,7 @@ pub(crate) fn submission_unknown_status(turn_id: TurnId, error: Option<&LocalErr
     if let Some(error) = error {
         text.push('\n');
         text.push_str(&error.message);
+        text = with_store_hint(text, error);
     }
     status(NoticeLevel::Warn, text)
 }
@@ -232,6 +247,7 @@ pub(crate) fn cancellation_status(
         (Some(error), _) => {
             text.push_str("\n取消诊断：");
             text.push_str(&error.message);
+            text = with_store_hint(text, error);
             NoticeLevel::Error
         }
         (None, CancelStatus::NotTaken | CancelStatus::Unknown) => NoticeLevel::Warn,
@@ -245,9 +261,12 @@ pub(crate) fn cancellation_status(
 pub(crate) fn older_turns_unavailable_status(error: &LocalError) -> Status {
     status(
         NoticeLevel::Warn,
-        format!(
-            "更早的轮读取失败；再次翻到顶部时重新读取：{}",
-            error.message
+        with_store_hint(
+            format!(
+                "更早的轮读取失败；再次翻到顶部时重新读取：{}",
+                error.message
+            ),
+            error,
         ),
     )
 }
@@ -270,17 +289,23 @@ pub(crate) fn observation_lost_status(cause: &ConnectionStatus) -> Status {
         {
             status(
                 NoticeLevel::Error,
-                format!(
-                    "本地协议版本不兼容，请退出并重启匹配的前端：{}",
-                    error.message
+                with_store_hint(
+                    format!(
+                        "本地协议版本不兼容，请退出并重启匹配的前端：{}",
+                        error.message
+                    ),
+                    error,
                 ),
             )
         }
         ConnectionStatus::Error(error) => status(
             NoticeLevel::Warn,
-            format!(
-                "观察连接出错；执行状态未知，/reconnect 重连：{}",
-                error.message
+            with_store_hint(
+                format!(
+                    "观察连接出错；执行状态未知，/reconnect 重连：{}",
+                    error.message
+                ),
+                error,
             ),
         ),
     }
@@ -288,7 +313,10 @@ pub(crate) fn observation_lost_status(cause: &ConnectionStatus) -> Status {
 
 /// 会话头中后台已知的这一轮执行诊断。
 pub(crate) fn execution_diagnostic_status(error: &LocalError) -> Status {
-    status(NoticeLevel::Error, format!("执行诊断：{}", error.message))
+    status(
+        NoticeLevel::Error,
+        with_store_hint(format!("执行诊断：{}", error.message), error),
+    )
 }
 
 pub(crate) fn orphaned_turn_status(turn_id: TurnId) -> Status {
@@ -387,6 +415,14 @@ pub(crate) fn detach_lines(report: DetachReport, viewed: Viewed) -> Vec<String> 
                 format!("提交结果未知：{identity}；请按原身份查询{detail}")
             }
         });
+        let error = match &receipt.result {
+            SubmissionResult::Rejected { error }
+            | SubmissionResult::Unknown { error: Some(error) } => Some(error),
+            _ => None,
+        };
+        if let Some(hint) = error.and_then(store_hint) {
+            lines.push(hint.to_owned());
+        }
     }
     if let Some(status) = report.cancel {
         match status {
@@ -403,14 +439,20 @@ pub(crate) fn detach_lines(report: DetachReport, viewed: Viewed) -> Vec<String> 
         }
     }
     if let Some(error) = report.cancel_error {
-        let message = error.message;
+        let message = &error.message;
         lines.push(format!("取消诊断：{identity}：{message}"));
+        if let Some(hint) = store_hint(&error) {
+            lines.push(hint.to_owned());
+        }
     }
     if let Some(error) = report.submission_diagnostic {
-        let message = error.message;
+        let message = &error.message;
         lines.push(format!(
             "提交结果未知：{identity}；{message}；已知观察与完成结果保持"
         ));
+        if let Some(hint) = store_hint(&error) {
+            lines.push(hint.to_owned());
+        }
     }
     // 未关闭时 summary 只说明执行者此刻消失会得到什么，不是结局。是否已结束只采用 app 按已确认的
     // 会话头与条目作出的判定：报告中的会话头可能早于这一轮被接受，也可能还没等到同一次推送里的

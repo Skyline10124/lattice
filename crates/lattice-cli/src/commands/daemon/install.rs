@@ -59,7 +59,7 @@ pub(super) async fn run(args: InstallArgs) -> ExitCode {
         Ok(verified) => {
             let mut out = io::stdout();
             let _ = writeln!(out, "已写入 unit 文件：{}", verified.unit_path.display());
-            let _ = writeln!(out, "已启用并启动服务 {SERVICE_UNIT_NAME}。");
+            let _ = writeln!(out, "已启用并启动服务 {SERVICE_UNIT_NAME}");
             let _ = out.flush();
             if let Some(notice) = verified.notice {
                 let mut err = io::stderr();
@@ -91,8 +91,8 @@ impl ServiceAction {
 
     fn success_message(self) -> &'static str {
         match self {
-            Self::Start => "已启动服务 lattice.service。",
-            Self::Restart => "已重启服务 lattice.service。",
+            Self::Start => "已启动服务 lattice.service",
+            Self::Restart => "已重启服务 lattice.service",
         }
     }
 }
@@ -733,7 +733,7 @@ fn build_mismatch_notice(
         CompletedAction::Restart { .. } | CompletedAction::Install { .. } => {
             (backend_build_id != frontend_build_id).then(|| {
                 format!(
-                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 {backend_build_id}，本前端 {frontend_build_id}）。"
+                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 {backend_build_id}，本前端 {frontend_build_id}）"
                 )
             })
         }
@@ -1490,17 +1490,17 @@ WantedBy=default.target
                 (
                     "1a2b3c4d5e6f",
                     "7890abcdef12",
-                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 1a2b3c4d5e6f，本前端 7890abcdef12）。",
+                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 1a2b3c4d5e6f，本前端 7890abcdef12）",
                 ),
                 (
                     "未知",
                     "7890abcdef12",
-                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 未知，本前端 7890abcdef12）。",
+                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 未知，本前端 7890abcdef12）",
                 ),
                 (
                     "1a2b3c4d5e6f",
                     "未知",
-                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 1a2b3c4d5e6f，本前端 未知）。",
+                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 1a2b3c4d5e6f，本前端 未知）",
                 ),
             ] {
                 assert_eq!(
@@ -1572,7 +1572,7 @@ WantedBy=default.target
             (
                 "7890abcdef12",
                 Some(
-                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 7890abcdef12，本前端 1a2b3c4d5e6f）。",
+                    "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 7890abcdef12，本前端 1a2b3c4d5e6f）",
                 ),
             ),
         ] {

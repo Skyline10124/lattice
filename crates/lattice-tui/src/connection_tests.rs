@@ -1875,3 +1875,268 @@ fn tool_lines_show_arguments_and_static_running() {
         .unwrap();
     assert_eq!(line, r#"✓ observe__workspace {"… · 4 B"#, "{narrow:#?}");
 }
+
+fn store_hint_cases() -> Vec<(Option<lattice_local::StoreDiagnostic>, Option<&'static str>)> {
+    use lattice_local::StoreDiagnostic;
+    let version = |found| StoreDiagnostic::UnsupportedVersion {
+        path: "/tmp/lattice.redb".into(),
+        table: "meta".into(),
+        key: "store_format_version".into(),
+        found,
+        supported: 11,
+    };
+    vec![
+        (
+            Some(version(10)),
+            Some("提示：会话库格式过旧，请执行 `lattice daemon restart`"),
+        ),
+        (
+            Some(version(12)),
+            Some("提示：会话库来自较新版本的 LATTICE，请安装最新版本的 LATTICE"),
+        ),
+        (None, None),
+        (Some(version(11)), None),
+        (
+            Some(StoreDiagnostic::Corruption {
+                table: "meta".into(),
+                key: "store_kind".into(),
+            }),
+            None,
+        ),
+    ]
+}
+
+#[test]
+fn backend_error_statuses_append_store_hint_after_complete_message() {
+    let id = turn(9);
+    for (store, hint) in store_hint_cases() {
+        let mut error = local_error(LocalErrorKind::StoreUnavailable, "模拟会话库错误");
+        error.store = store.map(Box::new);
+        let mut transport = error.clone();
+        transport.kind = LocalErrorKind::Transport;
+        let mut incompatible = error.clone();
+        incompatible.kind = LocalErrorKind::IncompatibleBackend;
+        let mut settings = error.clone();
+        settings.conflict = Some(lattice_local::ConflictReason::SettingsChanged);
+        let mut position = error.clone();
+        position.conflict = Some(lattice_local::ConflictReason::PositionChanged);
+        let history = "；原输入未放回，可按 Ctrl+↑ 从输入历史找回";
+        for (name, actual, level, expected) in [
+            (
+                "配置传输失败",
+                configure_failed_status(&transport),
+                NoticeLevel::Warn,
+                "修改会话设置结果未知：模拟会话库错误".to_owned(),
+            ),
+            (
+                "配置失败",
+                configure_failed_status(&error),
+                NoticeLevel::Error,
+                "修改会话设置失败：模拟会话库错误".into(),
+            ),
+            (
+                "提交拒绝",
+                rejected_status(id, &error, KeptInput::History),
+                NoticeLevel::Error,
+                format!("请求 {id} 被拒绝或回执失败：模拟会话库错误{history}"),
+            ),
+            (
+                "设置变更拒绝",
+                rejected_status(id, &settings, KeptInput::History),
+                NoticeLevel::Error,
+                format!("请求 {id} 被拒绝：会话设置已变更，请确认当前设置后重试{history}"),
+            ),
+            (
+                "位置变更拒绝",
+                rejected_status(id, &position, KeptInput::History),
+                NoticeLevel::Error,
+                format!("请求 {id} 被拒绝：会话位置已变更，请确认当前历史后重试{history}"),
+            ),
+            (
+                "历史查询",
+                older_turns_unavailable_status(&error),
+                NoticeLevel::Warn,
+                "更早的轮读取失败；再次翻到顶部时重新读取：模拟会话库错误".into(),
+            ),
+            (
+                "执行诊断",
+                execution_diagnostic_status(&error),
+                NoticeLevel::Error,
+                "执行诊断：模拟会话库错误".into(),
+            ),
+            (
+                "提交未知",
+                submission_unknown_status(id, Some(&error)),
+                NoticeLevel::Warn,
+                format!("提交结果未知：{id}；继续观察同一请求，不自动重发\n模拟会话库错误"),
+            ),
+            (
+                "取消诊断",
+                cancellation_status(id, CancelStatus::Unknown, Some(&error)),
+                NoticeLevel::Error,
+                format!(
+                    "取消确认未知；请按 TurnId 查询或再次明确取消：{id}\n取消诊断：模拟会话库错误"
+                ),
+            ),
+            (
+                "协议不兼容",
+                observation_lost_status(&ConnectionStatus::Error(incompatible)),
+                NoticeLevel::Error,
+                "本地协议版本不兼容，请退出并重启匹配的前端：模拟会话库错误".into(),
+            ),
+            (
+                "观察失败",
+                observation_lost_status(&ConnectionStatus::Error(error.clone())),
+                NoticeLevel::Warn,
+                "观察连接出错；执行状态未知，/reconnect 重连：模拟会话库错误".into(),
+            ),
+        ] {
+            assert_eq!(actual.level, level, "{name} 的等级应保持不变");
+            let expected = match hint {
+                Some(hint) => {
+                    assert_eq!(
+                        actual.text.lines().last(),
+                        Some(hint),
+                        "{name} 提示应单独放在最后一行"
+                    );
+                    format!("{expected}\n{hint}")
+                }
+                None => {
+                    assert!(!actual.text.contains("提示："), "{name} 不应追加提示");
+                    expected
+                }
+            };
+            assert_eq!(actual.text, expected, "{name} 的完整文案不符");
+        }
+        let mut busy = error.clone();
+        busy.kind = LocalErrorKind::Busy;
+        let busy_status = configure_failed_status(&busy);
+        assert_eq!(busy_status.level, NoticeLevel::Warn);
+        assert_eq!(
+            busy_status.text,
+            "当前有一轮正在执行，这一轮执行中不能修改设置"
+        );
+        for actual in [
+            paste_image_failed_status(&error),
+            preflight_failed_status(&error),
+        ] {
+            assert!(
+                !actual.text.contains("提示："),
+                "本地错误不应追加会话库提示"
+            );
+            assert_eq!(actual.level, NoticeLevel::Error);
+        }
+    }
+    for actual in [
+        submission_unknown_status(id, None),
+        cancellation_status(id, CancelStatus::Unknown, None),
+    ] {
+        assert!(
+            !actual.text.contains("提示："),
+            "无错误时不应追加会话库提示"
+        );
+        assert_eq!(actual.level, NoticeLevel::Warn);
+    }
+}
+
+#[test]
+fn detach_store_hints_follow_each_error_as_separate_lines() {
+    let id = turn(9);
+    let identity = format!("session {} turn {id}", sid());
+    for (store, hint) in store_hint_cases() {
+        for source in ["拒绝", "提交未知", "取消诊断", "提交诊断"] {
+            let mut error = local_error(LocalErrorKind::StoreUnavailable, "模拟会话库错误");
+            error.store = store.clone().map(Box::new);
+            let mut report = DetachReport {
+                session_id: sid(),
+                turn_id: Some(id),
+                submission: None,
+                submission_diagnostic: None,
+                cancel: None,
+                cancel_error: None,
+                head: None,
+                summary: None,
+            };
+            let expected_error = match source {
+                "拒绝" => {
+                    report.submission = Some(SubmissionReceipt {
+                        turn_id: id,
+                        recovered: false,
+                        result: SubmissionResult::Rejected { error },
+                    });
+                    format!("请求 {identity} 被拒绝或回执失败：模拟会话库错误")
+                }
+                "提交未知" => {
+                    report.submission = Some(SubmissionReceipt {
+                        turn_id: id,
+                        recovered: false,
+                        result: SubmissionResult::Unknown { error: Some(error) },
+                    });
+                    format!("提交结果未知：{identity}；请按原身份查询：模拟会话库错误")
+                }
+                "取消诊断" => {
+                    report.cancel_error = Some(error);
+                    format!("取消诊断：{identity}：模拟会话库错误")
+                }
+                "提交诊断" => {
+                    report.submission_diagnostic = Some(error);
+                    format!("提交结果未知：{identity}；模拟会话库错误；已知观察与完成结果保持")
+                }
+                _ => unreachable!(),
+            };
+            let lines = detach_lines(report, Viewed::Unknown);
+            let mut expected = vec![expected_error];
+            if let Some(hint) = hint {
+                expected.push(hint.to_owned());
+            }
+            assert_eq!(lines, expected, "{source} 的提示应紧跟对应错误");
+            assert!(
+                lines.iter().all(|line| !line.contains('\n')),
+                "每条提示应为独立元素"
+            );
+        }
+    }
+    let cases = store_hint_cases();
+    let with_diagnostic = |index: usize| {
+        let mut error = local_error(LocalErrorKind::StoreUnavailable, "模拟会话库错误");
+        error.store = cases[index].0.clone().map(Box::new);
+        error
+    };
+    let summary = match step(2, id, 0).stopped("failed").entry() {
+        ConversationEntry::Step { summary, .. } => summary,
+        _ => unreachable!(),
+    };
+    let lines = detach_lines(
+        DetachReport {
+            session_id: sid(),
+            turn_id: Some(id),
+            submission: Some(SubmissionReceipt {
+                turn_id: id,
+                recovered: false,
+                result: SubmissionResult::Rejected {
+                    error: with_diagnostic(0),
+                },
+            }),
+            cancel: Some(CancelStatus::Taken),
+            cancel_error: Some(with_diagnostic(1)),
+            submission_diagnostic: Some(with_diagnostic(0)),
+            head: None,
+            summary,
+        },
+        Viewed::Ended,
+    );
+    assert_eq!(
+        lines,
+        vec![
+            format!("请求 {identity} 被拒绝或回执失败：模拟会话库错误"),
+            cases[0].1.unwrap().into(),
+            format!("后台已接管取消；持久终态仍待确认：{identity}"),
+            format!("取消诊断：{identity}：模拟会话库错误"),
+            cases[1].1.unwrap().into(),
+            format!("提交结果未知：{identity}；模拟会话库错误；已知观察与完成结果保持"),
+            cases[0].1.unwrap().into(),
+            format!("Turn {id} 失败：provider failure"),
+        ],
+        "复合交接报告应将每条提示紧贴各自错误，并保留取消和结局顺序"
+    );
+}

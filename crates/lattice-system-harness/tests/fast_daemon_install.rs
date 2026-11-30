@@ -27,6 +27,39 @@ use lattice_system_harness::{
     assert_stderr_contains, assert_stdout_contains_all,
 };
 
+fn assert_stdout_has_line(outcome: &CommandOutcome, expected: &str) -> Result<(), String> {
+    if String::from_utf8_lossy(&outcome.stdout)
+        .lines()
+        .any(|line| line == expected)
+    {
+        Ok(())
+    } else {
+        Err(format!("stdout 缺少完整行：{expected:?}"))
+    }
+}
+
+fn assert_stdout_lacks_line(outcome: &CommandOutcome, unexpected: &str) -> Result<(), String> {
+    if String::from_utf8_lossy(&outcome.stdout)
+        .lines()
+        .any(|line| line == unexpected)
+    {
+        Err(format!("stdout 不应包含完整行：{unexpected:?}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn assert_stderr_has_line(outcome: &CommandOutcome, expected: &str) -> Result<(), String> {
+    if String::from_utf8_lossy(&outcome.stderr)
+        .lines()
+        .any(|line| line == expected)
+    {
+        Ok(())
+    } else {
+        Err(format!("stderr 缺少完整行：{expected:?}"))
+    }
+}
+
 const FAKE_SYSTEMCTL_SCRIPT: &str = r#"#!/bin/sh
 first=1
 line=""
@@ -686,14 +719,9 @@ fn fast_daemon_install_writes_unit_and_enables_service() {
         assert_exit_code(&out, 0).map_err(|e| e.to_string())?;
 
         let unit_path = rig.unit_path();
-        assert_stdout_contains_all(
-            &out,
-            &[
-                &unit_path.display().to_string(),
-                "已启用并启动服务 lattice.service",
-            ],
-        )
-        .map_err(|e| e.to_string())?;
+        assert_stdout_contains_all(&out, &[&unit_path.display().to_string()])
+            .map_err(|e| e.to_string())?;
+        assert_stdout_has_line(&out, "已启用并启动服务 lattice.service")?;
         if !out.stderr.is_empty() {
             return Err(format!(
                 "成功安装时标准错误应为空，实际：{}",
@@ -809,12 +837,12 @@ fn fast_daemon_install_writes_unit_and_enables_service() {
             (
                 "start",
                 "--user|start|lattice.service",
-                "已启动服务 lattice.service。",
+                "已启动服务 lattice.service",
             ),
             (
                 "restart",
                 "--user|restart|lattice.service",
-                "已重启服务 lattice.service。",
+                "已重启服务 lattice.service",
             ),
         ] {
             budget.check(&spec.name);
@@ -826,8 +854,7 @@ fn fast_daemon_install_writes_unit_and_enables_service() {
             )?;
             evidence.record_command(format!("执行 lattice daemon {subcmd}"), &out);
             assert_exit_code(&out, 0).map_err(|e| format!("{subcmd}: {e}"))?;
-            assert_stdout_contains_all(&out, &[expected_stdout])
-                .map_err(|e| format!("{subcmd}: {e}"))?;
+            assert_stdout_has_line(&out, expected_stdout).map_err(|e| format!("{subcmd}: {e}"))?;
             if !out.stderr.is_empty() {
                 return Err(format!(
                     "同批构建 {subcmd} 的标准错误应为空：{:?}",
@@ -1425,7 +1452,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
             ));
         }
         assert_exit_code(&restart_running, 0).map_err(|e| e.to_string())?;
-        assert_stdout_contains_all(&restart_running, &["已重启服务 lattice.service。"])
+        assert_stdout_has_line(&restart_running, "已重启服务 lattice.service")
             .map_err(|e| e.to_string())?;
 
         let stop = rig.run_lattice(
@@ -1456,10 +1483,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
         )?;
         evidence.record_command("没有后台监听时执行 daemon restart", &restart_missing);
         assert_exit_code(&restart_missing, 1).map_err(|e| e.to_string())?;
-        if String::from_utf8_lossy(&restart_missing.stdout).contains("已重启服务 lattice.service。")
-        {
-            return Err("restart 连不上后台时不应打印成功文案".into());
-        }
+        assert_stdout_lacks_line(&restart_missing, "已重启服务 lattice.service")?;
         assert_stderr_contains(
             &restart_missing,
             &format!(
@@ -1489,10 +1513,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
         )?;
         evidence.record_command("没有后台监听时执行 daemon start", &start_missing);
         assert_exit_code(&start_missing, 1).map_err(|e| e.to_string())?;
-        if String::from_utf8_lossy(&start_missing.stdout).contains("已启动服务 lattice.service。")
-        {
-            return Err("start 连不上后台时不应打印成功文案".into());
-        }
+        assert_stdout_lacks_line(&start_missing, "已启动服务 lattice.service")?;
         assert_stderr_contains(
             &start_missing,
             &format!(
@@ -1516,9 +1537,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
         )?;
         evidence.record_command("没有后台监听时执行 daemon install", &install_missing);
         assert_exit_code(&install_missing, 1).map_err(|e| e.to_string())?;
-        if String::from_utf8_lossy(&install_missing.stdout).contains("已启用并启动服务") {
-            return Err("install 连不上后台时不应打印成功文案".into());
-        }
+        assert_stdout_lacks_line(&install_missing, "已启用并启动服务 lattice.service")?;
         assert_stderr_contains(&install_missing, &rig.unit_path().display().to_string())
             .map_err(|e| e.to_string())?;
         assert_stderr_contains(
@@ -1585,7 +1604,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
 
         // 同协议异构建仍成功；restart/install 提示身份差异，start 保持无提示。
         let notice = format!(
-            "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 000000000000，本前端 {frontend_build_id}）。"
+            "运行中的后台与本前端协议兼容，但不是同一批构建（后台构建 000000000000，本前端 {frontend_build_id}）"
         );
         for action in ["restart", "install", "start"] {
             budget.check(&spec.name);
@@ -1601,11 +1620,11 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
             peer.finish_and_verify()?;
             assert_exit_code(&outcome, 0).map_err(|e| e.to_string())?;
             let success = match action {
-                "restart" => "已重启服务 lattice.service。",
-                "install" => "已启用并启动服务 lattice.service。",
-                _ => "已启动服务 lattice.service。",
+                "restart" => "已重启服务 lattice.service",
+                "install" => "已启用并启动服务 lattice.service",
+                _ => "已启动服务 lattice.service",
             };
-            assert_stdout_contains_all(&outcome, &[success]).map_err(|e| e.to_string())?;
+            assert_stdout_has_line(&outcome, success).map_err(|e| e.to_string())?;
             if action == "install" {
                 assert_stdout_contains_all(&outcome, &[&unit_path]).map_err(|e| e.to_string())?;
             }
@@ -1614,7 +1633,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
                     return Err("start 不应输出构建差异提示".into());
                 }
             } else {
-                assert_stderr_contains(&outcome, &notice).map_err(|e| e.to_string())?;
+                assert_stderr_has_line(&outcome, &notice).map_err(|e| e.to_string())?;
                 if String::from_utf8_lossy(&outcome.stderr).contains("错误：") {
                     return Err("构建差异提示不应带错误前缀".into());
                 }
@@ -1638,10 +1657,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
         )
         .map_err(|e| e.to_string())?;
         assert_exit_code(&restart_out, 1).map_err(|e| e.to_string())?;
-        if String::from_utf8_lossy(&restart_out.stdout).contains("已重启服务 lattice.service。")
-        {
-            return Err("restart 发现旧后台时不应打印成功文案".into());
-        }
+        assert_stdout_lacks_line(&restart_out, "已重启服务 lattice.service")?;
         assert_stderr_contains(
             &restart_out,
             "已重启服务 lattice.service，但运行中的后台仍是较旧的不兼容版本",
@@ -1682,9 +1698,7 @@ fn fast_daemon_service_actions_verify_backend_after_systemctl_success() {
         )
         .map_err(|e| e.to_string())?;
         assert_exit_code(&install_out, 1).map_err(|e| e.to_string())?;
-        if String::from_utf8_lossy(&install_out.stdout).contains("已启用并启动服务") {
-            return Err("install 发现旧后台时不应打印成功文案".into());
-        }
+        assert_stdout_lacks_line(&install_out, "已启用并启动服务 lattice.service")?;
         assert_stderr_contains(&install_out, &unit_path).map_err(|e| e.to_string())?;
         assert_stderr_contains(
             &install_out,
@@ -2157,20 +2171,21 @@ fn check_daemon_store_preflight(old_store: bool) {
             evidence.record_command(format!("核对库格式：{args:?}"), &out);
             assert_exit_code(&out, if old_store { 1 } else { 0 }).map_err(|e| e.to_string())?;
             let success = if args[1] == "restart" {
-                "已重启服务 lattice.service。"
+                "已重启服务 lattice.service"
             } else {
-                "已启用并启动服务 lattice.service。"
+                "已启用并启动服务 lattice.service"
             };
-            assert_stdout_contains_all(&out, &[success]).map_err(|e| e.to_string())?;
+            assert_stdout_has_line(&out, success).map_err(|e| e.to_string())?;
             if old_store {
-                for snippet in [
-                    "错误：无法升级会话库。它的格式版本为 10，LATTICE 只能升级版本 11 及以后的会话库。",
-                    "会话库保持原样，但这个版本的 LATTICE 无法读取其中的会话。",
-                    "若要开始使用新的会话库，请将",
-                    "lattice.redb.v<版本号>.bak",
-                    "无需重启后台",
-                ] {
-                    assert_stderr_contains(&out, snippet).map_err(|e| e.to_string())?;
+                let expected = format!(
+                    "错误：会话库格式过旧，无法升级\n会话库保持原样，但当前版本的 LATTICE 无法读取已有会话\n若要开始使用新的会话库，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次新建会话时，LATTICE 会自动创建新的会话库\n",
+                    store_path.display()
+                );
+                if String::from_utf8_lossy(&out.stderr) != expected {
+                    return Err(format!(
+                        "旧库预检的完整输出不符：{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
                 }
                 check_v10_meta_unchanged(&store_path)?;
             } else if !out.stderr.is_empty() || store_path.exists() {
@@ -2196,7 +2211,11 @@ fn check_daemon_store_preflight(old_store: bool) {
             evidence.record_command("v10 会话查询的人类可读提示", &human);
             assert_exit_code(&human, 1).map_err(|e| e.to_string())?;
             assert_stderr_contains(&human, "unsupported_version").map_err(|e| e.to_string())?;
-            assert_stderr_contains(&human, "提示：会话库的格式版本为 10，比后台支持的版本 11 旧。请执行 `lattice daemon restart`，然后按提示操作。").map_err(|e| e.to_string())?;
+            assert_stderr_has_line(
+                &human,
+                "提示：会话库格式过旧，请执行 `lattice daemon restart`",
+            )
+            .map_err(|e| e.to_string())?;
             let json = rig.run_lattice(
                 &world,
                 &["--json", "session", "list"],

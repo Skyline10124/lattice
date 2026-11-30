@@ -102,6 +102,11 @@ const LOCAL_BUDGET_PREFIX: &str = "编码后的模型请求超过 LATTICE 本地
 const CLI_REQUEST_SIZE_SUFFIX: &str = "，请减少图片，或执行 lattice session context-op 精简历史内容与图片、lattice session rewind 退回较早节点或新建会话";
 const HTTP_413_STATUS_PREFIX: &str = "HTTP 413";
 const HTTP_413_REASON_MARKER: &str = "；目标服务拒绝了本次请求大小（HTTP 413）";
+const IM_STORE_TOO_OLD_REPLY: &str =
+    "会话库格式过旧，暂不可用，请在运行 LATTICE 的电脑上执行 lattice daemon restart";
+const IM_STORE_TOO_NEW_REPLY: &str =
+    "会话库来自较新版本的 LATTICE，暂不可用，请在运行 LATTICE 的电脑上安装最新版本";
+
 const IM_IMAGE_REJECTION_GUIDANCE: &str = "请减少图片、发送 /new 开启新会话，或在终端执行 lattice session context-op 精简历史内容与图片、lattice session rewind 退回较早节点";
 
 /// 按后台固定前缀与后缀精确识别三类图片或请求体大小拒绝（模型不支持图片输入、超过 32 MiB 本地请求体预算、远端 HTTP 413），
@@ -166,7 +171,15 @@ pub(crate) fn describe_local_error(error: &LocalError, redactor: &ImRedactor) ->
         LocalErrorKind::Busy => "正在忙，可发 /cancel".into(),
         LocalErrorKind::NotFound => "目标会话或轮次不存在".into(),
         LocalErrorKind::Stopping | LocalErrorKind::NotRunning => "后台正在停止或未运行".into(),
-        LocalErrorKind::StoreUnavailable => "会话库暂不可用".into(),
+        LocalErrorKind::StoreUnavailable => match error.store.as_deref() {
+            Some(StoreDiagnostic::UnsupportedVersion {
+                found, supported, ..
+            }) if found < supported => IM_STORE_TOO_OLD_REPLY.into(),
+            Some(StoreDiagnostic::UnsupportedVersion {
+                found, supported, ..
+            }) if found > supported => IM_STORE_TOO_NEW_REPLY.into(),
+            _ => "会话库暂不可用".into(),
+        },
         LocalErrorKind::Internal
         | LocalErrorKind::Transport
         | LocalErrorKind::Protocol
@@ -290,6 +303,58 @@ pub(crate) async fn execute_usage_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_store_unavailable_by_diagnostic() {
+        let version = |found| StoreDiagnostic::UnsupportedVersion {
+            path: "/tmp/lattice.redb".into(),
+            table: "meta".into(),
+            key: "store_format_version".into(),
+            found,
+            supported: 11,
+        };
+        let redactor = ImRedactor::new([]);
+        for (store, expected) in [
+            (
+                Some(version(10)),
+                "会话库格式过旧，暂不可用，请在运行 LATTICE 的电脑上执行 lattice daemon restart",
+            ),
+            (
+                Some(version(12)),
+                "会话库来自较新版本的 LATTICE，暂不可用，请在运行 LATTICE 的电脑上安装最新版本",
+            ),
+            (Some(version(11)), "会话库暂不可用"),
+            (None, "会话库暂不可用"),
+            (
+                Some(StoreDiagnostic::NotInitialized {
+                    path: "/tmp/lattice.redb".into(),
+                }),
+                "会话库暂不可用",
+            ),
+            (
+                Some(StoreDiagnostic::LegacyStores {
+                    paths: vec!["/tmp/sessions.git".into()],
+                }),
+                "会话库暂不可用",
+            ),
+            (
+                Some(StoreDiagnostic::Corruption {
+                    table: "meta".into(),
+                    key: "store_kind".into(),
+                }),
+                "会话库暂不可用",
+            ),
+        ] {
+            let mut error = LocalError::new(LocalErrorKind::StoreUnavailable, "模拟会话库错误");
+            error.store = store.map(Box::new);
+            assert_eq!(
+                describe_local_error(&error, &redactor),
+                expected,
+                "库诊断回复不符：{:?}",
+                error.store
+            );
+        }
+    }
 
     #[test]
     fn filters_by_private_chat_and_sender_allowlist() {

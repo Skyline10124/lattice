@@ -1,11 +1,27 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 面向人阅读的图片占位标记格式化，供 TUI 与 CLI 会话展示共用。
+//! CLI 与 TUI 共用的图片占位标记格式化与会话库格式提示。
 
 use std::num::NonZeroUsize;
 
 use lattice_conversation::ImageRef;
+use lattice_ipc::StoreDiagnostic;
+
+/// 按会话库与后台支持的格式版本给出人类可读提示。
+pub fn store_diagnostic_hint(store: &StoreDiagnostic) -> Option<&'static str> {
+    match store {
+        StoreDiagnostic::UnsupportedVersion {
+            found, supported, ..
+        } if found < supported => Some("提示：会话库格式过旧，请执行 `lattice daemon restart`"),
+        StoreDiagnostic::UnsupportedVersion {
+            found, supported, ..
+        } if found > supported => {
+            Some("提示：会话库来自较新版本的 LATTICE，请安装最新版本的 LATTICE")
+        }
+        _ => None,
+    }
+}
 
 /// 将单条消息内的图片引用格式化为 `[IMAGE n · <ext> · <size>]`。
 pub fn format_image_marker(ordinal: NonZeroUsize, image: &ImageRef) -> String {
@@ -82,5 +98,52 @@ mod tests {
             "[IMAGE 1 · gif · 512 B]",
             "GIF 图片标记应显示 gif 扩展名标签"
         );
+    }
+
+    #[test]
+    fn store_diagnostic_hint_cases() {
+        let version = |found| StoreDiagnostic::UnsupportedVersion {
+            path: "/tmp/lattice.redb".into(),
+            table: "meta".into(),
+            key: "store_format_version".into(),
+            found,
+            supported: 11,
+        };
+        for (store, expected) in [
+            (
+                version(10),
+                Some("提示：会话库格式过旧，请执行 `lattice daemon restart`"),
+            ),
+            (
+                version(12),
+                Some("提示：会话库来自较新版本的 LATTICE，请安装最新版本的 LATTICE"),
+            ),
+            (version(11), None),
+            (
+                StoreDiagnostic::LegacyStores {
+                    paths: vec!["/tmp/sessions.git".into()],
+                },
+                None,
+            ),
+            (
+                StoreDiagnostic::Corruption {
+                    table: "meta".into(),
+                    key: "store_kind".into(),
+                },
+                None,
+            ),
+            (
+                StoreDiagnostic::NotInitialized {
+                    path: "/tmp/lattice.redb".into(),
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(
+                store_diagnostic_hint(&store),
+                expected,
+                "库诊断提示不符：{store:?}"
+            );
+        }
     }
 }

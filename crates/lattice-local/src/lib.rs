@@ -15,7 +15,7 @@ mod turn_plan;
 #[cfg(any(test, feature = "test-utils"))]
 pub use client::LocalWatch;
 pub use client::{LocalClient, StatusProbe, StopOutcome};
-pub use display::format_image_marker;
+pub use display::{format_image_marker, store_diagnostic_hint};
 #[cfg(any(test, feature = "test-utils"))]
 pub use endpoint::Departure;
 pub use image_file::{image_bytes_ref, image_file_ref, probe_image_file, read_verified_image};
