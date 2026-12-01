@@ -9,7 +9,7 @@
 | `src/lib.rs` | `TuiOptions` 与 `run` 入口，读取 `current_dir()`、经 `LocalClient::status` 连接已运行的本地后台并启动终端循环 |
 | `src/app.rs` | 主事件循环，持有 `LocalTurn`、会话视图、在途 `configure` 请求并调度查询与重绘 |
 | `src/session.rs` | 启动时经 `configure` 创建新会话或更新既有会话设置、按 `current_dir()` 原始字节核对只读打开会话的项目绑定并将对话条目按节点与调用身份转换为 `Block` |
-| `src/connection.rs` | 将回执、`configure` 回复、会话头、连接与查询异常、重试提示、Turn 结局及 `DetachReport` 转换为定级状态消息与退出文案 |
+| `src/connection.rs` | 将回执、`configure` 回复、会话头、连接与查询异常、重试提示、Turn 结局及 `DetachReport` 转换为定级状态消息与退出文案；后台错误带 `UnsupportedVersion` 诊断时，另起一行写出 `lattice_local::store_diagnostic_hint` 的提示 |
 | `src/blocks.rs` | 扁平显示 `Block` 列表与按 `NodeId`、`InvocationId` 原位更新 |
 | `src/input.rs` | 输入区缓冲、图片原子与路径粘贴识别、按键处理及 `<session_dir>/repl_history.txt` 纯文本历史读写 |
 | `src/clipboard.rs` | `Ctrl+V` 经 `wl-paste` 或 `xclip` 有界读取剪贴板，以及剪贴板图片在 `/tmp` 下本进程私有目录的暂存 |

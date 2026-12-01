@@ -854,7 +854,7 @@ pub(super) fn render_human_error(value: &serde_json::Value, err: &mut impl Write
     if !value["store"].is_null() {
         writeln!(err, "{}", value["store"])?;
         if let Ok(store) = serde_json::from_value(value["store"].clone())
-            && let Some(hint) = super::store_diagnostic_hint(&store)
+            && let Some(hint) = lattice_local::store_diagnostic_hint(&store)
         {
             writeln!(err, "{hint}")?;
         }
