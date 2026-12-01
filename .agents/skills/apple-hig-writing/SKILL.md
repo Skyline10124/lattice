@@ -7,7 +7,7 @@ description: >-
 
 # 按 Apple HIG 撰写提示文字
 
-规范依据 Apple HIG 的 [Writing](https://developer.apple.com/design/human-interface-guidelines/writing) 与 [Alerts](https://developer.apple.com/design/human-interface-guidelines/alerts)。
+本技能让执行者写出直白、可照着操作的提示文字，并保证同一组提示的说法一致。规范依据 Apple HIG 的 [Writing](https://developer.apple.com/design/human-interface-guidelines/writing) 与 [Alerts](https://developer.apple.com/design/human-interface-guidelines/alerts)。
 
 ## 何时使用
 
