@@ -153,7 +153,7 @@ true 后由后台履行责任，不自动补发；再次明确取消可开始新
 | 阶段 | 动作与期限 | 到期或完成结果 |
 | --- | --- | --- |
 | 1. 关闭准入 | 首次进入停机时在准入锁内记下 `deadline = 当前时刻 + drain_timeout` 并同步置位状态感知的 `StopNotification`（`Service::stopping()` 在停机前订阅时于进入停机后从 `wait()` 唤醒，在停机后订阅时立即读到停机状态并从 `wait()` 返回），随后经宿主回调向 `$NOTIFY_SOCKET`（若已设置）发出 `STOPPING=1`，通知组件管理器向所有运行中组件发出停止信号并唤醒在途/合并重新挂载返回 `Stopping`（不再启动新组件实例），停止元数据调度，调用共享认证对象的 `stop_logins()` 拒绝新登录并取消活动登录；重复请求复用同一期限与结果 | 新工作准入与组件重新挂载返回 `Stopping`；`access_token()` 保持可用，已接管的 SIWC Turn 仍可取得和刷新 token |
-| 2. 排空 | 继续接受连接以服务查询、取消与 `status`（listener 出错进入停机时跳过新连接接入），等待已接管的操作（Turn、`configure`、`rewind` 及异常任务监督）与进行中的草稿会话清理收尾，无须观察者读完流；停机路径上所有等待在途工作的地方共用 `deadline` | 判定时在途工作已归零即排空完成，这一判定先于期限与信号；到达 `deadline` 或排空期间收到 `SIGTERM`、`SIGINT`（不论停机由信号还是 IPC `stop` 发起）均按排空超时处理：计入 `unconfirmed_operations` 并停写会话库。本阶段结束时保存 `DaemonStatus` 并唤醒全部 IPC `stop` 等待方 |
+| 2. 排空 | 继续接受连接以服务查询、取消与 `status`（listener 出错进入停机时跳过新连接接入），等待已接管的操作（Turn、`configure`、`rewind`、会话库升级及异常任务监督）与进行中的草稿会话清理收尾，无须观察者读完流；停机路径上所有等待在途工作的地方共用 `deadline` | 判定时在途工作已归零即排空完成，这一判定先于期限与信号；到达 `deadline` 或排空期间收到 `SIGTERM`、`SIGINT`（不论停机由信号还是 IPC `stop` 发起）均按排空超时处理：计入 `unconfirmed_operations` 并停写会话库。本阶段结束时保存 `DaemonStatus` 并唤醒全部 IPC `stop` 等待方 |
 | 3. 组件收尾 | 继续接受连接，`status` 正常回答，IPC `stop` 取保存的结果，新工作准入返回 `Stopping`（listener 已出错时跳过新连接接入）；在单一共享 10 秒上限内并行等待所有仍在运行或退场中的托管组件任务（如内置 IM 网关）结束，无活跃组件任务时零等待 | 到期对剩余组件任务调用 `abort()` 并结束本阶段等待 |
 | 4. 元数据与认证收尾 | 继续接受连接，`status` 正常回答，IPC `stop` 取保存的结果，新工作准入返回 `Stopping`（listener 已出错时跳过新连接接入）；并发等待元数据调度任务结束、`metadata.drain()` 与认证 `shutdown()`（关闭认证 worker 与必要文件写入），共用 5 秒上限 | 到期即结束本阶段等待 |
 | 5. 连接收尾 | 关闭推送并释放 listener 停止接受连接，等待连接任务结束，上限 5 秒 | 到期对剩余连接任务调用 `abort_all()` 并结束等待 |

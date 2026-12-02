@@ -6,7 +6,7 @@ status: active
 
 > 类型：架构合同
 > 上位依据：[项目宪章](../governance/charter.md)、[宿主平台](platform.md)
-> 决策记录：[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md)、[ADR 0011](../adr/0011-im-gateway-inside-backend.md)、[ADR 0013](../adr/0013-user-image-input.md)、[ADR 0014](../adr/0014-model-context-domain.md)
+> 决策记录：[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md)、[ADR 0011](../adr/0011-im-gateway-inside-backend.md)、[ADR 0013](../adr/0013-user-image-input.md)、[ADR 0014](../adr/0014-model-context-domain.md)、[ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md)
 
 ## 目的与范围
 
@@ -111,7 +111,44 @@ redb 打开时对库文件取独占锁，另一进程打开得到 `DatabaseAlrea
 - **打开时逐条流式核验**：遍历 `blobs` 表时只借用 redb 只读切片而不拷贝进长期内存：先解码键（非 64 位小写十六进制报 `Corruption`），再校验 4 字节版本头（短于 4 字节报 `Corruption`，版本号不等于 `11` 报 `UnsupportedVersion`），接着用 `ImageRef::from_bytes` 核验正文长度落在 `(0, MAX_IMAGE_BYTES]` 内且文件头魔数受支持（空正文、超长或未知格式报 `Corruption`），最后核对算出的 SHA-256 与键一致（不符报 `Corruption`）。核验后立即释放切片，内存中只保留 `(media_type, byte_length)` 元数据，不常驻图片字节。
 - **全库输入、上下文操作与图片引用核对**：全库校验遍历全部会话、全部分支（不仅限于当前路径）上的 `Node::Input` 与 `Node::ContextOp` 节点，核对消息保持[规范化形态](session/conversation.md#用户图片与单轮输入规范化)且其中每个 `ImageRef`（含 `ReplaceInput` 替换内容中的图片引用）在 `blobs` 元数据表中均存在并具有相同的 `media_type` 与 `byte_length`；按增量可回溯游标（`lattice_context::ContextCursor`）单遍显式栈 DFS 遍历每棵会话树，线性时间校验全部分支上的每一个 `ContextOp` 以及每个 `input_nodes` 为空的独立触发 `Step 0` 的父路径有效模型上下文非空；任何不满足均返回 `Corruption` 并指出对应的 `nodes` 键。
 
-打开不初始化、不修复我们自己的记录，不回退旧路径，也不迁移或替换旧版本库。redb 在异常退出后打开时执行的自身崩溃恢复属于库的提交协议，不是记录修复。不符合当前格式的库需要另行获准处理。升级格式时保留旧会话的规则见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md)，转换机制在 #445 实施；实施完成前不递增格式版本。
+打开不初始化、不修复我们自己的记录，不回退旧路径，也不迁移或替换旧版本库。redb 在异常退出后打开时执行的自身崩溃恢复属于库的提交协议，不是记录修复。格式版本较旧的库只能经[格式升级](#格式升级)转换。
+
+### 格式升级
+
+格式版本较旧的库只在 `lattice daemon restart` 与 `lattice daemon install` 核对后台协议之后升级；打开会话库、后台启动与其他请求都不升级。绕过 CLI 重启后台（直接用 `systemctl`、开机自启或崩溃后自动拉起）时，第一个用到会话库的请求报 `UnsupportedVersion`，诊断提示执行 `lattice daemon restart`。规则的来由与否决的方案见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md)。
+
+后台提供两项本地 IPC 操作，由 `StoreManager` 协调：升级期间，用到会话库的请求与格式查询都等升级结束再处理。
+
+**格式查询**只读元信息表，不扫描整库，结果为下表之一：
+
+| 结果 | 含义 |
+| --- | --- |
+| `not_initialized` | 库文件不存在 |
+| `current` | 已是当前格式版本 |
+| `upgrade_available` | 有登记的转换；附升级计划：原版本、目标版本、副本路径，以及升级成功后将删除的旧副本 |
+| `backup_exists` | 有登记的转换，但目录中已有与副本同名的文件（任何类型）；附同样的计划，须先移走该文件才能升级 |
+| `hard_cut` | 转换链上有维护者登记的硬切，无法转换 |
+| `no_migration_path` | 没有转换链：格式版本低于 `11`，或高于当前二进制支持的版本 |
+
+**升级**按 `lattice-session` 登记的转换链执行：
+
+1. 写副本：把库文件复制为同目录下的 `lattice.redb.v<原版本>.bak`，先写同目录临时文件，同步后原子发布。目录中已有同名文件时拒绝升级，不覆盖该文件，也不写副本。
+2. 转换：在一个写事务中按转换链改写全部表，提交前运行与打开时相同的整库严格校验。
+3. 清理：提交成功后，删除目录中其他版本号的副本，只保留本次副本；删除失败只作告警。提交前失败或结果未知时，不删除任何副本。
+
+升级的结果：
+
+| 结果 | 库与副本 |
+| --- | --- |
+| 已是当前格式 | 不写副本，直接返回，所以重复执行是安全的 |
+| 硬切，或没有转换链 | 不动数据，也不写副本 |
+| 提交前失败 | 事务未提交，库与已有副本保持原样；报告失败的步骤与版本，写过副本时报告副本路径 |
+| 已升级 | 报告从哪一版升到哪一版、副本路径与已删除的旧副本 |
+| 提交返回错误 | 后台停写，关闭并重新打开会话库，读出实际格式版本并严格校验后，报告已升级或未升级；无法确认时报告结果未知。三种情况都保留全部副本 |
+
+回退到旧二进制时，先停止后台，再用本次副本替换库文件。替换要用移动，不要用复制：复制会在目录中留下同名副本，下次升级前须先移走。
+
+递增格式版本时，须在 `lattice-session` 的转换登记表中登记转换或经维护者批准的硬切，并为新版本生成夹具与预期结果，由门禁检查，见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md) 第 2、6 节。
 
 ### 首次创建
 
@@ -151,7 +188,7 @@ guard 是显式持有凭据，不由线程 ID 或任务 ID 推定所有权。最
 
 ## 保留、索引与演化
 
-已使用会话的树只追加、不删除，只有末端未关闭的 Step 节点会被改写；配置表 `configs` 与图片字节表 `blobs` 按内容摘要去重只追加、不改不删（接受含图轮次时若 `blobs` 已有同一摘要则跳过写入）。草稿会话在满足清理条件时由后台整体删除，同一事务删除 Session 记录、根节点与会话设置三项，资格条件见[会话状态与草稿清理](session/concurrency.md#会话状态与草稿清理)；`delete_draft` 与 `rewind` 均不回收 `configs` 与 `blobs` 中的条目。本阶段没有压缩或备份机制。全部会话集中在一个库文件，文件损坏影响所有 Session；redb 自身提供崩溃恢复与完整性检查。
+已使用会话的树只追加、不删除，只有末端未关闭的 Step 节点会被改写；配置表 `configs` 与图片字节表 `blobs` 按内容摘要去重只追加、不改不删（接受含图轮次时若 `blobs` 已有同一摘要则跳过写入）。草稿会话在满足清理条件时由后台整体删除，同一事务删除 Session 记录、根节点与会话设置三项，资格条件见[会话状态与草稿清理](session/concurrency.md#会话状态与草稿清理)；`delete_draft` 与 `rewind` 均不回收 `configs` 与 `blobs` 中的条目。除[格式升级](#格式升级)时写出的副本外，没有压缩或备份机制。全部会话集中在一个库文件，文件损坏影响所有 Session；redb 自身提供崩溃恢复与完整性检查。
 
 会话库中的 TurnId 索引与 InvocationId 索引是派生记录，与其权威记录在同一写事务中更新，不另设修复流程；两者不一致视为损坏。
 
