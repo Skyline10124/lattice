@@ -308,16 +308,16 @@ def main() -> int:
 
     if total_warnings:
         print()
-        print(f"人工复核提示（{total_warnings} 处）：")
+        print(f"复核项（{total_warnings} 处）：")
         for report in reports:
             for warn in report.warnings:
                 print(f"  [WARN]  {report.label}: {warn}")
 
     print()
     if total_errors == 0:
-        print(f"自动化预检通过：{len(reports)} 条命令，0 处错误，{total_warnings} 处人工复核提示。")
+        print(f"自动化预检通过：{len(reports)} 条命令，0 处错误，{total_warnings} 处复核项。")
         return 0
-    print(f"自动化预检未通过：{total_errors} 处错误，{total_warnings} 处人工复核提示。")
+    print(f"自动化预检未通过：{total_errors} 处错误，{total_warnings} 处复核项。")
     return 1
 
 
