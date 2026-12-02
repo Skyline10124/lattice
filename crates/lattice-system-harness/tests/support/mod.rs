@@ -20,6 +20,52 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn write_meta_only_store(path: &Path, format_version: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+    let db = redb::Database::create(path).map_err(|e| e.to_string())?;
+    let tx = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut table = tx.open_table(meta).map_err(|e| e.to_string())?;
+        let version = format_version.to_string();
+        for (key, json) in [
+            ("store_kind", br#""lattice-session""#.as_slice()),
+            ("store_format_version", version.as_bytes()),
+        ] {
+            let mut bytes = format_version.to_be_bytes().to_vec();
+            bytes.extend_from_slice(json);
+            table
+                .insert(key, bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub(crate) type RedbMetaSnapshot = (Vec<String>, Vec<(String, Vec<u8>)>);
+
+pub(crate) fn snapshot_redb_meta(path: &Path) -> Result<RedbMetaSnapshot, String> {
+    use redb::{ReadableDatabase, ReadableTable, TableHandle};
+    let db = redb::ReadOnlyDatabase::open(path).map_err(|e| e.to_string())?;
+    let tx = db.begin_read().map_err(|e| e.to_string())?;
+    let mut tables: Vec<String> = tx
+        .list_tables()
+        .map_err(|e| e.to_string())?
+        .map(|handle| handle.name().to_owned())
+        .collect();
+    tables.sort();
+    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
+    let table = tx.open_table(meta).map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for entry in table.iter().map_err(|e| e.to_string())? {
+        let (key, value) = entry.map_err(|e| e.to_string())?;
+        rows.push((key.value().to_owned(), value.value().to_vec()));
+    }
+    Ok((tables, rows))
+}
+
 pub(crate) fn driver() -> LatticeDriver {
     LatticeDriver::from_env().expect("LATTICE_BIN 必须指向已构建的 lattice 二进制")
 }
