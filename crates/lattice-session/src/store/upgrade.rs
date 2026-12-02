@@ -46,6 +46,8 @@ pub enum StoreFormatStatus {
     Current { version: u32 },
     /// 存在从库中版本到当前版本的完整无硬切转换链。
     UpgradeAvailable(UpgradePlan),
+    /// 有登记的转换，但目录中已有与升级前副本同名的文件（任何类型）；须先移走该文件才能升级。
+    BackupExists(UpgradePlan),
     /// 转换链上存在维护者登记的硬切；无法自动转换，也不应写副本。
     HardCut(HardCutInfo),
     /// 没有可用转换链（低于保留起点 `11` 或高于当前二进制支持的版本）。
@@ -186,12 +188,21 @@ fn query_impl(
         migrations::Chain::Current => Ok(StoreFormatStatus::Current { version }),
         migrations::Chain::HardCut(info) => Ok(StoreFormatStatus::HardCut(info)),
         migrations::Chain::NoMigrationPath(info) => Ok(StoreFormatStatus::NoMigrationPath(info)),
-        migrations::Chain::Migrate(_) => Ok(StoreFormatStatus::UpgradeAvailable(UpgradePlan {
-            from_version: version,
-            to_version: codec::VERSION,
-            backup_path: backup_path(&path, version),
-            old_backups: old_backups(&path, version)?,
-        })),
+        migrations::Chain::Migrate(_) => {
+            let plan = UpgradePlan {
+                from_version: version,
+                to_version: codec::VERSION,
+                backup_path: backup_path(&path, version),
+                old_backups: old_backups(&path, version)?,
+            };
+            match fs::symlink_metadata(&plan.backup_path) {
+                Ok(_) => Ok(StoreFormatStatus::BackupExists(plan)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(StoreFormatStatus::UpgradeAvailable(plan))
+                }
+                Err(e) => Err(open::io("检查升级副本", &plan.backup_path, e)),
+            }
+        }
     }
 }
 
@@ -526,6 +537,24 @@ fn run_upgrade(
     let backup = backup_path(path, from_version);
     let temp = path.with_file_name(format!(".lattice.redb.v{from_version}.bak.tmp"));
     let file = locked_file(path)?;
+    match fs::symlink_metadata(&backup) {
+        Ok(_) => {
+            return Err(attempt.failure(
+                Backup,
+                from_version,
+                format!("已存在同名文件：{}", backup.display()),
+                None,
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(attempt.store_error(
+                Backup,
+                from_version,
+                open::io("检查升级副本", &backup, e),
+            ));
+        }
+    }
     // 槽位先于临时文件守卫声明，确保开库成功后的早退先持锁清理临时副本，再释放锁。
     let mut db_slot = None;
     let mut guard = TempFileGuard(Some(temp.clone()));

@@ -499,7 +499,85 @@ fn hard_cut_on_chain_refuses_without_backup_or_record_mutation() {
 }
 
 #[test]
-fn backup_atomic_replacement_and_nonfatal_old_backup_cleanup_failure() {
+fn existing_backup_file_dir_or_dangling_symlink_refuses_upgrade() {
+    for case in 0..3 {
+        let (_dir, layout, _expected) = fixture();
+        let path = layout.lattice_root().join("lattice.redb");
+        let before = raw_records(&path);
+        let old_backup = backup(&layout, OLD - 1);
+        fs::write(&old_backup, b"older").unwrap();
+        let target = backup(&layout, OLD);
+        let expected_plan = UpgradePlan {
+            from_version: OLD,
+            to_version: VERSION,
+            backup_path: target.clone(),
+            old_backups: vec![old_backup.clone()],
+        };
+        assert_eq!(
+            query(&layout, CHAIN),
+            StoreFormatStatus::UpgradeAvailable(expected_plan.clone())
+        );
+        let missing_target = layout.lattice_root().join("missing-target");
+        match case {
+            0 => fs::write(&target, b"existing-user-file").unwrap(),
+            1 => {
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("keep.txt"), b"dir-content").unwrap();
+            }
+            _ => {
+                std::os::unix::fs::symlink(&missing_target, &target).unwrap();
+                assert!(!target.exists());
+                assert!(
+                    fs::symlink_metadata(&target)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+            }
+        }
+        assert_eq!(
+            query(&layout, CHAIN),
+            StoreFormatStatus::BackupExists(expected_plan)
+        );
+        let Err(UpgradeError::BeforeCommit {
+            stage,
+            failed_version,
+            backup_path,
+            detail,
+            source,
+            ..
+        }) = upgrade(&layout, CHAIN)
+        else {
+            panic!("同名文件存在时应在写副本前拒绝升级")
+        };
+        assert_eq!(stage, UpgradeFailureStage::Backup);
+        assert_eq!(failed_version, OLD);
+        assert!(backup_path.is_none());
+        assert!(source.is_none());
+        assert_eq!(detail, format!("已存在同名文件：{}", target.display()));
+        assert_eq!(raw_records(&path), before);
+        let kind = fs::symlink_metadata(&target).unwrap().file_type();
+        match case {
+            0 => {
+                assert!(kind.is_file());
+                assert_eq!(fs::read(&target).unwrap(), b"existing-user-file");
+            }
+            1 => {
+                assert!(kind.is_dir());
+                assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"dir-content");
+            }
+            _ => {
+                assert!(kind.is_symlink());
+                assert_eq!(fs::read_link(&target).unwrap(), missing_target);
+            }
+        }
+        assert_eq!(fs::read(&old_backup).unwrap(), b"older");
+        assert_no_temp(&layout);
+    }
+}
+
+#[test]
+fn backup_write_failure_and_nonfatal_old_backup_cleanup_failure() {
     for point in [
         FaultPoint::UpgradeBackupWrite,
         FaultPoint::UpgradeOldBackupRemove,
@@ -510,7 +588,6 @@ fn backup_atomic_replacement_and_nonfatal_old_backup_cleanup_failure() {
         let old_records = raw_records(&path);
         let target = backup(&layout, OLD);
         let old_backup = backup(&layout, OLD - 1);
-        fs::write(&target, b"previous").unwrap();
         fs::write(&old_backup, b"older").unwrap();
         let outcome = with_fault(point, || upgrade(&layout, CHAIN));
         if point == FaultPoint::UpgradeBackupWrite {
@@ -522,7 +599,10 @@ fn backup_atomic_replacement_and_nonfatal_old_backup_cleanup_failure() {
                     ..
                 })
             ));
-            assert_eq!(fs::read(&target).unwrap(), b"previous");
+            assert!(matches!(
+                fs::symlink_metadata(&target),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ));
             assert_eq!(
                 raw_records(&path),
                 old_records,
@@ -571,7 +651,7 @@ fn commit_error_returns_uncertain_releases_db_and_preserves_all_backups() {
             matches!(with_fault(point, || upgrade(&layout, CHAIN)), Err(UpgradeError::CommitUncertain { kind: actual, backup_path, .. }) if actual == kind && backup_path == backup(&layout, OLD))
         );
         assert_eq!(fs::read(backup(&layout, OLD)).unwrap(), bytes);
-        assert_eq!(fs::read(old_backup).unwrap(), b"keep");
+        assert_eq!(fs::read(&old_backup).unwrap(), b"keep");
         if point == FaultPoint::UnknownAfter {
             assert_eq!(
                 query(&layout, CHAIN),
@@ -579,10 +659,15 @@ fn commit_error_returns_uncertain_releases_db_and_preserves_all_backups() {
             );
             assert_current_data(&layout, &expected);
         } else {
-            assert!(matches!(
+            assert_eq!(
                 query(&layout, CHAIN),
-                StoreFormatStatus::UpgradeAvailable(_)
-            ));
+                StoreFormatStatus::BackupExists(UpgradePlan {
+                    from_version: OLD,
+                    to_version: VERSION,
+                    backup_path: backup(&layout, OLD),
+                    old_backups: vec![old_backup.clone()],
+                })
+            );
             assert_eq!(raw_records(&path), before);
         }
     }

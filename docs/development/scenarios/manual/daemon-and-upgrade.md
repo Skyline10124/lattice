@@ -82,7 +82,7 @@ lattice-daemon --state-root /tmp/lattice-isolated-state --drain-timeout 30s
 
 | 结果 | 含义与下一步 |
 | --- | --- |
-| `incompatible_backend` | 本地 IPC 协议版本（当前为 `70`）与运行中后台不一致，报错写出双方协议号（例如 `后台协议 69，本前端 70`）；若后台较旧，执行 `lattice daemon restart` 切换到新后台；若后台较新，换用匹配的新前端；`lattice daemon restart` 报重启后后台仍较旧时，按其提示更新 `lattice-daemon` 或执行 `lattice daemon install` |
+| `incompatible_backend` | 本地 IPC 协议版本（当前为 `71`）与运行中后台不一致，报错写出双方协议号（例如 `后台协议 70，本前端 71`）；若后台较旧，执行 `lattice daemon restart` 切换到新后台；若后台较新，换用匹配的新前端；`lattice daemon restart` 报重启后后台仍较旧时，按其提示更新 `lattice-daemon` 或执行 `lattice daemon install` |
 | `transport`（零字节断开） | 更早后台或崩溃断开；核对存活与版本，必要时执行 `systemctl --user stop lattice` 后重新启动服务 |
 | 拒绝格式版本较旧的库或 `*.git` 旧库 | 原库不变并列路径；由人存档或删除后，下一次请求直接生效，无需重启后台 |
 

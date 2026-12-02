@@ -61,6 +61,16 @@ async fn run_store_upgrade_flow<R: BufRead, WOut: Write, WErr: Write>(
             report_no_migration_path(&store_path, &info, err);
             return ExitCode::FAILURE;
         }
+        StoreFormatStatus::BackupExists { plan } => {
+            let _ = writeln!(err, "错误：已存在同名文件，无法保存升级前的副本");
+            let _ = writeln!(err, "会话库未升级，升级前无法使用会话");
+            let _ = writeln!(
+                err,
+                "若要升级，请将 {} 移到其他目录，然后加上 `--upgrade-store` 重新执行命令",
+                plan.backup_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
         StoreFormatStatus::UpgradeAvailable { plan } => plan,
     };
     if !upgrade_store {
@@ -286,7 +296,10 @@ fn report_upgrade_result(
         StoreUpgradeResult::CommitVerifiedNotUpgraded { backup_path, .. } => {
             let _ = writeln!(err, "错误：升级失败，会话库和已有的副本保持原样");
             let _ = writeln!(err, "升级前的副本已保存到：{}", backup_path.display());
-            write_retry_guidance("重试", err);
+            let _ = writeln!(
+                err,
+                "若要重试，请将升级前的副本移到其他目录，然后加上 `--upgrade-store` 重新执行命令"
+            );
             ExitCode::FAILURE
         }
         StoreUpgradeResult::CommitOutcomeUnknown {
@@ -326,6 +339,14 @@ async fn requery_after_lost_receipt(
         Ok(StoreFormatStatus::UpgradeAvailable { .. }) => {
             let _ = writeln!(err, "错误：与后台的连接已中断，会话库未升级");
             write_retry_guidance("重试", err);
+        }
+        Ok(StoreFormatStatus::BackupExists { plan: requeried }) => {
+            let _ = writeln!(err, "错误：与后台的连接已中断，会话库未升级");
+            let _ = writeln!(
+                err,
+                "若要重试，请将 {} 移到其他目录，然后加上 `--upgrade-store` 重新执行命令",
+                requeried.backup_path.display()
+            );
         }
         Ok(StoreFormatStatus::HardCut { info }) => {
             report_hard_cut(store_path, &info, err);
@@ -700,6 +721,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn backup_exists_refuses_without_prompt_or_upgrade() {
+        for (interactive, upgrade_store) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let mut plan = plan();
+            plan.old_backups = vec![OLD1.into(), OLD2.into()];
+            let mut case = Case::new(
+                "已有同名文件",
+                vec![format_reply(StoreFormatStatus::BackupExists { plan })],
+                QUERY,
+                1,
+                &[],
+                &[
+                    "错误：已存在同名文件，无法保存升级前的副本\n",
+                    "会话库未升级，升级前无法使用会话\n",
+                    "若要升级，请将 /tmp/lattice.redb.v11.bak 移到其他目录，然后加上 `--upgrade-store` 重新执行命令\n",
+                ],
+            );
+            case.interactive = interactive;
+            case.upgrade_store = upgrade_store;
+            case.input = Input::Forbidden;
+            check_case(case).await;
+        }
+    }
+
     #[test]
     fn parse_upgrade_confirmation_cases() {
         for (raw, expected) in [
@@ -946,7 +993,7 @@ mod tests {
                 1,
                 String::new(),
                 format!(
-                    "错误：升级失败，会话库和已有的副本保持原样\n升级前的副本已保存到：{BACKUP}\n若要重试，请加上 `--upgrade-store` 重新执行命令\n"
+                    "错误：升级失败，会话库和已有的副本保持原样\n升级前的副本已保存到：{BACKUP}\n若要重试，请将升级前的副本移到其他目录，然后加上 `--upgrade-store` 重新执行命令\n"
                 ),
                 false,
             ),
@@ -1044,6 +1091,11 @@ mod tests {
                 format!("会话库已从版本 11 升级到版本 12\n升级前的副本已保存到：{BACKUP}\n"), String::new(), false, false),
             ("重查可升级", available(), 1, String::new(),
                 "错误：与后台的连接已中断，会话库未升级\n若要重试，请加上 `--upgrade-store` 重新执行命令\n".into(), false, false),
+            ("重查已有同名文件", format_reply(StoreFormatStatus::BackupExists { plan: StoreUpgradePlan {
+                backup_path: "/tmp/requeried/lattice.redb.v11.bak".into(),
+                ..plan()
+            } }), 1, String::new(),
+                "错误：与后台的连接已中断，会话库未升级\n若要重试，请将 /tmp/requeried/lattice.redb.v11.bak 移到其他目录，然后加上 `--upgrade-store` 重新执行命令\n".into(), false, false),
             ("重查硬切", format_reply(StoreFormatStatus::HardCut { info: hard_cut() }), 1, String::new(),
                 "错误：无法升级会话库：不可逆硬切\n".into(), true, false),
             ("重查低于起点", format_reply(StoreFormatStatus::NoMigrationPath { info: below() }), 1, String::new(),

@@ -1395,6 +1395,7 @@ fn register_store_upgrade(book: &mut CaseBook) {
         ("not_initialized", StoreFormatStatus::NotInitialized => StoreFormatStatus::NotInitialized),
         ("current", StoreFormatStatus::Current { .. } => StoreFormatStatus::Current { version: 11 }),
         ("upgrade_available", StoreFormatStatus::UpgradeAvailable { .. } => StoreFormatStatus::UpgradeAvailable { plan: plan.clone() }),
+        ("backup_exists", StoreFormatStatus::BackupExists { .. } => StoreFormatStatus::BackupExists { plan: plan.clone() }),
         ("hard_cut", StoreFormatStatus::HardCut { .. } => StoreFormatStatus::HardCut { info: hard_cut.clone() }),
         ("no_migration_path", StoreFormatStatus::NoMigrationPath { .. } => StoreFormatStatus::NoMigrationPath { info: below }),
     });
