@@ -165,28 +165,33 @@ pub(crate) fn store_format(
     match value {
         S::NotInitialized => W::NotInitialized,
         S::Current { version } => W::Current { version },
-        S::UpgradeAvailable(plan) => {
-            let lattice_session::store::UpgradePlan {
-                from_version,
-                to_version,
-                backup_path,
-                old_backups,
-            } = plan;
-            W::UpgradeAvailable {
-                plan: lattice_ipc::StoreUpgradePlan {
-                    from_version,
-                    to_version,
-                    backup_path,
-                    old_backups,
-                },
-            }
-        }
+        S::UpgradeAvailable(plan) => W::UpgradeAvailable {
+            plan: upgrade_plan(plan),
+        },
+        S::BackupExists(plan) => W::BackupExists {
+            plan: upgrade_plan(plan),
+        },
         S::HardCut(info) => W::HardCut {
             info: hard_cut(info),
         },
         S::NoMigrationPath(info) => W::NoMigrationPath {
             info: no_migration_path(info),
         },
+    }
+}
+
+fn upgrade_plan(value: lattice_session::store::UpgradePlan) -> lattice_ipc::StoreUpgradePlan {
+    let lattice_session::store::UpgradePlan {
+        from_version,
+        to_version,
+        backup_path,
+        old_backups,
+    } = value;
+    lattice_ipc::StoreUpgradePlan {
+        from_version,
+        to_version,
+        backup_path,
+        old_backups,
     }
 }
 
@@ -869,6 +874,22 @@ mod tests {
                     old_backups: backups.clone()
                 })),
                 w::StoreFormatStatus::UpgradeAvailable {
+                    plan: w::StoreUpgradePlan {
+                        from_version: 11,
+                        to_version: 12,
+                        backup_path: "/tmp/本次副本".into(),
+                        old_backups: backups.clone()
+                    }
+                }
+            );
+            assert_eq!(
+                store_format(s::StoreFormatStatus::BackupExists(s::UpgradePlan {
+                    from_version: 11,
+                    to_version: 12,
+                    backup_path: "/tmp/本次副本".into(),
+                    old_backups: backups.clone()
+                })),
+                w::StoreFormatStatus::BackupExists {
                     plan: w::StoreUpgradePlan {
                         from_version: 11,
                         to_version: 12,

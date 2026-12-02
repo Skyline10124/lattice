@@ -425,10 +425,22 @@ pub struct StoreNoMigrationPathInfo {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StoreFormatStatus {
     NotInitialized,
-    Current { version: u32 },
-    UpgradeAvailable { plan: StoreUpgradePlan },
-    HardCut { info: StoreHardCutInfo },
-    NoMigrationPath { info: StoreNoMigrationPathInfo },
+    Current {
+        version: u32,
+    },
+    UpgradeAvailable {
+        plan: StoreUpgradePlan,
+    },
+    /// 有登记的转换，但目录中已有与升级前副本同名的文件（任何类型）；须先移走该文件才能升级。
+    BackupExists {
+        plan: StoreUpgradePlan,
+    },
+    HardCut {
+        info: StoreHardCutInfo,
+    },
+    NoMigrationPath {
+        info: StoreNoMigrationPathInfo,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

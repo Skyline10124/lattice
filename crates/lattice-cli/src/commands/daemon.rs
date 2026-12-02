@@ -284,7 +284,7 @@ mod tests {
         let unconfirmed = DaemonStatus {
             epoch: "7".into(),
             build_id: "1a2b3c4d5e6f".to_owned(),
-            protocol_version: 70,
+            protocol_version: 71,
             store_format_version: 11,
             stopping: true,
             owners: 2,
@@ -324,7 +324,7 @@ mod tests {
             concat!(
                 "后台状态：停机中（代次：7，在途执行者：2，未确认收尾操作：2）\n",
                 "构建身份：1a2b3c4d5e6f\n",
-                "IPC 协议：70\n",
+                "IPC 协议：71\n",
                 "会话库格式：11\n",
                 "组件：无\n",
             )
@@ -338,7 +338,7 @@ mod tests {
         let running = DaemonStatus {
             epoch: "9".into(),
             build_id: "1a2b3c4d5e6f".to_owned(),
-            protocol_version: 70,
+            protocol_version: 71,
             store_format_version: 11,
             stopping: false,
             owners: 0,
@@ -369,7 +369,7 @@ mod tests {
         let with_components = DaemonStatus {
             epoch: "12".into(),
             build_id: "1a2b3c4d5e6f".to_owned(),
-            protocol_version: 70,
+            protocol_version: 71,
             store_format_version: 11,
             stopping: false,
             owners: 1,
@@ -412,7 +412,7 @@ mod tests {
             concat!(
                 "后台状态：运行中（代次：12，在途执行者：1，未确认收尾操作：0）\n",
                 "构建身份：1a2b3c4d5e6f\n",
-                "IPC 协议：70\n",
+                "IPC 协议：71\n",
                 "会话库格式：11\n",
                 "组件：\n",
                 "  alpha：已挂载\n",
