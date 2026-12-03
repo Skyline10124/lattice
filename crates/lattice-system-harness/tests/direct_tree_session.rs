@@ -696,6 +696,9 @@ fn legacy_stores_are_refused_before_any_new_database_or_request() {
                 "{error}"
             );
             assert!(server.captured_requests().is_empty());
+            // 后台回复 `configure(New)` 后仍会异步清理过期草稿，清理时打开会话库并持有文件锁。
+            // 重启时的 `daemon stop` 排空会等清理结束；新后台要到用到会话库的请求才打开库。
+            world.restart_daemon().expect("重启场景后台");
             assert_eq!(
                 support::snapshot_redb_meta(&db_path).unwrap(),
                 before_redb,
