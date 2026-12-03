@@ -117,7 +117,7 @@ redb 打开时对库文件取独占锁，另一进程打开得到 `DatabaseAlrea
 
 格式版本较旧的库只在 `lattice daemon restart` 与 `lattice daemon install` 核对后台协议之后升级；打开会话库、后台启动与其他请求都不升级。绕过 CLI 重启后台（直接用 `systemctl`、开机自启或崩溃后自动拉起）时，第一个用到会话库的请求报 `UnsupportedVersion`，诊断提示执行 `lattice daemon restart`。规则的来由与否决的方案见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md)。
 
-后台提供两项本地 IPC 操作，由 `StoreManager` 协调：升级期间，用到会话库的请求与格式查询都等升级结束再处理。
+后台提供两项本地 IPC 操作，由 `StoreManager` 协调：升级期间，拒绝用到会话库的请求；格式查询等升级结束后再回答。
 
 **格式查询**只读元信息表，不扫描整库，结果为下表之一：
 
