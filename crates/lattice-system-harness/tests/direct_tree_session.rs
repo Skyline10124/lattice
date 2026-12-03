@@ -660,52 +660,9 @@ fn legacy_stores_are_refused_before_any_new_database_or_request() {
     let mut server =
         support::wire_fake_llm(&world, "reader", SseScript::plain("must not dispatch"));
     let db_path = world.session_store_dir().join("lattice.redb");
-    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
-    let expected_kind = {
-        let mut bytes = 10u32.to_be_bytes().to_vec();
-        bytes.extend_from_slice(br#""lattice-session""#);
-        bytes
-    };
-    let expected_version = {
-        let mut bytes = 10u32.to_be_bytes().to_vec();
-        bytes.extend_from_slice(b"10");
-        bytes
-    };
-    {
-        let db = redb::Database::create(&db_path).unwrap();
-        let tx = db.begin_write().unwrap();
-        {
-            let mut table = tx.open_table(meta).unwrap();
-            table
-                .insert("store_kind", expected_kind.as_slice())
-                .unwrap();
-            table
-                .insert("store_format_version", expected_version.as_slice())
-                .unwrap();
-        }
-        tx.commit().unwrap();
-    }
-    let snapshot_redb = |path: &std::path::Path| -> (Vec<String>, Vec<(String, Vec<u8>)>) {
-        use redb::{ReadableDatabase, ReadableTable, TableHandle};
-        let db = redb::ReadOnlyDatabase::open(path).unwrap();
-        let tx = db.begin_read().unwrap();
-        let mut tables: Vec<String> = tx
-            .list_tables()
-            .unwrap()
-            .map(|handle| handle.name().to_owned())
-            .collect();
-        tables.sort();
-        let meta_table = tx.open_table(meta).unwrap();
-        let mut rows = Vec::new();
-        for entry in meta_table.iter().unwrap() {
-            let (k, v) = entry.unwrap();
-            rows.push((k.value().to_owned(), v.value().to_vec()));
-        }
-        (tables, rows)
-    };
+    support::write_meta_only_store(&db_path, 10).unwrap();
     let canonical_db = std::fs::canonicalize(&db_path).unwrap();
-    let before_redb = snapshot_redb(&db_path);
+    let before_redb = support::snapshot_redb_meta(&db_path).unwrap();
     assert_eq!(before_redb.0, vec!["meta".to_owned()]);
     let mut evidence = support::evidence(&world, &spec);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -740,7 +697,7 @@ fn legacy_stores_are_refused_before_any_new_database_or_request() {
             );
             assert!(server.captured_requests().is_empty());
             assert_eq!(
-                snapshot_redb(&db_path),
+                support::snapshot_redb_meta(&db_path).unwrap(),
                 before_redb,
                 "拒绝旧版库不得新建表或改写原库领域记录"
             );
@@ -750,7 +707,7 @@ fn legacy_stores_are_refused_before_any_new_database_or_request() {
                 "state-summary",
                 &serde_json::json!({
                     "v10_db_path": canonical_db,
-                    "tables_after": snapshot_redb(&db_path).0,
+                    "tables_after": support::snapshot_redb_meta(&db_path).unwrap().0,
                     "provider_requests": 0,
                     "log_turn": "not applicable: v10 store rejected before acceptance",
                 }),

@@ -7,6 +7,8 @@
 //! 并将场景 `PATH` 仅指向假 `systemctl` 目录，绝不触碰宿主真实的 `systemctl` 或 `~/.config/systemd/user`。
 
 use std::{
+    collections::BTreeSet,
+    ffi::OsString,
     fs,
     io::{self, Read, Write},
     os::unix::{
@@ -22,10 +24,13 @@ use std::{
 };
 
 use lattice_system_harness::{
-    CommandOutcome, LatticeCommand, LatticeDaemonDriver, LatticeDriver, RunningCommand,
-    ScenarioBudget, ScenarioEvidence, ScenarioSpec, ScenarioWorld, assert_exit_code,
-    assert_stderr_contains, assert_stdout_contains_all,
+    CommandOutcome, FAKE_API_KEY, FakeLlmServer, LatticeCommand, LatticeDaemonDriver,
+    LatticeDriver, ProviderFixture, RunningCommand, ScenarioBudget, ScenarioEvidence, ScenarioSpec,
+    ScenarioWorld, SessionSendDriver, SseScript, assert_exit_code, assert_stderr_contains,
+    assert_stdout_contains_all,
 };
+
+mod support;
 
 fn assert_stdout_has_line(outcome: &CommandOutcome, expected: &str) -> Result<(), String> {
     if String::from_utf8_lossy(&outcome.stdout)
@@ -2088,144 +2093,232 @@ WantedBy=default.target\n"
     evidence.finish_report(result.err()).unwrap();
 }
 
-fn write_v10_meta_store(path: &Path) -> Result<(), String> {
-    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
-    let db = redb::Database::create(path).map_err(|e| e.to_string())?;
-    let tx = db.begin_write().map_err(|e| e.to_string())?;
-    {
-        let mut table = tx.open_table(meta).map_err(|e| e.to_string())?;
-        for (key, json) in [
-            ("store_kind", br#""lattice-session""#.as_slice()),
-            ("store_format_version", b"10".as_slice()),
-        ] {
-            let mut bytes = 10u32.to_be_bytes().to_vec();
-            bytes.extend_from_slice(json);
-            table
-                .insert(key, bytes.as_slice())
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    tx.commit().map_err(|e| e.to_string())
+#[derive(Clone, Copy, Debug)]
+enum StoreKind {
+    Missing,
+    V10,
+    Newer,
+    Current,
 }
 
-fn check_v10_meta_unchanged(path: &Path) -> Result<(), String> {
-    use redb::{ReadableDatabase, ReadableTableMetadata, TableHandle};
-    let db = redb::ReadOnlyDatabase::open(path).map_err(|e| e.to_string())?;
-    let tx = db.begin_read().map_err(|e| e.to_string())?;
-    let tables: Vec<_> = tx
-        .list_tables()
+fn dir_entry_names(dir: &Path) -> Result<BTreeSet<OsString>, String> {
+    fs::read_dir(dir)
         .map_err(|e| e.to_string())?
-        .map(|table| table.name().to_owned())
-        .collect();
-    if tables != ["meta"] {
-        return Err(format!("旧库表集合被改动：{tables:?}"));
-    }
-    let meta: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
-    let table = tx.open_table(meta).map_err(|e| e.to_string())?;
-    if table.len().map_err(|e| e.to_string())? != 2 {
-        return Err("旧库 meta 记录数被改动".into());
-    }
-    for (key, json) in [
-        ("store_kind", br#""lattice-session""#.as_slice()),
-        ("store_format_version", b"10".as_slice()),
-    ] {
-        let mut expected = 10u32.to_be_bytes().to_vec();
-        expected.extend_from_slice(json);
-        let value = table
-            .get(key)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("旧库缺少 {key}"))?;
-        if value.value() != expected {
-            return Err(format!("旧库记录被改动：{key}"));
-        }
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name())
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+fn assert_full_output(actual: &[u8], expected: &str, stream: &str) -> Result<(), String> {
+    let actual = std::str::from_utf8(actual).map_err(|e| format!("{stream} 不是 UTF-8：{e}"))?;
+    if actual != expected {
+        return Err(format!(
+            "{stream} 全文不符：期望 {expected:?}，实际 {actual:?}"
+        ));
     }
     Ok(())
 }
 
-fn check_daemon_store_preflight(old_store: bool) {
-    let spec = ScenarioSpec::direct_local(if old_store {
-        "daemon-store-v10"
-    } else {
-        "daemon-store-missing"
+fn check_daemon_store_preflight(kind: StoreKind) {
+    let spec = ScenarioSpec::direct_local(match kind {
+        StoreKind::Missing => "daemon-store-missing",
+        StoreKind::V10 => "daemon-store-v10",
+        StoreKind::Newer => "daemon-store-newer",
+        StoreKind::Current => "daemon-store-current",
     });
     let world = ScenarioWorld::new(&spec.name).expect("创建场景世界失败");
     let budget = world.budget(&spec);
-    let mut evidence = ScenarioEvidence::new(&world, &spec.name, Vec::<String>::new()).unwrap();
+    let mut evidence =
+        ScenarioEvidence::new(&world, &spec.name, [FAKE_API_KEY.to_owned()]).unwrap();
     let result = (|| -> Result<(), String> {
         let rig = InstallRig::setup(&world, "store-preflight", true)?;
-        read_build_versions(&rig, &world, &budget, &mut evidence)?;
+        let (_, daemon_version) = read_build_versions(&rig, &world, &budget, &mut evidence)?;
+        let supported = daemon_version.store_format.expect("后台已声明会话库格式");
         let store_path = world.session_store_dir().join("lattice.redb");
-        if old_store {
-            write_v10_meta_store(&store_path)?;
+        let format_version = match kind {
+            StoreKind::Missing => None,
+            StoreKind::V10 => Some(10),
+            StoreKind::Newer => Some(supported.checked_add(1).ok_or("后台格式版本已达上限")?),
+            StoreKind::Current => Some(supported),
+        };
+        match kind {
+            StoreKind::V10 | StoreKind::Newer => {
+                support::write_meta_only_store(&store_path, format_version.unwrap())?;
+            }
+            StoreKind::Current => {
+                let fixture = ProviderFixture::chat_completions("reader");
+                world
+                    .write_agent_profile("reader", &fixture.model_ref().map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                world.init_git_project().map_err(|e| e.to_string())?;
+            }
+            StoreKind::Missing => {}
         }
         world
             .start_daemon()
             .map_err(|e| format!("启动场景后台失败：{e}"))?;
+        if matches!(kind, StoreKind::Current) {
+            let mut provider =
+                FakeLlmServer::start(SseScript::plain("answer")).map_err(|e| e.to_string())?;
+            world
+                .wire_provider(
+                    ProviderFixture::chat_completions("reader"),
+                    &provider,
+                    FAKE_API_KEY,
+                )
+                .map_err(|e| e.to_string())?;
+            let driver = LatticeDriver::from_env().map_err(|e| e.to_string())?;
+            let send = SessionSendDriver::new(&driver, &world, &spec, "reader");
+            let turn = send
+                .send("写入当前格式的会话库")
+                .map_err(|e| e.to_string())?;
+            evidence.record_command("经 CLI 写入当前格式的会话库", &turn.command);
+            support::assert_clean_send(&turn).map_err(|e| e.to_string())?;
+            assert_exit_code(&turn.command, 0).map_err(|e| e.to_string())?;
+            if !turn.has_completed() || !store_path.is_file() {
+                return Err("当前格式场景应完成一轮会话并生成会话库".into());
+            }
+            let captures = provider.captured_requests();
+            let request_count = captures.len();
+            evidence.record_captures(captures);
+            provider
+                .shutdown(budget.cap_timeout(spec.step_timeout()))
+                .map_err(|e| e.to_string())?;
+            if request_count != 1 {
+                return Err(format!(
+                    "当前格式场景应只请求一次 provider，实际 {request_count} 次"
+                ));
+            }
+            // 释放写句柄，让格式查询与只读快照都从磁盘读取。
+            world
+                .restart_daemon()
+                .map_err(|e| format!("重启场景后台失败：{e}"))?;
+        }
+        if !rig.systemctl_calls().is_empty() {
+            return Err("准备会话库不应调用 systemctl".into());
+        }
+        let before_db = match format_version {
+            None => {
+                if store_path.exists() {
+                    return Err("缺库场景不应已有会话库".into());
+                }
+                None
+            }
+            Some(version) => {
+                let snapshot = support::snapshot_redb_meta(&store_path)?;
+                if matches!(kind, StoreKind::V10 | StoreKind::Newer)
+                    && (snapshot.0 != ["meta"] || snapshot.1.len() != 2)
+                {
+                    return Err(format!("元信息库应只有 meta 表与两条记录：{snapshot:?}"));
+                }
+                let mut expected_version = version.to_be_bytes().to_vec();
+                expected_version.extend_from_slice(version.to_string().as_bytes());
+                if !snapshot.0.iter().any(|table| table == "meta")
+                    || !snapshot.1.iter().any(|(key, value)| {
+                        key == "store_format_version" && value == &expected_version
+                    })
+                {
+                    return Err(format!("库快照缺少版本 {version} 的元信息：{snapshot:?}"));
+                }
+                Some(snapshot)
+            }
+        };
+        let before_entries = dir_entry_names(world.session_store_dir())?;
+        let expected_stderr = match kind {
+            StoreKind::Missing => String::new(),
+            StoreKind::V10 => format!(
+                "错误：会话库格式过旧，无法升级\n会话库保持原样，但当前版本的 LATTICE 无法读取已有会话\n若要开始使用新的会话库，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次新建会话时，LATTICE 会自动创建新的会话库\n",
+                store_path.display()
+            ),
+            StoreKind::Newer => {
+                "错误：会话库来自较新版本的 LATTICE，无法使用\n请安装最新版本的 LATTICE\n"
+                    .to_owned()
+            }
+            StoreKind::Current => String::new(),
+        };
         for args in [
             vec!["daemon", "restart"],
             vec!["daemon", "restart", "--upgrade-store"],
             vec!["daemon", "install"],
             vec!["daemon", "install", "--upgrade-store"],
         ] {
+            rig.clear_systemctl_log();
             let out = rig.run_lattice(&world, &args, budget.cap_timeout(spec.step_timeout()))?;
             evidence.record_command(format!("核对库格式：{args:?}"), &out);
-            assert_exit_code(&out, if old_store { 1 } else { 0 }).map_err(|e| e.to_string())?;
-            let success = if args[1] == "restart" {
-                "已重启服务 lattice.service"
-            } else {
-                "已启用并启动服务 lattice.service"
+            let exit_code = match kind {
+                StoreKind::Missing | StoreKind::Current => 0,
+                StoreKind::V10 | StoreKind::Newer => 1,
             };
-            assert_stdout_has_line(&out, success).map_err(|e| e.to_string())?;
-            if old_store {
-                let expected = format!(
-                    "错误：会话库格式过旧，无法升级\n会话库保持原样，但当前版本的 LATTICE 无法读取已有会话\n若要开始使用新的会话库，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次新建会话时，LATTICE 会自动创建新的会话库\n",
-                    store_path.display()
-                );
-                if String::from_utf8_lossy(&out.stderr) != expected {
+            assert_exit_code(&out, exit_code).map_err(|e| e.to_string())?;
+            let (expected_stdout, expected_calls) = if args[1] == "restart" {
+                (
+                    "已重启服务 lattice.service\n".to_owned(),
+                    vec!["--user|restart|lattice.service".to_owned()],
+                )
+            } else {
+                (
+                    format!(
+                        "已写入 unit 文件：{}\n已启用并启动服务 lattice.service\n",
+                        rig.unit_path().display()
+                    ),
+                    vec![
+                        "--user|daemon-reload".to_owned(),
+                        format!("--user|enable|{}", rig.unit_path().display()),
+                        "--user|restart|lattice.service".to_owned(),
+                    ],
+                )
+            };
+            assert_full_output(&out.stdout, &expected_stdout, "stdout")?;
+            assert_full_output(&out.stderr, &expected_stderr, "stderr")?;
+            let calls = rig.systemctl_calls();
+            if calls != expected_calls {
+                return Err(format!(
+                    "systemctl 调用不符：期望 {expected_calls:?}，实际 {calls:?}"
+                ));
+            }
+            if let Some(before) = &before_db {
+                let after = support::snapshot_redb_meta(&store_path)?;
+                if &after != before {
                     return Err(format!(
-                        "旧库预检的完整输出不符：{}",
-                        String::from_utf8_lossy(&out.stderr)
+                        "{kind:?} 库的表或元信息被改动：执行前 {before:?}，执行后 {after:?}"
                     ));
                 }
-                check_v10_meta_unchanged(&store_path)?;
-            } else if !out.stderr.is_empty() || store_path.exists() {
-                return Err("库不存在时应成功且无 stderr，不得创建会话库".into());
+            } else if store_path.exists() {
+                return Err("库不存在时不得创建会话库".into());
             }
-            for entry in fs::read_dir(world.session_store_dir()).map_err(|e| e.to_string())? {
-                if entry
-                    .map_err(|e| e.to_string())?
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "bak")
-                {
-                    return Err("格式预检不应生成升级副本".into());
-                }
+            let after_entries = dir_entry_names(world.session_store_dir())?;
+            if after_entries != before_entries {
+                return Err(format!(
+                    "库目录文件名集合被改动：执行前 {before_entries:?}，执行后 {after_entries:?}"
+                ));
             }
         }
-        if old_store {
+        if matches!(kind, StoreKind::V10 | StoreKind::Newer) {
             let human = rig.run_lattice(
                 &world,
                 &["session", "list"],
                 budget.cap_timeout(spec.step_timeout()),
             )?;
-            evidence.record_command("v10 会话查询的人类可读提示", &human);
+            evidence.record_command(format!("{kind:?} 会话查询的人类可读提示"), &human);
             assert_exit_code(&human, 1).map_err(|e| e.to_string())?;
             assert_stderr_contains(&human, "unsupported_version").map_err(|e| e.to_string())?;
-            assert_stderr_has_line(
-                &human,
-                "提示：会话库格式过旧，请执行 `lattice daemon restart`",
-            )
-            .map_err(|e| e.to_string())?;
+            let hint = match kind {
+                StoreKind::V10 => "提示：会话库格式过旧，请执行 `lattice daemon restart`",
+                StoreKind::Newer => "提示：会话库来自较新版本的 LATTICE，请安装最新版本的 LATTICE",
+                _ => unreachable!(),
+            };
+            assert_stderr_has_line(&human, hint)?;
             let json = rig.run_lattice(
                 &world,
                 &["--json", "session", "list"],
                 budget.cap_timeout(spec.step_timeout()),
             )?;
-            evidence.record_command("v10 会话查询的 JSON 错误保持不变", &json);
+            evidence.record_command(format!("{kind:?} 会话查询的 JSON 错误保持不变"), &json);
             assert_exit_code(&json, 1).map_err(|e| e.to_string())?;
-            if !json.stderr.is_empty() {
-                return Err("JSON 错误的 stderr 应为空".into());
-            }
+            assert_full_output(&json.stderr, "", "JSON stderr")?;
             let value: serde_json::Value =
                 serde_json::from_slice(&json.stdout).map_err(|e| e.to_string())?;
             if value["kind"] != "store_unavailable"
@@ -2234,7 +2327,10 @@ fn check_daemon_store_preflight(old_store: bool) {
             {
                 return Err(format!("JSON 错误形状不符：{value}"));
             }
-            check_v10_meta_unchanged(&store_path)?;
+            let after = support::snapshot_redb_meta(&store_path)?;
+            if Some(&after) != before_db.as_ref() {
+                return Err(format!("拒绝 {kind:?} 会话查询后库快照被改动：{after:?}"));
+            }
         }
         world
             .stop_daemon()
@@ -2246,10 +2342,20 @@ fn check_daemon_store_preflight(old_store: bool) {
 
 #[test]
 fn fast_daemon_store_preflight_not_initialized() {
-    check_daemon_store_preflight(false);
+    check_daemon_store_preflight(StoreKind::Missing);
 }
 
 #[test]
 fn fast_daemon_store_preflight_v10() {
-    check_daemon_store_preflight(true);
+    check_daemon_store_preflight(StoreKind::V10);
+}
+
+#[test]
+fn fast_daemon_store_preflight_newer() {
+    check_daemon_store_preflight(StoreKind::Newer);
+}
+
+#[test]
+fn fast_daemon_store_preflight_current() {
+    check_daemon_store_preflight(StoreKind::Current);
 }

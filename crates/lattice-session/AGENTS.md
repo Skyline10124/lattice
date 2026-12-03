@@ -15,7 +15,9 @@
 | `src/store/write.rs`、`src/store/close.rs` | 单步 `Durability::Immediate` 领域写事务（`feed_input`、`apply_context_op`、`trigger_turn`、`accept_turn` 均支持 `expected_position` 核对；`trigger_turn` 与 `accept_turn` 中 `TURN_INDEX` 幂等匹配优先于 `settings_version` 与 `expected_position`；含图操作同事务去重追加写入 `blobs`；草稿会话整体删除 `delete_draft`），`ToolReply` 终态准备（`prepare_terminal`），以及从持久 `progress` 推导尝试、槽位与 Step 结论的纯函数 |
 | `src/store/read.rs`、`src/store/local.rs` | 两条独立读路径：面向人类与审计的原始历史/列表投影（`log`、`usage`（按 `start_node` 标识轮次）、`view`、`history`（返回扁平 `ConversationEntry` 与显式 `has_more` 边界）、`entry`、`turn_detail`、`attempt_is_sent`，其中 `log`/`usage` 采用扁平轻量结构零缓冲跳过对话与配置正文）与面向模型请求的归约上下文读路径（`effective_context`、`effective_context_with_pending`、`inspect_context`），以及 `with_blob` 借用图片字节（含 `test-utils` 下的 `blob_count`）与按会话或 Turn 范围加载记录 |
 | `src/store/settings.rs`、`src/store/config.rs`、`src/store/hex_digest.rs` | 会话设置（`SessionSettings`、`SettingsVersion`、`EffectiveProfile`）、系统提示与工具目录（`tool_identity`）的内容摘要配置表及十六进制摘要编码 |
+| `src/store/upgrade.rs`、`src/store/migrations.rs` | 格式升级：只读元信息的格式查询 `query_store_format`（目录中已有同名副本时返回 `BackupExists`）、转换登记表 `REGISTRY`（保留起点 `MIN_UPGRADE_VERSION` 为 `11`）与升级 `upgrade_store`（写副本前拒绝同名文件，在单个写事务中转换并做整库严格校验，区分提交前失败、提交成功与提交返回错误，成功后清理其他版本的副本） |
 | `src/store/tests.rs`、`src/store/tests/` | 会话库单元测试入口与共享夹具；子模块按编码、事务、读取投影等行为组织 |
+| `tests/fixtures/store-format/` | 每个格式版本一份 redb 夹具与按当前版本表达的预期结果，由 `src/store/tests/upgrade_gate.rs` 的 `store_format_upgrade_gate` 检查；忽略的 `generate_current_version_fixture` 在递增格式版本时手动运行，为新版本生成夹具，不覆盖已有文件 |
 
 ## 先读
 
@@ -24,6 +26,7 @@
 | 任何改动 | [会话与 Turn](../../docs/architecture/session/README.md)、[私有存储与持久化](../../docs/architecture/storage.md#会话库)、[工程规范](../../docs/development/engineering.md) |
 | Step 预留、调用槽位与关闭结论 | [Step 执行与结果保存](../../docs/architecture/session/steps.md)、[重开、取消与未完成状态](../../docs/architecture/session/recovery.md#执行者消失后的-turn) |
 | 事务、锁与故障重开 | [会话存储与并发](../../docs/architecture/session/concurrency.md) |
+| 格式查询、升级与转换登记 | [格式升级](../../docs/architecture/storage.md#格式升级)、[ADR 0015](../../docs/adr/0015-retain-sessions-across-store-format-upgrades.md) |
 | 会话设置与用量查询 | [会话设置](../../docs/architecture/session/settings.md)、[当前路径的用量查询](../../docs/architecture/session/operations.md#当前路径的用量查询) |
 | 存储演化背景与验证分层 | [ADR 0006](../../docs/adr/0006-tree-session-and-global-redb-store.md)、[ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md)、[测试工程](../../docs/development/testing.md) |
 
@@ -32,6 +35,7 @@
 - `SessionStore` 封装全部 redb 表与 `Durability::Immediate` 写事务，对外只提供窄领域接口；测试辅助限定在 `#[cfg(test)]` 或 `test-utils` feature 下供下游 `dev-dependencies` 启用，确保生产路径全部经领域事务读写，见[会话库](../../docs/architecture/storage.md#会话库)。
 - `Session` 在创建时永久绑定调用方传入的规范项目路径 `ProjectPath`，见[会话库与项目绑定](../../docs/architecture/session/concurrency.md#会话库与项目绑定)。
 - `open` 执行全库严格核验：旧格式库（含格式版本 `10` 及更早版本）与任何损坏的会话、类型、值版本、规范 JSON、`blobs` 图片条目、节点图片引用、非法 `ContextOp`、独立触发 `Step 0` 的空父链有效上下文或绑定摘要均整库拒绝（`blobs` 打开时仅借用只读切片核验，不常驻原始字节）；派生索引（`turn_index`、`invocation_index`）随节点权威记录在同一写事务更新，见[身份、版本与打开](../../docs/architecture/storage.md#身份版本与打开)与[事务与一致性](../../docs/architecture/session/concurrency.md#事务与一致性)。
+- 打开不转换格式，升级只经 `upgrade_store` 进行；递增 `codec::VERSION` 时，须在 `REGISTRY` 登记转换或经维护者批准的硬切，并运行 `generate_current_version_fixture` 为新版本生成夹具，见[格式升级](../../docs/architecture/storage.md#格式升级)。
 - 已使用会话的树只追加节点，每次推进以单个写事务改写末端未关闭的 Step，结论只由节点已保存的 `progress` 推导；`blobs` 为只追加图片字节表，`delete_draft` 与 `rewind` 不回收其条目；过期草稿会话由 `delete_draft` 在单写事务中复核资格并整体删除；查询保持纯只读，退回只移动会话当前节点指针，见[预留、progress 与结论](../../docs/architecture/session/README.md#预留progress-与结论)、[表、读取范围与 rewind](../../docs/architecture/session/README.md#表读取范围与-rewind)与[会话状态与草稿清理](../../docs/architecture/session/concurrency.md#会话状态与草稿清理)。
 - 写事务内只做内存编码与提交，同步接口由异步调用方放入 blocking 线程执行；锁范围与提交失败后的停写重开见[事务与一致性](../../docs/architecture/session/concurrency.md#事务与一致性)与[锁与并发语义](../../docs/architecture/storage.md#锁与并发语义)。
 - 调用槽位绑定（`InvocationBinding`、`BindingIdentity`）由本 crate 的 `store` 模块定义并维护，`tool_identity` 为不透明字符串；持久身份、规范 JSON 与参数摘要经 `lattice-conversation` 取得（[ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md#5-身份与规范-json-归-lattice-conversation)）。
@@ -46,3 +50,4 @@
 | 修改依赖或 `test-utils` 特性边界 | `cargo xtask harness-boundary` |
 | 修改记录编码、会话树、事务或读取投影 | `cargo test -p lattice-server`、`cargo test -p lattice-cli`，并用当前构建的 `lattice` 二进制运行 `cargo test -p lattice-system-harness --test direct_tree_session` |
 | 修改提交阶段或崩溃后结论推导 | 构建带 `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 的 `lattice` 二进制并运行 `cargo test -p lattice-system-harness --features fake-tools,crash-barriers --test direct_crash_barriers` 验证真实提交窗口 |
+| 修改格式查询、升级、转换登记或夹具 | `cargo test -p lattice-session`、`cargo test -p lattice-server`、`cargo test -p lattice-cli`，构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_daemon_install` |
