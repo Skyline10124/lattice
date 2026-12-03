@@ -1521,3 +1521,132 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
     drop(tui);
     support::finish_recorded(evidence, result);
 }
+
+#[test]
+fn pty_tui_parks_abnormal_finish_reason_warn_and_error_in_dock() {
+    use lattice_system_harness::{SessionSendDriver, SseScript};
+    use serde_json::{Value, json};
+    let driver = driver();
+    let (world, mut spec) = support::direct_world("pty-finish-reason", "tui-smoke", "");
+    spec.layer = ScenarioLayer::PtySmoke;
+    spec.step_timeout_secs = 120;
+    spec.total_timeout_secs = Some(300);
+    let budget = world.budget(&spec);
+    world.start_daemon().expect("显式启动隔离后台");
+    let server = support::wire_fake_llm(
+        &world,
+        "tui-smoke",
+        support::sequence(vec![
+            SseScript::PlainText {
+                chunks: vec!["truncated tui reply".into()],
+                finish_reason: "length".into(),
+            },
+            SseScript::Chunks {
+                chunks: vec![json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})],
+            },
+        ]),
+    );
+    let session = SessionSendDriver::new(&driver, &world, &spec, "tui-smoke");
+    let mut evidence = support::evidence(&world, &spec);
+    let mut tui = PtyTuiDriver::spawn(&driver, &world, "tui-smoke").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let timeout = || budget.cap_timeout(spec.step_timeout());
+        tui.wait_for_ready(timeout()).unwrap();
+        tui.send_line("truncate reply").unwrap();
+        let warn = wait_pty_frame(&mut tui, timeout(), |frame| {
+            frame.contains("WARN")
+                && frame.contains("truncated tui reply")
+                && frame.contains("完成：模型达到输出上限，回复已截断")
+        });
+        assert_eq!(
+            warn.matches("完成：模型达到输出上限，回复已截断").count(),
+            1
+        );
+        tui.send_keys(b"\x1b").unwrap();
+        let released = wait_pty_frame(&mut tui, timeout(), |frame| {
+            !frame.contains("WARN")
+                && frame.contains("完成：模型达到输出上限，回复已截断")
+                && frame.contains("Enter 发送")
+        });
+        assert_eq!(
+            released
+                .matches("完成：模型达到输出上限，回复已截断")
+                .count(),
+            1
+        );
+        tui.send_line("empty reply").unwrap();
+        let error = wait_pty_frame(&mut tui, timeout(), |frame| {
+            frame.contains("ERROR") && frame.contains("失败：模型未返回任何内容")
+        });
+        assert_eq!(error.matches("失败：模型未返回任何内容").count(), 1);
+        tui.send_keys(b"\x1b").unwrap();
+        wait_pty_frame(&mut tui, timeout(), |frame| {
+            !frame.contains("ERROR")
+                && frame.contains("失败：模型未返回任何内容")
+                && frame.contains("Enter 发送")
+        });
+        tui.send_line("/quit").unwrap();
+        tui.wait_for_exit(timeout()).unwrap();
+        assert!(processes_in_pgid(tui.pgid().unwrap()).unwrap().is_empty());
+        let listed = session.run_command(&["--json", "session", "list"]).unwrap();
+        evidence.record_command("查询 TUI 会话", &listed);
+        assert!(listed.is_clean_exit(0));
+        let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
+        let sid = sessions[0]["session_id"].as_str().unwrap();
+        let log = session
+            .run_command(&["--json", "session", "log", sid])
+            .unwrap();
+        evidence.record_command("查询两轮持久历史", &log);
+        assert!(log.is_clean_exit(0));
+        let tree: Value = serde_json::from_slice(&log.stdout).unwrap();
+        let turns = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["turn_start"]["turn_id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 2);
+        for (tid, (outcome, level, text, reason)) in turns.into_iter().zip([
+            (
+                "completed",
+                "warn",
+                "模型达到输出上限，回复已截断",
+                "length",
+            ),
+            ("failed", "error", "模型未返回任何内容", "stop"),
+        ]) {
+            let detail = session
+                .run_command(&["--json", "session", "turn", tid])
+                .unwrap();
+            evidence.record_command(format!("核对 TUI 结局 {tid}"), &detail);
+            assert!(detail.is_clean_exit(0));
+            let turn: Value = serde_json::from_slice(&detail.stdout).unwrap();
+            assert_eq!(turn["summary"]["outcome"], outcome);
+            assert_eq!(
+                turn["summary"]["notice"],
+                json!({"level":level,"text":text})
+            );
+            assert_eq!(
+                turn["steps"][0]["attempts"][0]["end"]["finish_reason"],
+                json!({"kind":reason,"raw":reason})
+            );
+        }
+        assert_eq!(server.captured_requests().len(), 2);
+        evidence
+            .record_json(
+                "Dock 暂驻与释放",
+                &json!({"warn":warn,"released":released,"error":error}),
+            )
+            .unwrap();
+        record_pty_session(
+            &session,
+            &mut evidence,
+            sid,
+            json!({"finish_reasons":["length","stop"]}),
+        );
+    }));
+    evidence.record_pty(tui.output());
+    evidence.record_captures(server.captured_requests());
+    drop(tui);
+    support::finish_recorded(evidence, result);
+}

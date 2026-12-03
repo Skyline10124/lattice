@@ -459,11 +459,11 @@ fn summary(value: &Value) -> Result<TurnSummary, String> {
     };
     let notice = match (outcome, value.get("notice")) {
         (Outcome::Completed, Some(Value::Null)) => None,
-        (Outcome::Failed | Outcome::Cancelled, Some(notice)) => {
-            let expected = if outcome == Outcome::Failed {
-                "error"
-            } else {
-                "info"
+        (Outcome::Completed | Outcome::Failed | Outcome::Cancelled, Some(notice)) => {
+            let expected = match outcome {
+                Outcome::Completed => "warn",
+                Outcome::Failed => "error",
+                Outcome::Cancelled => "info",
             };
             let level = string(notice, "level")?;
             if level != expected {
@@ -481,13 +481,13 @@ fn summary(value: &Value) -> Result<TurnSummary, String> {
         _ => return Err("无效的轮次结局或提示字段".into()),
     };
     if let StepProgress::Closed(end) = &progress {
-        let expected = match end {
-            StepEnd::Finish => Outcome::Completed,
-            StepEnd::Stop { cause } if cause == "cancelled" => Outcome::Cancelled,
-            StepEnd::Stop { .. } => Outcome::Failed,
+        let valid = match end {
+            StepEnd::Finish => matches!(outcome, Outcome::Completed | Outcome::Failed),
+            StepEnd::Stop { cause } if cause == "cancelled" => outcome == Outcome::Cancelled,
+            StepEnd::Stop { .. } => outcome == Outcome::Failed,
             StepEnd::Continue => return Err("轮次摘要不能以 `continue` 结束".into()),
         };
-        if expected != outcome {
+        if !valid {
             return Err("轮次摘要与最后一步结论不一致".into());
         }
     }

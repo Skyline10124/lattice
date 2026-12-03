@@ -92,7 +92,7 @@ lattice-daemon --state-root /tmp/lattice-isolated-state --drain-timeout 30s
 
 | 结果 | 含义与下一步 |
 | --- | --- |
-| `incompatible_backend` | 本地 IPC 协议版本（当前为 `71`）与运行中后台不一致，报错写出双方协议号（例如 `后台协议 70，本前端 71`）；若后台较旧，执行 `lattice daemon restart` 切换到新后台；若后台较新，换用匹配的新前端；`lattice daemon restart` 报重启后后台仍较旧时，按其提示更新 `lattice-daemon` 或执行 `lattice daemon install` |
+| `incompatible_backend` | 本地 IPC 协议版本（当前为 `72`）与运行中后台不一致，报错写出双方协议号（例如 `后台协议 71，本前端 72`）；若后台较旧，执行 `lattice daemon restart` 切换到新后台；若后台较新，换用匹配的新前端；`lattice daemon restart` 报重启后后台仍较旧时，按其提示更新 `lattice-daemon` 或执行 `lattice daemon install` |
 | `transport`（零字节断开） | 更早后台或崩溃断开；核对存活与版本，必要时执行 `systemctl --user stop lattice` 后重新启动服务 |
 | `restart` / `install` 显示升级计划 | 会话库需要从旧版本升级：计划列出原版本、目标版本、副本路径与升级成功后将删除的旧副本，并说明升级后旧版本的 LATTICE 将无法读取会话库。在终端中回答 `y` 才升级，直接回车或其他回答都不升级；不在终端中运行时，加上 `--upgrade-store` 才升级。未升级时以 `1` 退出，后台照常运行，但用到会话库的请求仍报 `UnsupportedVersion` |
 | 会话库已升级 | 以 `0` 退出，stdout 报出从哪一版升到哪一版、副本路径与已删除的旧副本；旧副本删除失败时在 stderr 警告，仍以 `0` 退出 |
@@ -108,6 +108,7 @@ lattice-daemon --state-root /tmp/lattice-isolated-state --drain-timeout 30s
 | 接口 | 旧字段 | 现行字段 |
 | --- | --- | --- |
 | 尝试 `usage` | `prompt_tokens`、`completion_tokens`、`total_tokens` | `input`、`cache_read`、`cache_write`、`output`、`reasoning`、`usage_kind` |
+| 已完成尝试 | 无结束原因字段 | `AttemptEndDetail::Completed.finish_reason`：新记录为 `{ kind, raw }`，v11 升级记录为 `null`；见[结束原因与结局](../../../architecture/session/steps.md#关闭-step-与-turn) |
 | 尝试费用 | `estimated_cost_usd` | `cost: { usd, exact } \| null` |
 | Turn 汇总 | 三项合计与估算费用 | `attempts`、`partial_attempts`、五项 `{ known, complete, overflowed }`、`cost`、`kind` |
 | `session usage` | `total`、`turns[].ordinal` | `turns[].start_node`（文本表首列 `NODE` 显示 `@<start_node>`）、`path_total`、`session_total` |

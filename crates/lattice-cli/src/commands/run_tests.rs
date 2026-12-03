@@ -282,6 +282,75 @@ fn human_entries_replace_streamed_text_and_print_one_final_summary() {
     );
 }
 #[test]
+fn human_finish_outcomes_render_completed_warn_and_failed_error_with_expected_exit_codes() {
+    for (outcome, level, body, notice, expected_line, code) in [
+        (
+            "completed",
+            "warn",
+            "半截回答",
+            "模型达到输出上限，回复已截断",
+            "completed warn: 模型达到输出上限，回复已截断\n",
+            0,
+        ),
+        (
+            "failed",
+            "error",
+            "",
+            "模型未返回任何内容",
+            "failed error: 模型未返回任何内容\n",
+            1,
+        ),
+        (
+            "failed",
+            "error",
+            "过滤前半截正文",
+            "模型回复已被内容过滤拦截",
+            "failed error: 模型回复已被内容过滤拦截\n",
+            1,
+        ),
+    ] {
+        let id = lattice_local::new_turn_id();
+        let mut entry = ipc_tests::entry(id, "completed");
+        if let ConversationEntry::Step { reply, summary, .. } = entry.as_mut() {
+            reply.as_mut().unwrap().assistant = lattice_session::test_helpers::assistant_msg(body);
+            *summary = Some(
+                serde_json::from_value(json!({
+                    "outcome": outcome,
+                    "notice": {"level": level, "text": notice},
+                    "progress": {"progress": "closed", "end": {"end": "finish"}}
+                }))
+                .unwrap(),
+            );
+        }
+        let mut state = RunRenderState::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        render_update(
+            &LocalUpdate::Entry { entry },
+            &mut state,
+            &mut out,
+            &mut err,
+            false,
+            false,
+        )
+        .unwrap();
+        finish_human(&state, &mut out, &mut err, false).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            if body.is_empty() {
+                String::new()
+            } else {
+                format!("{body}\n")
+            }
+        );
+        assert_eq!(String::from_utf8(err).unwrap(), expected_line);
+        assert_eq!(
+            summary_exit(state.summary.as_ref()),
+            std::process::ExitCode::from(code)
+        );
+    }
+}
+
+#[test]
 fn durable_attempt_usage_is_reported_once_with_partial_totals() {
     let id = lattice_local::new_turn_id();
     let mut node = ipc_tests::entry(id, "completed");

@@ -45,7 +45,7 @@ TUI 以 `watch` 观察当前会话。视图先给出会话头与当前路径上�
 
 等级取 Info、Warn、Error，来源只有两处：
 
-- 后端给出的消息沿用后端的等级。重试提示取 Step 条目中该提示的等级；Turn 结局取 `TurnSummary` 中 notice 的等级，Completed 没有 notice，按 Info。
+- 后端给出的消息沿用后端的等级。重试提示取 Step 条目中该提示的等级；Turn 结局取 `TurnSummary` 中 notice 的等级，没有 notice 时按 Info；结局推导见[关闭 Step 与 Turn](../session/steps.md#关闭-step-与-turn)。
 - TUI 自己产生的消息由 `connection` 生成文字并定级，`app` 只负责推入：
 
 | 等级 | 含义 | 消息 |
@@ -60,7 +60,7 @@ TUI 以 `watch` 观察当前会话。视图先给出会话头与当前路径上�
 
 只有新到的消息才交给 Dock。新视图的初始条目和历史查询取得的条目中已有的重试提示与结局不是新消息：它们直接进入对话记录，不暂驻，等级与颜色不变。此后的推送使 Step 条目多出的重试提示，以及使这一轮由未结束变为结束的结局，才是新到的消息。重试提示以所属节点与尝试为身份，结局以 TurnId 为身份；它们暂驻 Dock 期间，条目中不重复显示，释放后显示在条目中的原位，所属条目已被丢弃时不再出现。
 
-对话记录中的颜色同样取[配色](palette.md#配色与终端约定)表的前景角色：Info 与释放后的 Warn 使用 DimMeta，Error 使用 ToolErr。Turn 结局另带结局符号，文字为 `turn <TurnId 前 8 个字符>` 加“完成”“失败”或“已取消”，有 notice 时后接其文字，完成使用 ToolOk。重试提示写明第几次请求失败与等待的毫秒数，后接后端给出的文字。后端给出的文字原样显示。
+对话记录中的颜色同样取[配色](palette.md#配色与终端约定)表的前景角色：Info 与释放后的 Warn 使用 DimMeta，Error 使用 ToolErr。Turn 结局另带结局符号，文字为 `turn <TurnId 前 8 个字符>` 加“完成”“失败”或“已取消”，有 notice 时后接其文字；无 notice 的完成结局使用 ToolOk，带 Warn 的完成结局实时到达时暂驻 Dock WARN，释放回对话记录或从历史加载时使用 DimMeta。重试提示写明第几次请求失败与等待的毫秒数，后接后端给出的文字。后端给出的文字原样显示。
 
 启动横幅与帮助面板不是状态消息。启动横幅固定在对话记录最上方，写出名称与 `/help`、`/model`、`/effort`、`/quit`、`/reconnect` 五条命令，使用 DimMeta；它不参与上面的位置规则，插入更早的轮或丢弃条目后仍在最上方，打开较长的会话时需要翻到顶部才能看到。帮助面板见[面板](dock.md#面板)。
 
@@ -186,7 +186,7 @@ TUI 只操作当前会话，不提供会话选择器、会话树视图或退回�
 | 键位、折行、Dock 模块栈与高度、状态释放、选择面板的过滤、移动、选定与取消及换模型时的档位调整提示、在途 `configure` 代次与运行中/配置中阻止提交、布局、statusline 字段与省略、标题线与 `@<NodeId>` 节点标识、浏览光标移动与翻页夹紧、评论格式解析与降级、Markdown 元素、代码块边框与续行、表格列宽与代码高亮分类 | `cargo test -p lattice-tui` |
 | 视图推送的消费：会话头同步设置与面板、条目按 NodeId 原位替换与接在末尾、新视图开始与路径替换时丢弃旧条目、往上翻时插入更早的轮、生成中的文字由条目接替、重试提示与结局按是否新到进入 Dock 或对话记录；接受未知时的查询找回与取消交接 | TUI 的 `app_loop_tests` / `connection_tests`；共同控制、视图与查询协议由 `lattice-local` 与 `lattice-server` 局部测试保护 |
 | CLI 接线 | CLI 表面变化时检查 `cargo test -p lattice-cli` |
-| 实际终端入口 | 按测试工程的[被测二进制要求](../../development/testing.md#被测二进制)准备 lattice-cli，运行 harness 的 `pty_tui_smoke`；其中用 `/model`、`/effort` 选择经 `configure` 保存后提交、核对执行中禁改设置、换模型后的档位调整提示、fake provider 收到的请求带所选模型与档位，以及选择面板的过滤与取消 |
+| 实际终端入口 | 按测试工程的[被测二进制要求](../../development/testing.md#被测二进制)准备 lattice-cli，运行 harness 的 `pty_tui_smoke`，覆盖异常结束原因的 WARN / ERROR 暂驻、Esc 释放与持久结局一致；其中用 `/model`、`/effort` 选择经 `configure` 保存后提交、核对执行中禁改设置、换模型后的档位调整提示、fake provider 收到的请求带所选模型与档位，以及选择面板的过滤与取消 |
 | 交互与配色 | 真彩色深色与浅色终端（含 tmux 内）下的配色选定、界面与代码高亮配色、超宽及极小终端、错误确认、翻页、浏览光标、评论编辑、块状光标形状与恢复的人工检查 |
 
 自动化与人工检查分工见[测试工程合同](../../development/testing.md)，运行配方见[验证操作指南](../../development/validation-guide.md)。颜色辨识与终端行为需实机核验，不能仅由布局计算通过推定体验合格。

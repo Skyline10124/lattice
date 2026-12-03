@@ -1078,3 +1078,196 @@ fn tool_call_deadline_leaves_slot_started_and_stops_turn() {
         "tool_call_deadline_leaves_slot_started_and_stops_turn",
     );
 }
+
+/// 同时核对人类可读输出、持久详情和公开历史条目，避免只验证前端瞬时文字。
+fn check_finish_reason_reply(name: &str, reason: &str, body: &str, notice: &str, exit_code: i32) {
+    let driver = driver();
+    let (world, spec) = direct_world(name, "failure", "");
+    let budget = world.budget(&spec);
+    let server = FakeLlmServer::start_plain_http1(SseScript::Chunks {
+        chunks: vec![
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":body},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":271,"completion_tokens":335,"total_tokens":606}}),
+        ],
+    }).unwrap();
+    std::fs::write(world.home().join(".lattice/providers.toml"), format!(
+        "[metadata]\nauto_refresh = false\n[providers.local]\nprotocol = 'chat-completions'\nbase_url = '{}'\nauth = 'none'\n", server.base_url()
+    )).unwrap();
+    world.start_daemon().expect("显式启动隔离后台");
+    let send = SessionSendDriver::new(&driver, &world, &spec, "failure");
+    let mut evidence = evidence(&world, &spec);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let human = send
+            .run_command(&["session", "send", "hello", "--agent", "failure"])
+            .unwrap();
+        evidence.record_command("发送并读取人类可读结局", &human);
+        assert!(human.is_clean_exit(exit_code), "{}", human.summary());
+        assert_eq!(
+            String::from_utf8_lossy(&human.stdout),
+            if body.is_empty() {
+                String::new()
+            } else {
+                format!("{body}\n")
+            }
+        );
+        let (outcome, level) = if exit_code == 0 {
+            ("completed", "warn")
+        } else {
+            ("failed", "error")
+        };
+        let stderr = String::from_utf8_lossy(&human.stderr);
+        let expected_line = format!("{outcome} {level}: {notice}");
+        assert_eq!(
+            stderr.lines().filter(|line| *line == expected_line).count(),
+            1,
+            "{stderr}"
+        );
+        let turn_id = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("turn ")?.strip_suffix(": accepted"))
+            .expect("应收到明确接受回执");
+        let detail = send
+            .run_command(&["--json", "session", "turn", turn_id])
+            .unwrap();
+        evidence.record_command("查询结束原因与用量", &detail);
+        assert!(detail.is_clean_exit(0), "{}", detail.summary());
+        let turn: Value = serde_json::from_slice(&detail.stdout).unwrap();
+        assert_eq!(
+            turn["summary"],
+            json!({"outcome":outcome,"notice":{"level":level,"text":notice},"progress":{"progress":"closed","end":{"end":"finish"}}})
+        );
+        assert_eq!(turn["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(turn["steps"][0]["end"], json!({"end":"finish"}));
+        assert_eq!(turn["steps"][0]["attempts"][0]["end"]["end"], "completed");
+        assert_eq!(
+            turn["steps"][0]["attempts"][0]["end"]["finish_reason"],
+            json!({"kind":reason,"raw":reason})
+        );
+        assert_eq!(turn["usage"]["input"]["known"], 271);
+        assert_eq!(turn["usage"]["output"]["known"], 335);
+        let sid = turn["session_id"].as_str().unwrap();
+        let mut watcher = Watcher::open(&world, budget.cap_timeout(spec.step_timeout()), sid);
+        let entries = watcher.initial().raw_entries();
+        evidence
+            .record_json("持久历史条目", &json!(entries))
+            .unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry["kind"] == "step")
+            .expect("历史应保留结束步骤");
+        assert_eq!(entry["step"], turn["steps"][0]);
+        assert_eq!(entry["summary"], turn["summary"]);
+        let saved_text: String = entry["reply"]["assistant"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["semantic"]["text"]["text"].as_str())
+            .collect();
+        assert_eq!(saved_text, body, "异常完成也应保留全部已生成正文");
+        assert_eq!(
+            server.captured_requests().len(),
+            1,
+            "异常结束原因不触发自动重试"
+        );
+        record_session(
+            &send,
+            &mut evidence,
+            sid,
+            json!({"finish_reason":reason,"exit_code":exit_code}),
+        );
+    }));
+    evidence.record_captures(server.captured_requests());
+    finish_recorded(evidence, result);
+}
+
+#[test]
+fn direct_failure_plain_http1_initial_empty_stop_reply_commits_failed_error() {
+    check_finish_reason_reply("finish-empty-stop", "stop", "", "模型未返回任何内容", 1);
+}
+
+#[test]
+fn direct_failure_length_with_text_completes_with_warn_exit_zero() {
+    check_finish_reason_reply(
+        "finish-length",
+        "length",
+        "半截输出正文",
+        "模型达到输出上限，回复已截断",
+        0,
+    );
+}
+
+#[test]
+fn direct_failure_content_filter_with_partial_text_fails_preserving_reply() {
+    check_finish_reason_reply(
+        "finish-content-filter",
+        "content_filter",
+        "过滤前半截正文",
+        "模型回复已被内容过滤拦截",
+        1,
+    );
+}
+
+#[cfg(feature = "fake-tools")]
+#[test]
+fn empty_stop_reply_after_tool_call_completes_cleanly_without_notice() {
+    let driver = driver();
+    let (world, spec) = direct_world("finish-empty-after-tool", "failure", "");
+    world.set_env("LATTICE_TEST_TOOLS", "read_note");
+    world.budget(&spec);
+    world.start_daemon().expect("显式启动带假工具的隔离后台");
+    let server = wire_fake_llm(
+        &world,
+        "failure",
+        sequence(vec![
+            tool_call(
+                "call-1",
+                "read_note",
+                r#"{"action":"read","value":{"ok":true}}"#,
+            ),
+            SseScript::Chunks {
+                chunks: vec![json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})],
+            },
+        ]),
+    );
+    let send = SessionSendDriver::new(&driver, &world, &spec, "failure");
+    let mut evidence = evidence(&world, &spec);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let sent = send.send("read a note").unwrap();
+        evidence.record_command("工具调用后空回复", &sent.command);
+        assert_clean_send(&sent).unwrap();
+        assert_accepted_and_closed(&sent).unwrap();
+        assert!(sent.command.is_clean_exit(0), "{}", sent.summary());
+        let detail = send
+            .run_command(&[
+                "--json",
+                "session",
+                "turn",
+                sent.accepted_turn_id().unwrap(),
+            ])
+            .unwrap();
+        evidence.record_command("查询工具后空回复的持久结局", &detail);
+        assert!(detail.is_clean_exit(0));
+        let turn: Value = serde_json::from_slice(&detail.stdout).unwrap();
+        assert!(same_turn(&live_turn(&sent), &turn));
+        assert_eq!(turn["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(turn["steps"][0]["end"], json!({"end":"continue"}));
+        assert_eq!(turn["steps"][0]["slots"].as_array().unwrap().len(), 1);
+        assert_eq!(turn["steps"][1]["end"], json!({"end":"finish"}));
+        assert_eq!(
+            turn["steps"][1]["attempts"][0]["end"]["finish_reason"],
+            json!({"kind":"stop","raw":"stop"})
+        );
+        assert_eq!(turn["summary"]["outcome"], "completed");
+        assert!(turn["summary"]["notice"].is_null());
+        assert_eq!(server.captured_requests().len(), 2);
+        record_session(
+            &send,
+            &mut evidence,
+            sent.accepted_session_id().unwrap(),
+            json!({"steps":2,"finish_reason":"stop"}),
+        );
+    }));
+    evidence.record_captures(server.captured_requests());
+    finish_recorded(evidence, result);
+}

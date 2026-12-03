@@ -350,7 +350,7 @@ pub(crate) fn retry_status(key: ModelAttemptKey, delay_ms: u64, notice: Notice) 
     }
 }
 
-/// Turn 结局沿用 notice 的等级；Completed 没有 notice，按 Info。结局符号由渲染层添加。
+/// Turn 结局沿用 notice 的等级（含带 Warn 的 Completed）；没有 notice 时按 Info。结局符号由渲染层添加。
 pub(crate) fn closing_status(turn_id: TurnId, summary: TurnSummary) -> Status {
     let word = outcome_word(&summary.outcome);
     let (level, text) = match summary.notice {

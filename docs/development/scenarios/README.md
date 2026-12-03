@@ -18,7 +18,7 @@ status: active
 | CLI IPC：真实信号、记录与退出选择 | CLI 的局部回归测试 |
 | TUI run_loop：按键、按 NodeId 替换条目、尝试边界，以及按 InvocationId 配对的绘制 | TUI 的局部回归测试 |
 | 会话库表编码、值版本解析与旧库检测等产品内部交接 | 相应 crate 的单元与集成测试 |
-| provider 故障、工具错误投影与 Turn deadline（模型流与调用期超时） | harness 的 `direct_failures`（见[超时与进程生命周期](../testing.md#超时与进程生命周期)） |
+| provider 故障、首步空回复与异常 `finish_reason` 结局、工具错误投影与 Turn deadline（模型流与调用期超时） | harness 的 `direct_failures`（见[超时与进程生命周期](../testing.md#超时与进程生命周期)） |
 | 前端的实际入口 | 下表的自动场景 |
 
 | 卡片 | 证明什么 |
@@ -31,13 +31,13 @@ status: active
 | [旧库拒绝](harness/legacy-store-rejection.md) | 存在旧版存储时会话库打开失败并指出路径 |
 | [取消接管后退出](harness/cancel-then-exit.md) | 后台接管的取消在前端退出后仍被处理 |
 | [停止后台与排空](harness/stop-and-drain.md) | IPC `stop`、`SIGTERM` 与 `SIGINT` 共用有界排空停机顺序，`lattice-daemon` 退出码与 `$NOTIFY_SOCKET` 就绪/停机通知 |
-| [安装用户级后台服务](harness/daemon-install.md) | `daemon install` 预检同目录 `lattice-daemon`、区分可执行路径与参数转义写出 `lattice.service`、顺序调用 `systemctl --user`、启动失败对端 pid 诊断与成功后的后台核对，以及 `daemon` 组中文帮助与 JSON 错误，以及 `restart` 与 `install` 按真实后台报告会话库格式 |
+| [安装用户级后台服务](harness/daemon-install.md) | `daemon install` 预检同目录 `lattice-daemon`、区分可执行路径与参数转义写出 `lattice.service`、顺序调用 `systemctl --user`、启动失败对端 pid 诊断与成功后的后台核对，以及 `daemon` 组中文帮助与 JSON 错误，以及 `restart` 与 `install` 按真实后台报告会话库格式、`v11 → v12` 真实升级保留历史会话 |
 | [安装 nightly 二进制](harness/install-script.md) | `install.sh` 校验并安装同包二进制、重复升级、沿用 CLI 安装服务，以及下载与校验失败时保留原安装 |
 | [后台崩溃与执行者消失](harness/crash-and-vanished-executor.md) | Turn 推进的各提交点崩溃后，重开不经写入即可读到结局 |
 | [配置来源与运行时重读](harness/configuration-sources.md) | 后台按启动时的配置目录与 TLS 根读取配置，显式指定 agent 时刷新 profile 快照 |
 | [会话设置与草稿会话](harness/session-settings-and-drafts.md) | 选择经 `configure` 持久保存，草稿会话跨重启保留，`SettingsVersion`、项目绑定与档位调整生效 |
 | [IM 组件托管、自动重载与 CLI 凭据管理](harness/im-component-and-cli.md) | 守护进程启动准备 `0700` `im/`、`inotify` 配置热重载、旧配置回退、`im/` 重建恢复、`lattice im` 退出码与秘密零回显 |
-| [用户图片输入](harness/user-images.md) | CLI `--image` 经 IPC 71 提交保序图文，五种协议按合同投影并跨重启重放图片；本地预检拒绝不留草稿；跨轮超过 32 MiB 预算在接受前拒绝、`rewind` 后恢复；远端 `HTTP 413` 不重试并给出恢复提示 |
+| [用户图片输入](harness/user-images.md) | CLI `--image` 经本地 IPC 提交保序图文，五种协议按合同投影并跨重启重放图片；本地预检拒绝不留草稿；跨轮超过 32 MiB 预算在接受前拒绝、`rewind` 后恢复；远端 `HTTP 413` 不重试并给出恢复提示 |
 | [模型上下文域与多渠道前端操作](harness/context-domain.md) | CLI `feed`/`context-op`/`trigger`/`inspect`、`--channel` 与 `--expected-position`、全量 7 种 `ContextEdit`（含 Anthropic 签名剥离、无 `rewind` 图片与 32 MiB 恢复、双工具调用编辑）及 TUI PTY 外源条目与双通道自包含评论提交 |
 
 ## 手动操作

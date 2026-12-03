@@ -44,15 +44,28 @@ status: active
   | `interactions` | `{"content":[...],"type":"user_input"}` | `{"text":"...","type":"text"}` | `{"data":"<b64>","mime_type":"<mime>","type":"image"}` |
 - **流式事件。** 把线上事件翻译为正文、reasoning 与工具调用的部件增量，交给 #312 的累积器组装完整回复。解析端对无歧义的厂商差异直接兼容，例如 `reasoning_content` 与 `reasoning` 两种字段都读取，Mistral 的 `content` 为分块数组时读取其中的 `thinking` 块。不认识的内容块或增量类型按不可重试的协议错误停止这次尝试，不静默丢弃；诊断只写协议、位置与类型名。
 - **推理文字。** 仅在模型元数据明确 `reasoning = true` 时请求：Interactions 写 `generation_config.thinking_summaries: "auto"`；generateContent 在推理未关闭时写 `generationConfig.thinkingConfig.includeThoughts: true`，`thinkingBudget: 0` 和 toggle 关闭均不写。这两项与是否选档位无关，分别与现有 generation_config、thinkingConfig 字段合并。Messages 在同一元数据条件且 thinking 为 adaptive 时写 `display: "summarized"`，budget 和 disabled 不写；不选档位时不发 `thinking`，具体写法与原因见[档位映射](reasoning.md#档位映射)。`false` 或没有该标志时均不请求推理文字，所选档位照常发送。
-- **Responses 的不完整回复。** `response.incomplete` 先更新用量；原因是 `max_output_tokens` 或 `content_filter` 时按完成处理，分别记 `finish_reason = length` 或 `content_filter`，关闭仍打开的 item 并保存回复，允许缺少 `output_item.done`。半截工具参数仍由累积器的批次校验拒绝，不执行工具；完整调用沿用 Chat Completions 在 `length` 下的处理。其他或未知原因按 provider 错误停止，不保存回复。
-- **Interactions 的不完整回复。** `interaction.completed` 的 `status = incomplete` 按完成处理，先更新用量，关闭仍打开的 step 并保存回复，记 `finish_reason = incomplete`。协议没有给出具体原因，不将它推断为 `length`；半截工具参数仍由累积器的批次校验拒绝，不执行工具。`failed`、`cancelled`、`requires_continuation` 继续按 provider 错误停止，不保存回复。
+- **结束原因。** 适配器把协议终态原因归一为 [FinishReason](../../reference/glossary.md)，包含 `kind: FinishReasonKind` 与 `raw: String`。`kind` 的 8 个序列化值为 `stop`、`tool_calls`、`length`、`context_window_exceeded`、`content_filter`、`refusal`、`incomplete`、`other`；类型与 `MAX_FINISH_REASON_RAW_BYTES = 64` 由 `lattice-conversation` 定义。
+
+  | 协议 | `raw` 来源 | `kind` 映射 |
+  | --- | --- | --- |
+  | Chat Completions | `finish_reason` | `stop` → `stop`；`tool_calls`、`function_call` → `tool_calls`；`length` → `length`；`content_filter` → `content_filter`；其余 → `other` |
+  | Responses | `response.completed` 取 `completed`；`response.incomplete` 取 `incomplete_details.reason` | `completed` 含 `function_call` item 时 → `tool_calls`，否则 → `stop`；`max_output_tokens` → `length`；`content_filter` → `content_filter`；其他 incomplete 原因按下文的错误路径处理 |
+  | Anthropic Messages | `stop_reason` | `end_turn`、`stop_sequence` → `stop`；`tool_use` → `tool_calls`；`max_tokens` → `length`；`model_context_window_exceeded` → `context_window_exceeded`；`refusal` → `refusal`；其余 → `other` |
+  | Google generateContent | 第一个 candidate 的 `finishReason` | 大小写不敏感匹配：`STOP` 含工具调用时 → `tool_calls`，否则 → `stop`；`MAX_TOKENS` → `length`；`SAFETY`、`RECITATION`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`SPII`、`IMAGE_SAFETY`、`IMAGE_PROHIBITED_CONTENT`、`IMAGE_RECITATION` → `content_filter`；其余 → `other` |
+  | Google Interactions | `interaction.completed` 的 `status` | 仅 `completed` → `stop`、`requires_action` → `tool_calls`、`incomplete` → `incomplete` 按完成处理；其他 status 按错误停止 |
+
+  `raw` 只取结束原因字段本身，不含 `finishMessage`、`stop_details` 等附加说明。构造时把控制字符和空白折成单个 ASCII 空格并去首尾空格；字段存在但折叠后为空串时归一为 `Other("")`。超过 64 字节时按 UTF-8 字符边界截断到不超过 64 字节并去尾空格，同时把 `kind` 降级为 `other`，回复照常保存。反序列化严格核验规范形态。
+
+  发送层 `client.rs` 在结束原因越过适配边界前按已知凭据对 `raw` 脱敏，再按同一规则规范化。流完整结束记录 `DEBUG "provider stream completed"`，携带 `finish_reason_kind` 与脱敏后的 `finish_reason_raw`。流未收到协议终态结束原因事件即结束时（例如 Chat Completions 未收到非空 `finish_reason`、Messages 未收到 `stop_reason`、generateContent 未收到 `finishReason`），按 `UnexpectedEof` 等错误中断，不产生完整回复，`report.finish_reason` 为 `None`；终态记录 `DEBUG "provider stream ended without finish_reason"`（`finish_reason = None`）。已收到终态字段但规范化为空串的完成流仍记 completed 日志，与未收到终态事件分开。持久保存与异常结束后的结局见[关闭 Step 与 Turn](../session/steps.md#关闭-step-与-turn)。
+- **Responses 的不完整回复。** `response.incomplete` 先更新用量；原因是 `max_output_tokens` 或 `content_filter` 时按完成处理，分别按上表记录 `length` 或 `content_filter` 类别，关闭仍打开的 item 并保存回复，允许缺少 `output_item.done`。半截工具参数仍由累积器的批次校验拒绝，不执行工具；完整调用沿用 Chat Completions 在 `length` 下的处理。其他或未知原因按 provider 错误停止，不保存回复。
+- **Interactions 的不完整回复。** `interaction.completed` 的 `status = incomplete` 按完成处理，先更新用量，关闭仍打开的 step 并保存回复，按上表记录 `incomplete` 类别。协议没有给出具体原因，不将它推断为 `length`；半截工具参数仍由累积器的批次校验拒绝，不执行工具。`failed`、`cancelled`、`requires_continuation` 继续按 provider 错误停止，不保存回复。
 - **prompt 拦截。** generateContent 只有 `promptFeedback.blockReason`、没有 candidates 时，按不可重试的 provider 错误停止这次尝试，诊断保留 `blockReason` 原文。
 - **用量。** 按[用量换算](usage.md#用量换算)得出统一口径。
 - **不使用服务端会话状态。** Responses 与 Interactions 固定发送 `store: false`，每次发送完整历史，不发送 `previous_response_id`、`previous_interaction_id`，不使用后台执行。
 
 只有 Anthropic Messages 要求发送输出上限：`max_tokens` 直接取模型元数据的输出上限，缺失或为 0 时使用 32,768。其他协议不发送输出上限（例如 Responses 的 `max_output_tokens`），由服务端按模型默认值处理。
 
-服务端对提示与 `max_tokens` 之和超出上下文窗口的处理依模型而异：Claude 4.5 以前返回 HTTP 400；第三方兼容端超窗时也可能直接返回 HTTP 400；Claude 4.5 及以后在提示本身可容纳时可接受请求，生成到窗口边界后以 `stop_reason = "model_context_window_exceeded"` 结束。该停止原因映射为 `finish_reason = "context_window_exceeded"`，与 `length` 区分：`length` 是输出达到 `max_tokens`，继续生成或调高输出上限即可；`context_window_exceeded` 是上下文窗口已满，继续只会更长，需要压缩历史或开新会话。
+服务端对提示与 `max_tokens` 之和超出上下文窗口的处理依模型而异：Claude 4.5 以前返回 HTTP 400；第三方兼容端超窗时也可能直接返回 HTTP 400；Claude 4.5 及以后在提示本身可容纳时可接受请求，生成到窗口边界后以 `stop_reason = "model_context_window_exceeded"` 结束。该结束原因映射为 `FinishReasonKind::ContextWindowExceeded`，与 `length` 区分：`length` 是输出达到 `max_tokens`，继续生成或调高输出上限即可；`context_window_exceeded` 是上下文窗口已满，继续只会更长，需要压缩历史或开新会话。
 
 ### 发送前检查与大小限制
 
