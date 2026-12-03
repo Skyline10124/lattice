@@ -84,7 +84,13 @@ fn named_official_stream_replays_steps_and_preserves_cumulative_usage() {
         crate::protocol::projection::native_to_wire(&origin(), message.as_message()).unwrap(),
         expected["steps"]
     );
-    assert_eq!(report.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        report.finish_reason,
+        Some(FinishReason::new(
+            FinishReasonKind::ToolCalls,
+            "requires_action"
+        ))
+    );
     let expected_usage = Some(TokenUsage {
         input: Some(12),
         cache_read: Some(4),
@@ -464,7 +470,13 @@ fn only_successful_interaction_statuses_complete_and_errors_use_codes() {
                     .unwrap(),
                 json!([{"type":"model_output","content":[{"type":"text","text":"partial reply"}]}])
             );
-            assert_eq!(report.finish_reason.as_deref(), Some("incomplete"));
+            assert_eq!(
+                report.finish_reason,
+                Some(FinishReason::new(
+                    FinishReasonKind::Incomplete,
+                    "incomplete"
+                ))
+            );
         } else {
             match status {
                 "cancelled" | "requires_continuation" => assert_eq!(
@@ -545,12 +557,15 @@ fn empty_parameters_remain_distinct_from_missing_or_malformed_streamed_arguments
             );
             if accepted {
                 assert_eq!(
-                    report.finish_reason.as_deref(),
-                    Some(if status == "incomplete" {
-                        "incomplete"
-                    } else {
-                        "tool_calls"
-                    })
+                    report.finish_reason,
+                    Some(FinishReason::new(
+                        if status == "incomplete" {
+                            FinishReasonKind::Incomplete
+                        } else {
+                            FinishReasonKind::ToolCalls
+                        },
+                        status
+                    ))
                 );
             } else {
                 assert!(
@@ -820,5 +835,26 @@ async fn eof_done_marker_and_control_paths_deliver_one_terminal_with_usage() {
                 | ("deadline", StreamStop::Deadline)
                 | ("eof" | "done", StreamStop::UnexpectedEof)
         ));
+    }
+}
+
+#[test]
+fn finish_reason_preserves_terminal_status() {
+    for (status, kind) in [
+        ("completed", "stop"),
+        ("incomplete", "incomplete"),
+        ("requires_action", "tool_calls"),
+    ] {
+        let frames = if status == "requires_action" {
+            official_events()
+        } else {
+            vec![completed(status)]
+        };
+        let (_, outcome, report) = collect(frames);
+        assert!(matches!(outcome, ReplyOutcome::Complete { .. }));
+        assert_eq!(
+            serde_json::to_value(report.finish_reason).unwrap(),
+            json!({"kind":kind,"raw":status})
+        );
     }
 }

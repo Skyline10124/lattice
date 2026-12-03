@@ -45,7 +45,7 @@ async fn fake_stream_preserves_part_order_and_matches_its_live_projection() {
                 arguments_delta: "1}".into(),
             },
             ScriptEvent::Done {
-                finish_reason: "tool_calls".into(),
+                finish_reason: lattice_conversation::FinishReason::tool_calls(),
                 usage: None,
             },
         ])

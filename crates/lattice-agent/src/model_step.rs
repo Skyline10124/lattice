@@ -115,7 +115,7 @@ pub enum ModelStepAttempt {
         usage: Option<lattice_conversation::TokenUsage>,
         usage_kind: lattice_conversation::UsageCompleteness,
         cost: Option<lattice_conversation::CostEstimate>,
-        finish_reason: Option<String>,
+        finish_reason: Option<lattice_conversation::FinishReason>,
     },
     Stopped {
         cause: ModelStopCause,
@@ -710,7 +710,7 @@ mod tests {
             (
                 "deadline_with_uncancelled_flag",
                 vec![ScriptEvent::Done {
-                    finish_reason: "stop".into(),
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     usage: None,
                 }],
                 Some(false),
@@ -722,7 +722,7 @@ mod tests {
             (
                 "cancel_takes_priority_over_expired_deadline",
                 vec![ScriptEvent::Done {
-                    finish_reason: "stop".into(),
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     usage: None,
                 }],
                 Some(true),
@@ -811,7 +811,7 @@ mod tests {
                         },
                         ScriptEvent::ToolEnd { index: 0 },
                         ScriptEvent::Done {
-                            finish_reason: "tool_calls".to_string(),
+                            finish_reason: lattice_conversation::FinishReason::tool_calls(),
                             usage: None,
                         },
                     ])
@@ -864,7 +864,7 @@ mod tests {
                         content: "y".to_string(),
                     },
                     ScriptEvent::Done {
-                        finish_reason: "stop".to_string(),
+                        finish_reason: lattice_conversation::FinishReason::stop(),
                         usage: None,
                     },
                 ],
@@ -933,7 +933,7 @@ mod tests {
             content: "hi".into(),
         }));
         events.push(ScriptEvent::Done {
-            finish_reason: "stop".into(),
+            finish_reason: lattice_conversation::FinishReason::stop(),
             usage: None,
         });
         runtime().block_on(async {
@@ -989,7 +989,7 @@ mod tests {
                         provider_id: request.target.model.provider().clone(),
                     },
                     vec![ScriptEvent::Done {
-                        finish_reason: "stop".into(),
+                        finish_reason: lattice_conversation::FinishReason::stop(),
                         usage: None,
                     }],
                     control,

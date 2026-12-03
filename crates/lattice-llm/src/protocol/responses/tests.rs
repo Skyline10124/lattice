@@ -67,7 +67,10 @@ fn siwc_text_stream_uses_finished_items_when_completed_output_is_empty() {
         message.as_message().parts.as_slice(),
         [part] if matches!(&part.semantic, lattice_conversation::MessageSemantic::Text { text } if text == "hello")
     ));
-    assert_eq!(report.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(
+        report.finish_reason,
+        Some(FinishReason::new(FinishReasonKind::Stop, "completed"))
+    );
 }
 
 #[test]
@@ -86,7 +89,10 @@ fn siwc_function_call_stream_uses_finished_items_when_completed_output_is_empty(
             .collect::<Vec<_>>(),
         vec![("get_time", json!({}))]
     );
-    assert_eq!(report.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(
+        report.finish_reason,
+        Some(FinishReason::new(FinishReasonKind::ToolCalls, "completed"))
+    );
 }
 
 #[test]
@@ -366,7 +372,10 @@ fn interleaved_arguments_done_snapshots_and_invalid_batch_use_the_common_accumul
                     .collect::<Vec<_>>(),
                 vec![json!({"a":1}), json!({"b":2})]
             );
-            assert_eq!(report.finish_reason.as_deref(), Some("tool_calls"));
+            assert_eq!(
+                report.finish_reason,
+                Some(FinishReason::new(FinishReasonKind::ToolCalls, "completed"))
+            );
         }
     }
 }
@@ -502,8 +511,14 @@ fn failures_keep_usage_and_unknown_incomplete_reasons_still_fail() {
 fn incomplete_reasons_close_open_items_and_validate_the_complete_tool_batch() {
     use lattice_conversation::{AttemptRejection, MessageSemantic, ToolCallValidation};
     for (reason, finish_reason) in [
-        ("max_output_tokens", "length"),
-        ("content_filter", "content_filter"),
+        (
+            "max_output_tokens",
+            FinishReason::new(FinishReasonKind::Length, "max_output_tokens"),
+        ),
+        (
+            "content_filter",
+            FinishReason::new(FinishReasonKind::ContentFilter, "content_filter"),
+        ),
     ] {
         for (snapshot, item_done) in [
             ("missing", false),
@@ -560,7 +575,7 @@ fn incomplete_reasons_close_open_items_and_validate_the_complete_tool_batch() {
             assert_eq!(message.as_message().parts.len(), 2);
             let usage = report.usage.unwrap();
             assert_eq!((usage.input, usage.output), (Some(11), Some(3)));
-            assert_eq!(report.finish_reason.as_deref(), Some(finish_reason));
+            assert_eq!(report.finish_reason.as_ref(), Some(&finish_reason));
             let mut replay = Vec::new();
             if snapshot == "full" || item_done {
                 replay.push(reasoning);
@@ -592,7 +607,7 @@ fn incomplete_reasons_close_open_items_and_validate_the_complete_tool_batch() {
                 let (_, outcome, report) = collect(events);
                 let usage = report.usage.unwrap();
                 assert_eq!((usage.input, usage.output), (Some(11), Some(3)));
-                assert_eq!(report.finish_reason.as_deref(), Some(finish_reason));
+                assert_eq!(report.finish_reason.as_ref(), Some(&finish_reason));
                 if arguments == "{}" {
                     let ReplyOutcome::Complete { message } = outcome else {
                         panic!("complete arguments must survive incomplete: {outcome:?}")
@@ -922,5 +937,38 @@ async fn item_argument_and_done_markers_require_response_completed() {
             assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::UnexpectedEof) }));
             assert_eq!(report.finish_reason, None);
         }
+    }
+}
+
+#[test]
+fn finish_reason_preserves_completed_and_incomplete_raw() {
+    for (output, kind) in [
+        (vec![message("msg", "final_answer", "ok")], "stop"),
+        (
+            vec![
+                json!({"type":"function_call","id":"fc","call_id":"call","name":"tool","arguments":"{}","status":"completed"}),
+            ],
+            "tool_calls",
+        ),
+    ] {
+        let (_, outcome, report) = collect(vec![response(output)]);
+        assert!(matches!(outcome, ReplyOutcome::Complete { .. }));
+        assert_eq!(
+            serde_json::to_value(report.finish_reason).unwrap(),
+            json!({"kind":kind,"raw":"completed"})
+        );
+    }
+    for (raw, kind) in [
+        ("max_output_tokens", "length"),
+        ("content_filter", "content_filter"),
+    ] {
+        let (_, outcome, report) = collect(vec![
+            json!({"type":"response.incomplete","response":{"status":"incomplete","output":[],"incomplete_details":{"reason":raw}}}),
+        ]);
+        assert!(matches!(outcome, ReplyOutcome::Complete { .. }));
+        assert_eq!(
+            serde_json::to_value(report.finish_reason).unwrap(),
+            json!({"kind":kind,"raw":raw})
+        );
     }
 }

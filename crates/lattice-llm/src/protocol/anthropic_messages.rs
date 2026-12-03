@@ -3,7 +3,7 @@
 
 //! Messages 的请求构造与 SSE 解析。
 
-use lattice_conversation::{Protocol, ReplayOrigin};
+use lattice_conversation::{FinishReason, FinishReasonKind, Protocol, ReplayOrigin};
 use std::collections::BTreeMap;
 
 use super::encoding::RequestBody;
@@ -19,22 +19,16 @@ use lattice_conversation::Effort;
 /// Messages 必须发送输出上限；元数据没有给出时使用此值。
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 
-/// Maps Anthropic stop reasons to OpenAI-style finish reasons.
-const STOP_REASON_MAP: &[(&str, &str)] = &[
-    ("end_turn", "stop"),
-    ("tool_use", "tool_calls"),
-    ("max_tokens", "length"),
-    ("model_context_window_exceeded", "context_window_exceeded"),
-    ("stop_sequence", "stop"),
-    ("error", "error"),
-];
-
-fn map_stop_reason(reason: &str) -> String {
-    STOP_REASON_MAP
-        .iter()
-        .find(|(k, _)| *k == reason)
-        .map(|(_, v)| v.to_string())
-        .unwrap_or_else(|| reason.to_string())
+fn map_stop_reason(raw: &str) -> FinishReason {
+    let kind = match raw {
+        "end_turn" | "stop_sequence" => FinishReasonKind::Stop,
+        "tool_use" => FinishReasonKind::ToolCalls,
+        "max_tokens" => FinishReasonKind::Length,
+        "model_context_window_exceeded" => FinishReasonKind::ContextWindowExceeded,
+        "refusal" => FinishReasonKind::Refusal,
+        _ => FinishReasonKind::Other,
+    };
+    FinishReason::new(kind, raw)
 }
 
 /// 按模型名构造 Messages 流式请求。
@@ -377,16 +371,25 @@ mod tests {
     use crate::{LlmEvent, ReplyOutcome, ReplyStop, StreamStop};
 
     #[test]
-    fn stop_reasons_map_to_finish_reasons() {
-        for (stop, finish) in [
+    fn finish_reason_uses_only_stop_reason() {
+        for (raw, kind) in [
             ("end_turn", "stop"),
+            ("stop_sequence", "stop"),
             ("tool_use", "tool_calls"),
             ("max_tokens", "length"),
             ("model_context_window_exceeded", "context_window_exceeded"),
-            ("stop_sequence", "stop"),
             ("refusal", "refusal"),
+            ("pause_turn", "other"),
+            ("error", "other"),
         ] {
-            assert_eq!(map_stop_reason(stop), finish, "{stop}");
+            let events = AnthropicSseParser::new().parse_chunk("message_delta", &serde_json::json!({"delta":{"stop_reason":raw,"stop_sequence":"附加序列","stop_details":{"message":"附加说明"}}}).to_string());
+            let Some(ProtocolEvent::Done { finish_reason }) = events.last() else {
+                panic!("应产生结束原因：{events:?}")
+            };
+            assert_eq!(
+                serde_json::to_value(finish_reason).unwrap(),
+                serde_json::json!({"kind":kind,"raw":raw})
+            );
         }
     }
 

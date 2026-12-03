@@ -33,7 +33,7 @@ async fn first_acceptance_reopen_preserves_identity_without_observers_or_configu
                     content: "answer".into(),
                 },
                 ScriptEvent::Done {
-                    finish_reason: "stop".into(),
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     usage: None,
                 },
             ])

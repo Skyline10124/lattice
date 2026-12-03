@@ -23,6 +23,7 @@ pub mod attempt;
 mod canonical;
 mod digest;
 pub mod effort;
+mod finish_reason;
 mod hex_digest;
 pub mod history;
 mod identity;
@@ -43,6 +44,9 @@ pub use attempt::{AttemptInterruption, AttemptRejection};
 pub use canonical::canonical_json;
 pub use digest::arguments_digest;
 pub use effort::{Effort, ParseEffortError};
+pub use finish_reason::{
+    FinishReason, FinishReasonError, FinishReasonKind, MAX_FINISH_REASON_RAW_BYTES,
+};
 pub use history::ConversationItem;
 pub use identity::{IdParseError, InvocationId, NodeId, SessionId, TurnId};
 pub use image::{

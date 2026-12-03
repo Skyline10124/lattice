@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use lattice_conversation::{Protocol, ReplayOrigin};
+use lattice_conversation::{FinishReason, FinishReasonKind, Protocol, ReplayOrigin};
 
 use super::encoding::{RequestBody, WireItem};
 use super::{EffortParam, ThinkingBudget, ThinkingToggle};
@@ -221,13 +221,24 @@ pub(super) fn visit_content<E: From<ContentError>>(
     Ok(())
 }
 
+fn map_finish_reason(raw: &str) -> FinishReason {
+    let kind = match raw {
+        "stop" => FinishReasonKind::Stop,
+        "tool_calls" | "function_call" => FinishReasonKind::ToolCalls,
+        "length" => FinishReasonKind::Length,
+        "content_filter" => FinishReasonKind::ContentFilter,
+        _ => FinishReasonKind::Other,
+    };
+    FinishReason::new(kind, raw)
+}
+
 #[derive(Default)]
 pub struct OpenAiSseParser {
     usage: super::usage::UsageSnapshot,
     tool_calls: BTreeMap<u32, usize>,
     current: Option<(usize, PartKind)>,
     next_index: usize,
-    pending_finish_reason: Option<String>,
+    pending_finish_reason: Option<FinishReason>,
     completed: bool,
 }
 
@@ -269,18 +280,13 @@ impl OpenAiSseParser {
         }));
     }
 
-    fn finish(&mut self, events: &mut Vec<ProtocolEvent>) {
+    fn finish(&mut self, finish_reason: FinishReason, events: &mut Vec<ProtocolEvent>) {
         self.completed = true;
         self.close_text(events);
         for index in self.tool_calls.values() {
             events.push(ProtocolEvent::Part(PartDelta::End { index: *index }));
         }
-        events.push(ProtocolEvent::Done {
-            finish_reason: self
-                .pending_finish_reason
-                .take()
-                .unwrap_or_else(|| "stop".into()),
-        });
+        events.push(ProtocolEvent::Done { finish_reason });
     }
 
     /// 只维护线上键映射与协议控制状态，内容直接交给共同累积器。
@@ -290,8 +296,8 @@ impl OpenAiSseParser {
         }
         let mut events = Vec::new();
         if data.trim() == "[DONE]" {
-            if self.pending_finish_reason.is_some() {
-                self.finish(&mut events);
+            if let Some(reason) = self.pending_finish_reason.take() {
+                self.finish(reason, &mut events);
             }
             return events;
         }
@@ -388,7 +394,7 @@ impl OpenAiSseParser {
                     .as_str()
                     .filter(|reason| !reason.is_empty())
                 {
-                    self.pending_finish_reason = Some(reason.into());
+                    self.pending_finish_reason = Some(map_finish_reason(reason));
                 }
             }
         }
@@ -402,8 +408,8 @@ impl OpenAiSseParser {
                     return events;
                 }
             }
-            if self.pending_finish_reason.is_some() {
-                self.finish(&mut events);
+            if let Some(reason) = self.pending_finish_reason.take() {
+                self.finish(reason, &mut events);
             }
         }
         events
@@ -466,6 +472,54 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn finish_reason_preserves_wire_value_and_maps_kind() {
+        for (raw, kind) in [
+            ("stop", "stop"),
+            ("tool_calls", "tool_calls"),
+            ("function_call", "tool_calls"),
+            ("length", "length"),
+            ("content_filter", "content_filter"),
+            ("custom", "other"),
+        ] {
+            let mut parser = parser();
+            parser.parse_chunk(
+                "",
+                &json!({"choices":[{"delta":{"content":"ok"},"finish_reason":raw}]}).to_string(),
+            );
+            let events = parser.parse_chunk("", "[DONE]");
+            let Some(LlmEvent::Finished {
+                outcome: ReplyOutcome::Complete { .. },
+                report,
+            }) = events.last()
+            else {
+                panic!("应完整结束：{events:?}")
+            };
+            assert_eq!(
+                serde_json::to_value(&report.finish_reason).unwrap(),
+                json!({"kind":kind,"raw":raw})
+            );
+        }
+        let mut parser = parser();
+        parser.parse_chunk(
+            "",
+            &json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"界".repeat(22)}]})
+                .to_string(),
+        );
+        let events = parser.parse_chunk("", "[DONE]");
+        let Some(LlmEvent::Finished {
+            outcome: ReplyOutcome::Complete { .. },
+            report,
+        }) = events.last()
+        else {
+            panic!("超长原因仍应保存回复：{events:?}")
+        };
+        assert_eq!(
+            serde_json::to_value(&report.finish_reason).unwrap(),
+            json!({"kind":"other","raw":"界".repeat(21)})
+        );
     }
 
     #[tokio::test]
@@ -668,7 +722,7 @@ mod tests {
         );
         assert_eq!(labels(completed(&events)), ["T:hello"]);
         assert!(
-            matches!(&events[..], [LlmEvent::Finished { report, .. }] if report.usage.unwrap().context_tokens() == Some(3) && report.finish_reason.as_deref() == Some("stop"))
+            matches!(&events[..], [LlmEvent::Finished { report, .. }] if report.usage.unwrap().context_tokens() == Some(3) && report.finish_reason == Some(FinishReason::stop()))
         );
         assert!(parser.parse_chunk(None, "[DONE]").is_empty());
     }
@@ -890,7 +944,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(reports.len(), 1);
-            assert_eq!(reports[0].finish_reason.as_deref(), Some("stop"));
+            assert_eq!(reports[0].finish_reason, Some(FinishReason::stop()));
             assert_eq!(
                 reports[0].usage,
                 if mode == 2 {

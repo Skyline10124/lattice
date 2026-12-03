@@ -26,7 +26,7 @@ pub(super) fn happy_events() -> Vec<ScriptEvent> {
             content: "test response".into(),
         },
         ScriptEvent::Done {
-            finish_reason: "stop".into(),
+            finish_reason: lattice_conversation::FinishReason::stop(),
             usage: Some(TokenUsage {
                 input: Some(10),
                 output: Some(5),

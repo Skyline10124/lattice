@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use lattice_conversation::{Effort, Protocol, ReplayOrigin};
+use lattice_conversation::{Effort, FinishReason, FinishReasonKind, Protocol, ReplayOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -683,7 +683,14 @@ impl ResponsesSseParser {
             .values()
             .any(|item| item.anchor.kind == "function_call");
         events.push(ProtocolEvent::Done {
-            finish_reason: if calls { "tool_calls" } else { "stop" }.into(),
+            finish_reason: FinishReason::new(
+                if calls {
+                    FinishReasonKind::ToolCalls
+                } else {
+                    FinishReasonKind::Stop
+                },
+                "completed",
+            ),
         });
         self.stopped = true;
         Ok(())
@@ -720,9 +727,9 @@ impl ResponsesSseParser {
             response.incomplete_details,
             "incomplete response missing reason",
         )?;
-        let finish_reason = match detail.reason.as_str() {
-            "max_output_tokens" => "length",
-            "content_filter" => "content_filter",
+        let kind = match detail.reason.as_str() {
+            "max_output_tokens" => FinishReasonKind::Length,
+            "content_filter" => FinishReasonKind::ContentFilter,
             _ => {
                 return Err(ProtocolEvent::error(
                     format!("Responses incomplete: {}", detail.reason),
@@ -747,7 +754,7 @@ impl ResponsesSseParser {
         }
         self.current = None;
         events.push(ProtocolEvent::Done {
-            finish_reason: finish_reason.into(),
+            finish_reason: FinishReason::new(kind, &detail.reason),
         });
         self.stopped = true;
         Ok(())

@@ -159,7 +159,7 @@ impl StubLlm {
             }),
             ProtocolEvent::Part(PartDelta::End { index: 0 }),
             ProtocolEvent::Done {
-                finish_reason: "stop".into(),
+                finish_reason: lattice_conversation::FinishReason::stop(),
             },
         ];
         Ok(crate::reply_stream::assemble_reply_stream(

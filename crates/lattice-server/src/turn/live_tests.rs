@@ -384,7 +384,7 @@ async fn continue_at_library_step_limit_closes_reserved_step_32_without_request(
             lattice_llm::testing::parts_events(message.parts)
                 .into_iter()
                 .chain([ScriptEvent::Done {
-                    finish_reason: "tool_calls".into(),
+                    finish_reason: lattice_conversation::FinishReason::tool_calls(),
                     usage: None,
                 }])
                 .collect(),

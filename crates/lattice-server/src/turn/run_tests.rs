@@ -150,7 +150,7 @@ impl LlmClient for CancelOnDone {
         );
         let mut events = lattice_llm::testing::parts_events(message.parts);
         events.push(ScriptEvent::Done {
-            finish_reason: "tool_calls".into(),
+            finish_reason: lattice_conversation::FinishReason::tool_calls(),
             usage: Some(TokenUsage {
                 input: Some(5),
                 output: Some(2),
