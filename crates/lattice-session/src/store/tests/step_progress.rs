@@ -113,7 +113,12 @@ fn progress_conclusions_and_stop_precedence() {
         AttemptEnd::Stopped {
             cause: StopCause::Deadline,
         },
-        AttemptEnd::Completed,
+        AttemptEnd::Completed {
+            finish_reason: Some(lattice_conversation::FinishReason::stop()),
+        },
+        AttemptEnd::Completed {
+            finish_reason: None,
+        },
     ] {
         let diagnostic = AttemptDiagnostic {
             provider_error: Some("diagnostic".into()),
@@ -160,8 +165,12 @@ fn every_commit_reopens_with_read_only_conclusions() {
             .unwrap();
         }
         if cut == 4 {
-            db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 0), 0)), now())
-                .unwrap();
+            db.close_step(
+                &lock,
+                CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+                now(),
+            )
+            .unwrap();
         }
         if cut >= 5 {
             let calls = db

@@ -140,13 +140,6 @@ pub struct SessionRecord {
     pub updated_at: Timestamp,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TurnOutcome {
-    Completed,
-    Failed { reason: StopCause },
-    Cancelled,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StopCause {
     ProviderError { retryable: bool },
@@ -230,8 +223,13 @@ pub enum AttemptProgress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttemptEnd {
-    Completed,
-    Stopped { cause: StopCause },
+    Completed {
+        #[serde(deserialize_with = "Option::deserialize")]
+        finish_reason: Option<lattice_conversation::FinishReason>,
+    },
+    Stopped {
+        cause: StopCause,
+    },
 }
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -384,6 +382,7 @@ pub struct AttemptStopped {
 }
 #[derive(Clone)]
 pub struct CompleteReply {
+    pub finish_reason: lattice_conversation::FinishReason,
     pub key: ModelAttemptKey,
     pub origin: AttemptOrigin,
     pub usage: Option<TokenUsage>,
@@ -446,7 +445,7 @@ impl From<DispatchStop> for StopCause {
 }
 #[derive(Debug)]
 pub enum CloseStep {
-    Finish(CompleteReply),
+    Finish(Box<CompleteReply>),
     Continue { key: StepKey },
     StopExecuting { key: StepKey, stop: DispatchStop },
     StopBetweenRequests { turn_id: TurnId, cause: StopCause },
@@ -581,6 +580,8 @@ pub enum AttemptProgressDetail {
 pub enum AttemptEndDetail {
     Completed {
         step: ModelMessageAddress,
+        #[serde(deserialize_with = "Option::deserialize")]
+        finish_reason: Option<lattice_conversation::FinishReason>,
     },
     Stopped {
         cause: StopCause,

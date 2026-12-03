@@ -70,6 +70,7 @@ fn origin() -> AttemptOrigin {
 }
 fn reply(turn_id: TurnId) -> CompleteReply {
     CompleteReply {
+        finish_reason: lattice_conversation::FinishReason::tool_calls(),
         usage_kind: lattice_conversation::UsageCompleteness::Partial,
         cost: None,
         key: ModelAttemptKey {

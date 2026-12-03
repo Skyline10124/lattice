@@ -292,8 +292,8 @@ impl StepEntry {
             "cost": null,
             "usage": {"input":context_tokens,"output":0,"cache_read":null,"cache_write":null,"reasoning":null},
             "retry_delay_ms": null,
-            "progress": {"progress":"ended","end":{"end":"completed"},"diagnostic":diagnostic()},
-            "end": {"end":"completed","step":{"session_id":SESSION,"turn_id":self.turn_id,"model_step_ordinal":self.ordinal}}
+            "progress": {"progress":"ended","end":{"end":"completed","finish_reason":{"kind":"stop","raw":"stop"}},"diagnostic":diagnostic()},
+            "end": {"end":"completed","finish_reason":{"kind":"stop","raw":"stop"},"step":{"session_id":SESSION,"turn_id":self.turn_id,"model_step_ordinal":self.ordinal}}
         }));
         self
     }

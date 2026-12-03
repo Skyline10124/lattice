@@ -235,7 +235,11 @@ fn transaction_failure_matrix() {
                     )
                     .map(|_| ()),
                 3 => db
-                    .close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 0), 0)), now())
+                    .close_step(
+                        &lock,
+                        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+                        now(),
+                    )
                     .map(|_| ()),
                 4 => db
                     .start_invocation(&lock, &calls.as_ref().unwrap().bindings[0], now())

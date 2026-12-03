@@ -382,3 +382,88 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         vec![(ref_png, png), (ref_webp, webp)]
     );
 }
+
+#[tokio::test]
+async fn empty_finish_preserves_reason_and_usage_and_only_fails_first_step() {
+    use lattice_agent::testing::FakeStreamingLlmClient;
+    for after_tool in [false, true] {
+        let mut client = FakeStreamingLlmClient::builder();
+        if after_tool {
+            client = client.push_events(vec![
+                ScriptEvent::ToolMetadata {
+                    index: 0,
+                    provider_call_id: Some("call-1".into()),
+                    name: "observe__workspace".into(),
+                },
+                ScriptEvent::ToolArguments {
+                    index: 0,
+                    arguments_delta: "{}".into(),
+                },
+                ScriptEvent::ToolEnd { index: 0 },
+                ScriptEvent::Done {
+                    finish_reason: FinishReason::tool_calls(),
+                    usage: None,
+                },
+            ]);
+        }
+        let usage = Some(TokenUsage {
+            input: Some(271),
+            output: Some(335),
+            ..Default::default()
+        });
+        client = client.push_events(vec![ScriptEvent::Done {
+            finish_reason: FinishReason::stop(),
+            usage,
+        }]);
+        let fixture = setup_fixture(Arc::new(client.build()), &["observe__workspace"]);
+        let (detail, events) = fixture.run(fixture.request.clone()).await;
+        let last = detail.steps.last().unwrap();
+        let expected = TurnSummary {
+            outcome: if after_tool {
+                PublicTurnOutcome::Completed
+            } else {
+                PublicTurnOutcome::Failed
+            },
+            notice: if after_tool {
+                None
+            } else {
+                Some(Notice {
+                    level: NoticeLevel::Error,
+                    text: "模型未返回任何内容".into(),
+                })
+            },
+            progress: StepProgress::Closed {
+                end: StepEnd::Finish,
+            },
+        };
+        assert_eq!(detail.summary, expected);
+        assert_eq!(last.key.ordinal, u32::from(after_tool));
+        assert_eq!(last.end, StepEnd::Finish);
+        assert_eq!(last.attempts[0].usage, usage);
+        assert!(
+            matches!(&last.attempts[0].end, AttemptEndDetail::Completed { finish_reason: Some(reason), .. } if reason == &FinishReason::stop())
+        );
+        assert!(events.iter().any(|event| matches!(event, TurnEvent::ModelFinished { key, finish_reason, .. } if key.model_step_ordinal == u32::from(after_tool) && finish_reason == &FinishReason::stop())));
+        if after_tool {
+            assert!(
+                matches!(events.last().unwrap(), TurnEvent::TurnCompleted { summary, .. } if summary == &expected)
+            );
+        } else {
+            assert!(
+                matches!(events.last().unwrap(), TurnEvent::TurnFailed { summary, .. } if summary == &expected)
+            );
+        }
+        let read = fixture.store.begin_read().unwrap();
+        assert_eq!(
+            read.turn_detail(detail.session_id, detail.turn_id).unwrap(),
+            detail
+        );
+        let node = read
+            .node(NodeRef {
+                session_id: detail.session_id,
+                node: last.node,
+            })
+            .unwrap();
+        assert!(node.step_content().unwrap().assistant.parts.is_empty());
+    }
+}

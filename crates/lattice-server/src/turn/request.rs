@@ -310,7 +310,8 @@ mod tests {
         store
             .close_step(
                 &lock,
-                CloseStep::Finish(CompleteReply {
+                CloseStep::Finish(Box::new(CompleteReply {
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     key: first_key,
                     origin,
                     usage: None,
@@ -328,7 +329,7 @@ mod tests {
                             },
                         )],
                     ),
-                }),
+                })),
                 chrono::Utc::now(),
             )
             .expect("关闭首轮步骤");

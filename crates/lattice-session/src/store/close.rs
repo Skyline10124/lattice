@@ -134,17 +134,138 @@ pub(super) fn usage<'a>(attempts: impl IntoIterator<Item = &'a AttemptRecord>) -
     )
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FinishContent {
+    pub has_text: bool,
+    pub has_reasoning: bool,
+}
+
+impl FinishContent {
+    pub(super) fn from_message<S: lattice_conversation::ToolCallState>(
+        message: &lattice_conversation::NativeMessage<S>,
+    ) -> Self {
+        let mut content = Self::default();
+        for part in &message.parts {
+            match &part.semantic {
+                lattice_conversation::MessageSemantic::Text { text } if !text.is_empty() => {
+                    content.has_text = true;
+                }
+                lattice_conversation::MessageSemantic::Reasoning { .. } => {
+                    content.has_reasoning = true;
+                }
+                _ => {}
+            }
+        }
+        content
+    }
+}
+
+fn finish_outcome(
+    step_ordinal: u32,
+    finish_reason: Option<&lattice_conversation::FinishReason>,
+    content: FinishContent,
+) -> (PublicTurnOutcome, Option<Notice>) {
+    use lattice_conversation::FinishReasonKind;
+    let kind = finish_reason.map(|reason| reason.kind());
+    let text = match kind {
+        Some(FinishReasonKind::ContentFilter) => "模型回复已被内容过滤拦截".into(),
+        Some(FinishReasonKind::Refusal) => "模型已拒绝回答".into(),
+        Some(FinishReasonKind::Length) => {
+            if content.has_text {
+                "模型达到输出上限，回复已截断".into()
+            } else {
+                "模型达到输出上限，未生成正文".into()
+            }
+        }
+        Some(FinishReasonKind::ContextWindowExceeded) => {
+            if content.has_text {
+                "模型上下文窗口已满，回复已截断".into()
+            } else {
+                "模型上下文窗口已满，未生成正文".into()
+            }
+        }
+        Some(FinishReasonKind::Incomplete) => {
+            if content.has_text {
+                "模型回复未完整结束".into()
+            } else {
+                "模型回复未完整结束，未生成正文".into()
+            }
+        }
+        Some(FinishReasonKind::Other) => {
+            let raw = finish_reason.expect("Other 类别必有结束原因").raw();
+            let mut text = "模型以未识别的原因停止".to_owned();
+            if !raw.is_empty() {
+                text.push_str(&format!("（{raw}）"));
+            }
+            if !content.has_text {
+                text.push_str("，未生成正文");
+            }
+            text
+        }
+        Some(FinishReasonKind::ToolCalls) => {
+            if content.has_text {
+                "模型声明工具调用但未返回调用内容".into()
+            } else {
+                "模型声明工具调用但未返回调用内容，未生成正文".into()
+            }
+        }
+        Some(FinishReasonKind::Stop) | None => {
+            if content.has_text {
+                return (PublicTurnOutcome::Completed, None);
+            }
+            if content.has_reasoning {
+                "模型仅输出推理内容，未生成正文".into()
+            } else if step_ordinal == 0 {
+                "模型未返回任何内容".into()
+            } else {
+                return (PublicTurnOutcome::Completed, None);
+            }
+        }
+    };
+    let (outcome, level) = if content.has_text
+        && !matches!(
+            kind,
+            Some(FinishReasonKind::ContentFilter | FinishReasonKind::Refusal)
+        ) {
+        (PublicTurnOutcome::Completed, NoticeLevel::Warn)
+    } else {
+        (PublicTurnOutcome::Failed, NoticeLevel::Error)
+    };
+    (outcome, Some(Notice { level, text }))
+}
+
 pub(super) fn outcome_from_progress(
+    step_ordinal: u32,
     progress: &StepProgress,
     last_attempt: Option<&AttemptProgress>,
+    finish_content: Option<FinishContent>,
     slots: &[InvocationSlot],
-) -> Result<(TurnOutcome, Option<Notice>)> {
+) -> Result<(PublicTurnOutcome, Option<Notice>)> {
     let end = resolve_step(progress, slots)?;
     let cause = match &end {
-        StepEnd::Finish => return Ok((TurnOutcome::Completed, None)),
+        StepEnd::Finish => {
+            let Some(AttemptProgress::Ended {
+                end: AttemptEnd::Completed { finish_reason },
+                ..
+            }) = last_attempt
+            else {
+                return Err(corrupt(
+                    "nodes",
+                    "attempts",
+                    "已完成步骤缺少 completed 尝试",
+                ));
+            };
+            let content = finish_content
+                .ok_or_else(|| corrupt("nodes", "reply", "已完成步骤缺少助手回复"))?;
+            return Ok(finish_outcome(
+                step_ordinal,
+                finish_reason.as_ref(),
+                content,
+            ));
+        }
         StepEnd::Stop { cause } => cause,
         StepEnd::Continue => {
-            return Err(corrupt("nodes", "end", "continue is not a turn closure"));
+            return Err(corrupt("nodes", "end", "continue 不是轮次结局"));
         }
     };
     let text = match cause {
@@ -165,37 +286,40 @@ pub(super) fn outcome_from_progress(
         StopCause::ModelStepLimit => "model step limit exceeded".into(),
     };
     let (outcome, level) = if *cause == StopCause::Cancelled {
-        (TurnOutcome::Cancelled, NoticeLevel::Info)
+        (PublicTurnOutcome::Cancelled, NoticeLevel::Info)
     } else {
-        (
-            TurnOutcome::Failed {
-                reason: cause.clone(),
-            },
-            NoticeLevel::Error,
-        )
+        (PublicTurnOutcome::Failed, NoticeLevel::Error)
     };
     Ok((outcome, Some(Notice { level, text })))
 }
+
 pub(super) fn summary(
+    step_ordinal: u32,
     progress: &StepProgress,
     attempts: &[AttemptRecord],
+    reply: Option<&lattice_conversation::NativeMessage<lattice_conversation::BoundToolCall>>,
     slots: &[InvocationSlot],
 ) -> Result<TurnSummary> {
-    summary_from_progress(progress, attempts.last().map(|a| &a.progress), slots)
+    summary_from_progress(
+        step_ordinal,
+        progress,
+        attempts.last().map(|a| &a.progress),
+        reply.map(FinishContent::from_message),
+        slots,
+    )
 }
 
 pub(super) fn summary_from_progress(
+    step_ordinal: u32,
     progress: &StepProgress,
     last_attempt: Option<&AttemptProgress>,
+    finish_content: Option<FinishContent>,
     slots: &[InvocationSlot],
 ) -> Result<TurnSummary> {
-    let (outcome, notice) = outcome_from_progress(progress, last_attempt, slots)?;
+    let (outcome, notice) =
+        outcome_from_progress(step_ordinal, progress, last_attempt, finish_content, slots)?;
     Ok(TurnSummary {
-        outcome: match outcome {
-            TurnOutcome::Completed => PublicTurnOutcome::Completed,
-            TurnOutcome::Cancelled => PublicTurnOutcome::Cancelled,
-            TurnOutcome::Failed { .. } => PublicTurnOutcome::Failed,
-        },
+        outcome,
         notice,
         progress: progress.clone(),
     })
@@ -244,7 +368,9 @@ pub(super) fn completed(reply: &CompleteReply) -> AttemptRecord {
         usage_kind: reply.usage_kind,
         cost,
         progress: AttemptProgress::Ended {
-            end: AttemptEnd::Completed,
+            end: AttemptEnd::Completed {
+                finish_reason: Some(reply.finish_reason.clone()),
+            },
             diagnostic: AttemptDiagnostic::default(),
         },
         retry_delay_ms: None,

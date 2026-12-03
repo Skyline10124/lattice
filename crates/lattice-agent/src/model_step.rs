@@ -115,7 +115,7 @@ pub enum ModelStepAttempt {
         usage: Option<lattice_conversation::TokenUsage>,
         usage_kind: lattice_conversation::UsageCompleteness,
         cost: Option<lattice_conversation::CostEstimate>,
-        finish_reason: Option<lattice_conversation::FinishReason>,
+        finish_reason: lattice_conversation::FinishReason,
     },
     Stopped {
         cause: ModelStopCause,
@@ -289,7 +289,9 @@ impl ModelStepDriver {
                             usage: report.usage,
                             usage_kind: report.usage_kind,
                             cost: report.cost,
-                            finish_reason: report.finish_reason,
+                            finish_reason: report.finish_reason.expect(
+                                "完成回复仅由 ProtocolEvent::Done 产生，必有 finish_reason",
+                            ),
                         },
                         ReplyOutcome::Rejected {
                             rejection: AttemptRejection::InvalidToolCall { validation },
@@ -820,9 +822,19 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             match expected {
                 Expected::CompleteToolCall => {
-                    let ModelStepAttempt::Complete { message, usage, .. } = attempt else {
+                    let ModelStepAttempt::Complete {
+                        message,
+                        usage,
+                        finish_reason,
+                        ..
+                    } = attempt
+                    else {
                         panic!("{name}: complete message");
                     };
+                    assert_eq!(
+                        finish_reason,
+                        lattice_conversation::FinishReason::tool_calls()
+                    );
                     let calls: Vec<_> = message.tool_calls().collect();
                     assert_eq!(calls.len(), 1, "{name}");
                     assert_eq!(

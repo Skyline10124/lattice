@@ -116,6 +116,94 @@ struct StepSlots {
     slots: Vec<InvocationSlot>,
 }
 
+// 仅在轮次末端 Finish 时投影正文语义，不缓冲回放状态、推理正文或片段列表。
+#[derive(serde::Deserialize)]
+struct StepFinishReply {
+    reply: Option<FinishReply>,
+}
+
+#[derive(serde::Deserialize)]
+struct FinishReply {
+    #[serde(deserialize_with = "deserialize_finish_parts")]
+    parts: close::FinishContent,
+}
+
+struct NonEmptyStr(bool);
+
+impl<'de> serde::Deserialize<'de> for NonEmptyStr {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = NonEmptyStr;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("正文字符串")
+            }
+            // 转义正文由 serde_json 提供临时字符串；无转义正文经默认 visit_borrowed_str 转发。
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(NonEmptyStr(!v.is_empty()))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FinishPartSemantic {
+    Text {
+        text: NonEmptyStr,
+    },
+    Reasoning {
+        #[serde(rename = "text")]
+        _text: serde::de::IgnoredAny,
+    },
+    ToolCall {
+        #[serde(rename = "call")]
+        _call: serde::de::IgnoredAny,
+    },
+    Image {
+        #[serde(rename = "image")]
+        _image: serde::de::IgnoredAny,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct FinishPart {
+    semantic: FinishPartSemantic,
+}
+
+fn deserialize_finish_parts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<close::FinishContent, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = close::FinishContent;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("回复片段数组")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut content = close::FinishContent::default();
+            while let Some(part) = seq.next_element::<FinishPart>()? {
+                match part.semantic {
+                    FinishPartSemantic::Text { text } => content.has_text |= text.0,
+                    FinishPartSemantic::Reasoning { .. } => content.has_reasoning = true,
+                    FinishPartSemantic::ToolCall { .. } | FinishPartSemantic::Image { .. } => {}
+                }
+            }
+            Ok(content)
+        }
+    }
+    deserializer.deserialize_seq(Visitor)
+}
+
 fn payload_summary(
     payload: &ResultPayload,
 ) -> (ToolResultOutcome, Option<SlotReason>, MaterialSummary) {
@@ -198,7 +286,10 @@ fn attempt(
     };
     let (end, diagnostic) = close::resolve_attempt(a);
     let end = match end {
-        AttemptEnd::Completed => AttemptEndDetail::Completed { step: address },
+        AttemptEnd::Completed { finish_reason } => AttemptEndDetail::Completed {
+            step: address,
+            finish_reason,
+        },
         AttemptEnd::Stopped { cause } => AttemptEndDetail::Stopped {
             cause,
             diagnostic: diagnostic.provider_error,
@@ -279,6 +370,7 @@ fn step_entry(session: SessionId, node: NodeId, content: Node) -> Result<Convers
         turn_start,
         progress,
         attempts,
+        reply,
         slots,
         ..
     } = &content
@@ -305,7 +397,13 @@ fn step_entry(session: SessionId, node: NodeId, content: Node) -> Result<Convers
     ) {
         None
     } else {
-        Some(close::summary(progress, attempts, slots)?)
+        Some(close::summary(
+            *step_ordinal,
+            progress,
+            attempts,
+            reply.as_ref(),
+            slots,
+        )?)
     };
     let step = detail(session, node, &content)?;
     let reply = content.step_content();
@@ -486,6 +584,8 @@ impl Records {
             .ok_or_else(|| corrupt("nodes", &t.to_string(), "turn has no steps"))?;
         let Node::Step {
             progress,
+            step_ordinal,
+            reply: last_reply,
             attempts: last_attempts,
             slots: last_slots,
             updated_at: ended_at,
@@ -494,7 +594,13 @@ impl Records {
         else {
             return Err(corrupt("nodes", &t.to_string(), "turn tip is not a step"));
         };
-        let summary = close::summary(progress, last_attempts, last_slots)?;
+        let summary = close::summary(
+            *step_ordinal,
+            progress,
+            last_attempts,
+            last_reply.as_ref(),
+            last_slots,
+        )?;
         let usage = close::usage(raw_steps.iter().flat_map(|(_, node)| match node {
             Node::Step { attempts, .. } => attempts.as_slice(),
             _ => &[],
@@ -1024,9 +1130,22 @@ impl SessionRead {
                 } else {
                     Vec::new()
                 };
+                let finish_content = if matches!(
+                    progress,
+                    StepProgress::Closed {
+                        end: StepEnd::Finish
+                    }
+                ) {
+                    let projected: StepFinishReply = self.projected_node(id, *last_node_id)?;
+                    projected.reply.map(|reply| reply.parts)
+                } else {
+                    None
+                };
                 let summary = close::summary_from_progress(
+                    last_step.step_ordinal.expect("已校验 Step 的 step_ordinal"),
                     progress,
                     attempts.last().map(|a| &a.progress),
+                    finish_content,
                     &slots,
                 )?;
                 Some(TurnLogSummary {

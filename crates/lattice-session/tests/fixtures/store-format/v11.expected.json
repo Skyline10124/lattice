@@ -85,7 +85,8 @@
                       "provider_error": null
                     },
                     "end": {
-                      "end": "completed"
+                      "end": "completed",
+                      "finish_reason": null
                     },
                     "progress": "ended"
                   },
@@ -229,7 +230,8 @@
                       "provider_error": null
                     },
                     "end": {
-                      "end": "completed"
+                      "end": "completed",
+                      "finish_reason": null
                     },
                     "progress": "ended"
                   },
@@ -333,7 +335,8 @@
                       "provider_error": null
                     },
                     "end": {
-                      "end": "completed"
+                      "end": "completed",
+                      "finish_reason": null
                     },
                     "progress": "ended"
                   },

@@ -71,7 +71,7 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
         .unwrap();
     db.close_step(
         &lock,
-        CloseStep::Finish(reply(key(tid(1), 1, 0), 0)),
+        CloseStep::Finish(Box::new(reply(key(tid(1), 1, 0), 0))),
         ts(80),
     )
     .unwrap();
@@ -120,7 +120,7 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
         .unwrap();
     db.close_step(
         &lock,
-        CloseStep::Finish(reply(key(tid(2), 0, 0), 0)),
+        CloseStep::Finish(Box::new(reply(key(tid(2), 0, 0), 0))),
         ts(140),
     )
     .unwrap();

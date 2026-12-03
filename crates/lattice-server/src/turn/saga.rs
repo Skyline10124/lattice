@@ -301,9 +301,10 @@ pub(crate) async fn run_coordinator_saga(
                         usage,
                         usage_kind,
                         cost,
-                        finish_reason,
+                        finish_reason: finish_reason.clone(),
                     });
                     break CompleteReply {
+                        finish_reason,
                         key,
                         origin: origin.clone(),
                         message,
@@ -416,7 +417,10 @@ pub(crate) async fn run_coordinator_saga(
         };
         live.healthy()?;
         if reply.message.tool_calls().next().is_none() {
-            let closed = coordinator.io.close_step(CloseStep::Finish(reply)).await?;
+            let closed = coordinator
+                .io
+                .close_step(CloseStep::Finish(Box::new(reply)))
+                .await?;
             return publish_closed(coordinator, &live.observer, closed).await;
         }
         let key = reply.key;

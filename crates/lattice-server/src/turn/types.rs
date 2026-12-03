@@ -97,7 +97,7 @@ pub(crate) enum TurnEvent {
     },
     ModelFinished {
         key: lattice_conversation::ModelAttemptKey,
-        finish_reason: Option<lattice_conversation::FinishReason>,
+        finish_reason: lattice_conversation::FinishReason,
         usage: Option<lattice_conversation::TokenUsage>,
         usage_kind: lattice_conversation::UsageCompleteness,
         cost: Option<lattice_conversation::CostEstimate>,

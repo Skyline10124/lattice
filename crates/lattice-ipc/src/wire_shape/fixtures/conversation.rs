@@ -4,11 +4,11 @@
 //! `lattice-conversation` 线上类型片段（全部 enum 穷尽片段与带可选/集合字段结构体片段）。
 
 use lattice_conversation::{
-    BoundToolCall, CostEstimate, CostSummary, Effort, ImageMediaType, ImageRef, IndeterminateCause,
-    InputModality, InvocationId, MessagePart, MessageRole, MessageSemantic, ModelMessageAddress,
-    NativeMessage, OpaqueProviderState, Protocol, ReplayOrigin, ResultPayload, SuccessContent,
-    TokenSummary, TokenUsage, ToolCallAddress, ToolCallValidation, ToolError, ToolResultOutcome,
-    TurnId, UsageCompleteness,
+    BoundToolCall, CostEstimate, CostSummary, Effort, FinishReason, FinishReasonKind,
+    ImageMediaType, ImageRef, IndeterminateCause, InputModality, InvocationId, MessagePart,
+    MessageRole, MessageSemantic, ModelMessageAddress, NativeMessage, OpaqueProviderState,
+    Protocol, ReplayOrigin, ResultPayload, SuccessContent, TokenSummary, TokenUsage,
+    ToolCallAddress, ToolCallValidation, ToolError, ToolResultOutcome, TurnId, UsageCompleteness,
 };
 use serde_json::json;
 
@@ -158,6 +158,21 @@ pub(super) fn image_ref_sample() -> ImageRef {
 }
 
 pub(super) fn register(book: &mut CaseBook) {
+    enum_fragments!(book, "finish_reason_kind", FinishReasonKind {
+        ("stop", FinishReasonKind::Stop => FinishReasonKind::Stop),
+        ("tool_calls", FinishReasonKind::ToolCalls => FinishReasonKind::ToolCalls),
+        ("length", FinishReasonKind::Length => FinishReasonKind::Length),
+        ("context_window_exceeded", FinishReasonKind::ContextWindowExceeded => FinishReasonKind::ContextWindowExceeded),
+        ("content_filter", FinishReasonKind::ContentFilter => FinishReasonKind::ContentFilter),
+        ("refusal", FinishReasonKind::Refusal => FinishReasonKind::Refusal),
+        ("incomplete", FinishReasonKind::Incomplete => FinishReasonKind::Incomplete),
+        ("other", FinishReasonKind::Other => FinishReasonKind::Other),
+    });
+    book.insert_struct_pair(
+        "finish_reason",
+        &FinishReason::stop(),
+        &FinishReason::new(FinishReasonKind::Other, ""),
+    );
     let call_full = bound_call_read_cargo(turn_id_1(), 0, 1, invocation_id_1(), Some("call_01"));
     let call_minimal = bound_call_read_cargo(turn_id_1(), 0, 0, invocation_id_1(), None);
 

@@ -22,8 +22,12 @@ fn conversation_tree() -> (
     .unwrap();
     db.start_request(&lock, key(tid(1), 1, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 1, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 1, 0), 0))),
+        now(),
+    )
+    .unwrap();
     let mut beta_settings = SessionSettings::for_test(&config());
     beta_settings.profile.agent_name = agent("beta");
     db.update_settings(&lock, &project(1), beta_settings, now())
@@ -35,8 +39,12 @@ fn conversation_tree() -> (
         if t == tid(2) {
             db.start_request(&lock, key(t, 0, 0), origin(), now())
                 .unwrap();
-            db.close_step(&lock, CloseStep::Finish(reply(key(t, 0, 0), 0)), now())
-                .unwrap();
+            db.close_step(
+                &lock,
+                CloseStep::Finish(Box::new(reply(key(t, 0, 0), 0))),
+                now(),
+            )
+            .unwrap();
         }
     }
     (dir, layout, db, lock)
@@ -318,8 +326,12 @@ fn conversation_step_summary_moves_to_reserved_successor() {
     drop(read);
     db.start_request(&lock, key(tid(1), 1, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 1, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 1, 0), 0))),
+        now(),
+    )
+    .unwrap();
     let read = db.begin_read().unwrap();
     let last = read
         .entry(NodeRef {
@@ -405,8 +417,12 @@ fn conversation_retries_and_transaction_reads_survive_reopen() {
     );
     db.start_request(&lock, key(tid(1), 0, 1), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 1), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 1), 0))),
+        now(),
+    )
+    .unwrap();
     let next = accept(sid(1), tid(2));
     accept_prepared(&db, &lock, next).unwrap();
     assert_eq!(old_read.view(sid(1), 1).unwrap(), view);
@@ -512,13 +528,21 @@ fn conversation_windows_skip_steps_outside_the_requested_turns() {
     .unwrap();
     db.start_request(&lock, key(tid(1), 2, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 2, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 2, 0), 0))),
+        now(),
+    )
+    .unwrap();
     accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
     db.start_request(&lock, key(tid(2), 0, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(2), 0, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(2), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
     accept_prepared(&db, &lock, accept(sid(1), tid(3))).unwrap();
     // 树：Input(1) -> Step0(2) -> Step1(3) -> Step2(4) -> Input(5) -> Step0(6) -> Input(7) -> Step0(8)
     let read = db.begin_read().unwrap();

@@ -72,9 +72,18 @@ async fn fake_stream_preserves_part_order_and_matches_its_live_projection() {
         )
         .await
         .unwrap();
-    let ModelStepAttempt::Complete { message, .. } = attempt else {
-        panic!("complete");
+    let ModelStepAttempt::Complete {
+        message,
+        finish_reason,
+        ..
+    } = attempt
+    else {
+        panic!("预期完整回复");
     };
+    assert_eq!(
+        finish_reason,
+        lattice_conversation::FinishReason::tool_calls()
+    );
     let labels: Vec<_> = message
         .parts
         .iter()

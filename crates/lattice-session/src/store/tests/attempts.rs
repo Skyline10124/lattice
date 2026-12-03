@@ -30,7 +30,7 @@ fn replay_origin_records_no_endpoint() {
     assert_eq!(
         &session[..4],
         &VERSION.to_be_bytes(),
-        "会话记录格式版本为 11"
+        "会话记录格式版本为 12"
     );
     assert_no_endpoint("会话记录", &String::from_utf8_lossy(&session[4..]));
     let mut origins = 0;
@@ -39,7 +39,7 @@ fn replay_origin_records_no_endpoint() {
         assert_eq!(
             &bytes[..4],
             &VERSION.to_be_bytes(),
-            "节点 {id:?} 格式版本为 11"
+            "节点 {id:?} 格式版本为 12"
         );
         let text = String::from_utf8_lossy(&bytes[4..]).into_owned();
         origins += text.matches("\"origin\"").count();
@@ -158,7 +158,7 @@ fn attempt_sources_survive_retry_and_reopen() {
     });
     complete.origin = third.clone();
     complete.message.provider_origin = Some(complete.origin.clone());
-    db.close_step(&lock, CloseStep::Finish(complete), now())
+    db.close_step(&lock, CloseStep::Finish(Box::new(complete)), now())
         .unwrap();
     let final_detail = detail(&db);
     assert_eq!(
@@ -323,7 +323,7 @@ fn provider_id_and_attempt_source_boundaries() {
             ..origin()
         });
         assert!(matches!(
-            db.close_step(&lock, CloseStep::Finish(complete), now()),
+            db.close_step(&lock, CloseStep::Finish(Box::new(complete)), now()),
             Err(StoreError::InvalidInput { field: "origin", detail }) if detail == "reply source mismatch"
         ));
         assert!(before == records(&db));
@@ -343,7 +343,7 @@ fn provider_id_and_attempt_source_boundaries() {
             let mut complete = reply(key(tid(1), 0, 0), count);
             complete.message.provider_origin = source.clone();
             let rejected = if count == 0 {
-                db.close_step(&lock, CloseStep::Finish(complete), now())
+                db.close_step(&lock, CloseStep::Finish(Box::new(complete)), now())
                     .map(|_| ())
             } else {
                 db.register_calls(&lock, complete, &[iid(9)], now())
