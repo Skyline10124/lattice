@@ -536,6 +536,58 @@ static TEST_TRANSIENT_WRITE_ERRORS: std::sync::Mutex<
 > = std::sync::Mutex::new(BTreeMap::new());
 
 #[cfg(test)]
+struct DeliveredWriteFault {
+    remaining_failures: Option<usize>,
+    hit_tx: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+#[cfg(test)]
+static TEST_DELIVERED_WRITE_FAULTS: std::sync::Mutex<
+    BTreeMap<(std::path::PathBuf, InboundId), DeliveredWriteFault>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) struct DeliveredWriteFaultGuard {
+    key: (std::path::PathBuf, InboundId),
+}
+
+#[cfg(test)]
+impl Drop for DeliveredWriteFaultGuard {
+    fn drop(&mut self) {
+        TEST_DELIVERED_WRITE_FAULTS
+            .lock()
+            .expect("测试台账 Delivered 故障集合锁不应中毒")
+            .remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn arm_delivered_write_fault_for_test(
+    lattice_root: std::path::PathBuf,
+    target_inbound_id: InboundId,
+    failure_count: Option<usize>,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    DeliveredWriteFaultGuard,
+) {
+    let (hit_tx, hit_rx) = tokio::sync::mpsc::unbounded_channel();
+    let key = (lattice_root, target_inbound_id);
+    if failure_count != Some(0) {
+        TEST_DELIVERED_WRITE_FAULTS
+            .lock()
+            .expect("测试台账 Delivered 故障集合锁不应中毒")
+            .insert(
+                key.clone(),
+                DeliveredWriteFault {
+                    remaining_failures: failure_count,
+                    hit_tx,
+                },
+            );
+    }
+    (hit_rx, DeliveredWriteFaultGuard { key })
+}
+
+#[cfg(test)]
 pub(crate) fn arm_replace_gate_for_test(
     lattice_root: std::path::PathBuf,
 ) -> (
@@ -868,8 +920,21 @@ impl Ledger {
             let _write_guard = write_guard;
             lattice_server::with_component_panic_scope(|| {
                 let mut candidate = (*base_snapshot).clone();
-                drop(base_snapshot);
                 apply(&mut candidate)?;
+                #[cfg(test)]
+                let newly_delivered_ids: Vec<InboundId> = candidate
+                    .inbound
+                    .iter()
+                    .filter_map(|(id, record)| {
+                        let now_delivered = matches!(record, InboundRecord::DeliveredTurn { .. });
+                        let prev_delivered = matches!(
+                            base_snapshot.inbound.get(id),
+                            Some(InboundRecord::DeliveredTurn { .. })
+                        );
+                        (now_delivered && !prev_delivered).then(|| id.clone())
+                    })
+                    .collect();
+                drop(base_snapshot);
                 let bytes = match serialize_checked_ledger_data(&candidate, max_bytes) {
                     Ok(bytes) => bytes,
                     Err(_) => {
@@ -899,6 +964,44 @@ impl Ledger {
                     if let Some(hit_tx) = maybe_fault_hit {
                         let _ = hit_tx.send(());
                         return Err(LedgerError::Io("注入的临时台账写入故障".into()));
+                    }
+                    let maybe_delivered_fault_hit = {
+                        let mut map = TEST_DELIVERED_WRITE_FAULTS
+                            .lock()
+                            .expect("测试台账 Delivered 故障集合锁不应中毒");
+                        let mut hit = None;
+                        for id in &newly_delivered_ids {
+                            let key = (layout.lattice_root().to_path_buf(), id.clone());
+                            let mut should_remove = false;
+                            if let Some(entry) = map.get_mut(&key) {
+                                match &mut entry.remaining_failures {
+                                    Some(0) => {
+                                        should_remove = true;
+                                    }
+                                    Some(rem) => {
+                                        *rem -= 1;
+                                        hit = Some(entry.hit_tx.clone());
+                                        if *rem == 0 {
+                                            should_remove = true;
+                                        }
+                                    }
+                                    None => {
+                                        hit = Some(entry.hit_tx.clone());
+                                    }
+                                }
+                            }
+                            if should_remove {
+                                map.remove(&key);
+                            }
+                            if hit.is_some() {
+                                break;
+                            }
+                        }
+                        hit
+                    };
+                    if let Some(hit_tx) = maybe_delivered_fault_hit {
+                        let _ = hit_tx.send(());
+                        return Err(LedgerError::Io("注入的台账 Delivered 落盘写入故障".into()));
                     }
                     let maybe_gate = TEST_REPLACE_GATES
                         .lock()
@@ -2155,6 +2258,106 @@ mod tests {
                 Some(InboundRecord::Merged { .. })
             ),
             "新写入的相册 Merged 条目应成功提交"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_delivered_failure_preserves_accepted_in_memory_and_on_disk_until_write_succeeds()
+    {
+        let dir = tempfile::tempdir().expect("创建临时状态根应成功");
+        let layout = StateLayout::in_state_root(dir.path());
+        let now = Utc.with_ymd_and_hms(2026, 11, 14, 18, 0, 0).unwrap();
+
+        let ledger = Ledger::open_and_prune(layout.clone(), now, TELEGRAM_REDELIVERY_WINDOW)
+            .await
+            .expect("初始化台账应成功");
+        let chat = ChatKey::from_platform_id("tg", "5001");
+        let sid = new_session_id();
+        let tid = new_turn_id();
+        let inbound_id = InboundId::from_platform_id("tg", "701");
+
+        ledger
+            .register_turn(
+                inbound_id.clone(),
+                Vec::new(),
+                chat.clone(),
+                sid,
+                tid,
+                true,
+                now,
+            )
+            .await
+            .expect("登记 Registered 应成功");
+        ledger
+            .mark_accepted(&inbound_id)
+            .await
+            .expect("推进 Accepted 应成功");
+
+        let im_dir_path = layout.lattice_root().join("im");
+        std::fs::set_permissions(&im_dir_path, std::fs::Permissions::from_mode(0o755))
+            .expect("放宽 im 目录权限以制造真实落盘拒写应成功");
+
+        let delivered_at = now + chrono::Duration::seconds(10);
+        let err = ledger
+            .mark_delivered(&inbound_id, delivered_at)
+            .await
+            .expect_err("im 目录权限不合规时 mark_delivered 必须返回错误");
+        assert!(
+            matches!(err, LedgerError::InvalidFile(_)),
+            "目录权限过宽应返回 InvalidFile 错误，实际: {err:?}"
+        );
+        assert_eq!(
+            ledger.inbound_record(&inbound_id).await,
+            Some(InboundRecord::Accepted {
+                chat: chat.clone(),
+                session: sid,
+                turn: tid,
+            }),
+            "真实落盘失败后内存快照必须保持 Accepted"
+        );
+
+        std::fs::set_permissions(&im_dir_path, std::fs::Permissions::from_mode(0o700))
+            .expect("恢复 im 目录 0700 权限应成功");
+        let reopened_before_retry =
+            Ledger::open_and_prune(layout.clone(), now, TELEGRAM_REDELIVERY_WINDOW)
+                .await
+                .expect("恢复目录权限后重开台账应成功");
+        assert_eq!(
+            reopened_before_retry.inbound_record(&inbound_id).await,
+            Some(InboundRecord::Accepted {
+                chat: chat.clone(),
+                session: sid,
+                turn: tid,
+            }),
+            "落盘失败后磁盘台账必须保留 Accepted 未决状态"
+        );
+
+        ledger
+            .mark_delivered(&inbound_id, delivered_at)
+            .await
+            .expect("恢复 0700 权限后重试 mark_delivered 应落盘成功");
+        assert_eq!(
+            ledger.inbound_record(&inbound_id).await,
+            Some(InboundRecord::DeliveredTurn {
+                chat: chat.clone(),
+                session: sid,
+                turn: tid,
+                delivered_at,
+            }),
+            "真实落盘成功后内存快照应推进为 DeliveredTurn"
+        );
+        let reopened_after_retry = Ledger::open_and_prune(layout, now, TELEGRAM_REDELIVERY_WINDOW)
+            .await
+            .expect("重开落盘后的台账应成功");
+        assert_eq!(
+            reopened_after_retry.inbound_record(&inbound_id).await,
+            Some(InboundRecord::DeliveredTurn {
+                chat,
+                session: sid,
+                turn: tid,
+                delivered_at,
+            }),
+            "真实落盘成功后磁盘台账应推进为 DeliveredTurn"
         );
     }
 }

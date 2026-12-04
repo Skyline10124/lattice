@@ -45,6 +45,8 @@ pub(crate) struct ObserverSink {
     pub(crate) accepted_read_failure: Mutex<Option<AcceptedReadFailure>>,
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) before_accept: Mutex<Option<AcceptedReadFailure>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) outcome_read_failure: Mutex<Option<AcceptedReadFailure>>,
 }
 impl Default for ObserverSink {
     fn default() -> Self {
@@ -55,6 +57,8 @@ impl Default for ObserverSink {
             accepted_read_failure: Mutex::default(),
             #[cfg(any(test, feature = "test-utils"))]
             before_accept: Mutex::default(),
+            #[cfg(any(test, feature = "test-utils"))]
+            outcome_read_failure: Mutex::default(),
         }
     }
 }
