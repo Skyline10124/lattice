@@ -2094,6 +2094,10 @@ fn slow_window_and_closed_snapshot_deliver_exact_history() {
         assert_eq!(live_retry[0].attempt, 0);
         let retry = accepted_detail(&world, &spec, tid);
         assert_eq!(
+            retry["steps"][0]["attempts"][0]["end"]["partial_text"],
+            "discarded partial"
+        );
+        assert_eq!(
             retry["steps"][0]["attempts"][0]["end"]["cause"],
             json!({"cause":"provider_error","retryable":true})
         );

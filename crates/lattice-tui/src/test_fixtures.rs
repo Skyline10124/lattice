@@ -261,7 +261,7 @@ impl StepEntry {
             "usage_kind": "partial",
             "cost": null,
             "progress": {"progress":"sent"},
-            "end": {"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null},
+            "end": {"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"},"diagnostic":null},
             "retry_delay_ms": null
         }));
         self
@@ -276,8 +276,8 @@ impl StepEntry {
             "usage_kind": "partial",
             "cost": null,
             "retry_delay_ms": 100,
-            "progress": {"progress":"ended","end":{"end":"stopped","cause":{"cause":"provider_error","retryable":true}},"diagnostic":diagnostic()},
-            "end": {"end":"stopped","cause":{"cause":"provider_error","retryable":true},"diagnostic":diagnostic()}
+            "progress": {"progress":"ended","end":{"end":"stopped","partial_text":null,"cause":{"cause":"provider_error","retryable":true}},"diagnostic":diagnostic()},
+            "end": {"end":"stopped","partial_text":null,"cause":{"cause":"provider_error","retryable":true},"diagnostic":diagnostic()}
         }));
         self.retries
             .push(json!({"attempt":attempt,"delay_ms":100,"notice":{"level":level,"text":text}}));
@@ -493,6 +493,7 @@ pub(super) fn status(level: NoticeLevel, text: &str) -> Status {
         text: text.into(),
         closing: None,
         retry: None,
+        incomplete: None,
     }
 }
 

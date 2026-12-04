@@ -96,7 +96,9 @@ redb 打开时对库文件取独占锁，另一进程打开得到 `DatabaseAlrea
 
 ### 身份、版本与打开
 
-会话库保存一张元信息表，记录库格式版本（当前为 `12`）；各记录的值带同一格式版本。表定义、值格式及其演化由 `lattice-session` 维护（[ADR 0009](../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)、[ADR 0012](../adr/0012-backend-owns-session-settings.md)、[ADR 0013](../adr/0013-user-image-input.md#2-会话库-v10-内容寻址-blobs-表)、[ADR 0014](../adr/0014-model-context-domain.md)）。
+v13 在停止尝试中保存 `partial_text: Option<String>`，登记 `12 → 13` 转换，为历史停止尝试补入 `partial_text: null`；正文语义见[模型请求与执行预算](session/acceptance.md#模型请求与执行预算)。
+
+会话库保存一张元信息表，记录库格式版本（当前为 `13`）；各记录的值带同一格式版本。表定义、值格式及其演化由 `lattice-session` 维护（[ADR 0009](../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)、[ADR 0012](../adr/0012-backend-owns-session-settings.md)、[ADR 0013](../adr/0013-user-image-input.md#2-会话库-v10-内容寻址-blobs-表)、[ADR 0014](../adr/0014-model-context-domain.md)）。
 
 v12 在已完成尝试中保存 [FinishReason](../reference/glossary.md)，并按 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md) 登记 `11 → 12` 转换：历史完成尝试补入 `finish_reason: null`，语义见[Step 节点与事务序列](session/steps.md#step-节点与事务序列)。
 
@@ -109,9 +111,9 @@ v12 在已完成尝试中保存 [FinishReason](../reference/glossary.md)，并�
 
 会话库包含 8 张表：`meta`、`sessions`、`session_settings`、`nodes`、`configs`、`turn_index`、`invocation_index` 与第 8 张表 `blobs`：
 
-- **`blobs` 表格式**：键为 64 位小写十六进制 SHA-256 摘要字符串；值为 4 字节大端格式版本头（`12`）后接原始图片字节，不做 JSON 包装。
-- **打开时逐条流式核验**：遍历 `blobs` 表时只借用 redb 只读切片而不拷贝进长期内存：先解码键（非 64 位小写十六进制报 `Corruption`），再校验 4 字节版本头（短于 4 字节报 `Corruption`，版本号不等于 `12` 报 `UnsupportedVersion`），接着用 `ImageRef::from_bytes` 核验正文长度落在 `(0, MAX_IMAGE_BYTES]` 内且文件头魔数受支持（空正文、超长或未知格式报 `Corruption`），最后核对算出的 SHA-256 与键一致（不符报 `Corruption`）。核验后立即释放切片，内存中只保留 `(media_type, byte_length)` 元数据，不常驻图片字节。
-- **全库输入、上下文操作与图片引用核对**：全库校验遍历全部会话、全部分支（不仅限于当前路径）上的 `Node::Input` 与 `Node::ContextOp` 节点，核对消息保持[规范化形态](session/conversation.md#用户图片与单轮输入规范化)且其中每个 `ImageRef`（含 `ReplaceInput` 替换内容中的图片引用）在 `blobs` 元数据表中均存在并具有相同的 `media_type` 与 `byte_length`；按增量可回溯游标（`lattice_context::ContextCursor`）单遍显式栈 DFS 遍历每棵会话树，线性时间校验全部分支上的每一个 `ContextOp` 以及每个 `input_nodes` 为空的独立触发 `Step 0` 的父路径有效模型上下文非空；任何不满足均返回 `Corruption` 并指出对应的 `nodes` 键。
+- **`blobs` 表格式**：键为 64 位小写十六进制 SHA-256 摘要字符串；值为 4 字节大端格式版本头（`13`）后接原始图片字节，不做 JSON 包装。
+- **打开时逐条流式核验**：遍历 `blobs` 表时只借用 redb 只读切片而不拷贝进长期内存：先解码键（非 64 位小写十六进制报 `Corruption`），再校验 4 字节版本头（短于 4 字节报 `Corruption`，版本号不等于 `13` 报 `UnsupportedVersion`），接着用 `ImageRef::from_bytes` 核验正文长度落在 `(0, MAX_IMAGE_BYTES]` 内且文件头魔数受支持（空正文、超长或未知格式报 `Corruption`），最后核对算出的 SHA-256 与键一致（不符报 `Corruption`）。核验后立即释放切片，内存中只保留 `(media_type, byte_length)` 元数据，不常驻图片字节。
+- **全库输入、上下文操作与图片引用核对**：全库校验遍历全部会话、全部分支（不仅限于当前路径）上的 `Node::Input` 与 `Node::ContextOp` 节点，核对消息保持[规范化形态](session/conversation.md#用户图片与单轮输入规范化)且其中每个 `ImageRef`（含 `ReplaceInput` 替换内容中的图片引用）在 `blobs` 元数据表中均存在并具有相同的 `media_type` 与 `byte_length`；通过 `Node::path_record` 纳入停止步骤的有效上下文，并按增量可回溯游标（`lattice_context::ContextCursor`）单遍显式栈 DFS 遍历每棵会话树，线性时间校验全部分支上的每一个 `ContextOp` 以及每个 `input_nodes` 为空的独立触发 `Step 0` 的父路径有效模型上下文非空；任何不满足均返回 `Corruption` 并指出对应的 `nodes` 键。
 
 打开不初始化、不修复我们自己的记录，不回退旧路径，也不迁移或替换旧版本库。redb 在异常退出后打开时执行的自身崩溃恢复属于库的提交协议，不是记录修复。格式版本较旧的库只能经[格式升级](#格式升级)转换。
 

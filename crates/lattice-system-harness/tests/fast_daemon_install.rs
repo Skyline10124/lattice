@@ -591,7 +591,7 @@ impl CompatiblePeerFixture {
                             "epoch": "epoch-diff-build",
                             "build_id": "000000000000",
                             "protocol_version": frontend_version,
-                            "store_format_version": 12,
+                            "store_format_version": 13,
                             "stopping": false,
                             "owners": 0,
                             "unconfirmed_operations": 0,
@@ -2362,23 +2362,33 @@ fn fast_daemon_store_preflight_current() {
 
 #[test]
 fn fast_daemon_store_upgrade_from_v11_fixture() {
-    let spec = ScenarioSpec::direct_local("daemon-store-upgrade-v11");
+    store_upgrade_fixture(11);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v12_fixture() {
+    store_upgrade_fixture(12);
+}
+
+fn store_upgrade_fixture(from: u32) {
+    let spec = ScenarioSpec::direct_local(format!("daemon-store-upgrade-v{from}"));
     let world = ScenarioWorld::new(&spec.name).unwrap();
     let budget = world.budget(&spec);
     let mut evidence =
         ScenarioEvidence::new(&world, &spec.name, [FAKE_API_KEY.to_owned()]).unwrap();
     let result = (|| -> Result<(), String> {
-        let rig = InstallRig::setup(&world, "store-upgrade-v11", true)?;
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../lattice-session/tests/fixtures/store-format/v11.redb");
+        let rig = InstallRig::setup(&world, &format!("store-upgrade-v{from}"), true)?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../lattice-session/tests/fixtures/store-format/v{from}.redb"
+        ));
         let bytes = fs::read(fixture).map_err(|e| e.to_string())?;
         let directory = world.session_store_dir();
         fs::create_dir_all(directory).map_err(|e| e.to_string())?;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
         let store = directory.join("lattice.redb");
-        let backup = directory.join("lattice.redb.v11.bak");
-        let old_backup = directory.join("lattice.redb.v10.bak");
+        let backup = directory.join(format!("lattice.redb.v{from}.bak"));
+        let old_backup = directory.join(format!("lattice.redb.v{}.bak", from - 1));
         for path in [&store, &old_backup] {
             fs::write(path, &bytes).map_err(|e| e.to_string())?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))
@@ -2390,8 +2400,8 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
             value.extend_from_slice(version.to_string().as_bytes());
             ("store_format_version".to_owned(), value)
         };
-        if !before.1.contains(&version_row(11)) {
-            return Err("升级前夹具必须为 v11".into());
+        if !before.1.contains(&version_row(from)) {
+            return Err("升级前夹具版本必须匹配".into());
         }
         world.start_daemon().map_err(|e| e.to_string())?;
         let refused = rig.run_lattice(
@@ -2405,7 +2415,7 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
         assert_full_output(
             &refused.stderr,
             &format!(
-                "会话库需要从版本 11 升级到版本 12\n升级前的副本将保存到：{}\n升级成功后将删除以下旧副本：\n  {}\n命令不在终端中运行，会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\n",
+                "会话库需要从版本 {from} 升级到版本 13\n升级前的副本将保存到：{}\n升级成功后将删除以下旧副本：\n  {}\n命令不在终端中运行，会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\n",
                 backup.display(),
                 old_backup.display()
             ),
@@ -2422,12 +2432,12 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
             &["daemon", "restart", "--upgrade-store"],
             budget.cap_timeout(spec.step_timeout()),
         )?;
-        evidence.record_command("显式升级 v11 到 v12", &upgraded);
+        evidence.record_command(format!("显式升级 v{from} 到 v13"), &upgraded);
         assert_exit_code(&upgraded, 0).map_err(|e| e.to_string())?;
         assert_full_output(
             &upgraded.stdout,
             &format!(
-                "已重启服务 lattice.service\n会话库已从版本 11 升级到版本 12\n升级前的副本已保存到：{}\n已删除以下旧副本：\n  {}\n",
+                "已重启服务 lattice.service\n会话库已从版本 {from} 升级到版本 13\n升级前的副本已保存到：{}\n已删除以下旧副本：\n  {}\n",
                 backup.display(),
                 old_backup.display()
             ),
@@ -2435,13 +2445,13 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
         )?;
         assert_full_output(&upgraded.stderr, "", "stderr")?;
         if fs::read(&backup).map_err(|e| e.to_string())? != bytes || old_backup.exists() {
-            return Err("升级必须保留逐字节相同的 v11 副本并删除 v10 副本".into());
+            return Err("升级必须保留逐字节相同的原库副本并删除旧副本".into());
         }
         if !support::snapshot_redb_meta(&store)?
             .1
-            .contains(&version_row(12))
+            .contains(&version_row(13))
         {
-            return Err("升级后元信息必须为 v12".into());
+            return Err("升级后元信息必须为 v13".into());
         }
         let listed = rig.run_lattice(
             &world,
@@ -2495,14 +2505,54 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
             for attempt in attempts {
                 for end in [&attempt["end"], &attempt["progress"]["end"]] {
                     if end["end"] != "completed"
-                        || end.get("finish_reason") != Some(&serde_json::Value::Null)
+                        || if from == 11 {
+                            end.get("finish_reason") != Some(&serde_json::Value::Null)
+                        } else {
+                            !end["finish_reason"]["kind"]
+                                .as_str()
+                                .is_some_and(|kind| matches!(kind, "stop" | "tool_calls"))
+                        }
                     {
                         return Err(format!(
-                            "历史完成尝试应显式保留 finish_reason: null：{attempt}"
+                            "历史完成尝试应保留原有结束原因（v11 为 null，v12 为非空）：{attempt}"
                         ));
                     }
                 }
             }
+        }
+        if from == 12 {
+            world
+                .write_agent_profile("upgrade", "local/upgrade")
+                .map_err(|e| e.to_string())?;
+            let server =
+                support::wire_fake_llm(&world, "upgrade", SseScript::plain("升级后新回复"));
+            let driver = LatticeDriver::from_env().map_err(|e| e.to_string())?;
+            let send =
+                lattice_system_harness::SessionSendDriver::new(&driver, &world, &spec, "upgrade");
+            let next = send.send("升级后新会话").map_err(|e| e.to_string())?;
+            evidence.record_command("升级后同库新会话", &next.command);
+            if !next.command.is_clean_exit(0) || next.reply_text() != "升级后新回复" {
+                return Err(format!("升级后新轮失败：{}", next.command.summary()));
+            }
+            world.restart_daemon().map_err(|e| e.to_string())?;
+            let reopened = send
+                .run_command(&[
+                    "--json",
+                    "session",
+                    "turn",
+                    next.accepted_turn_id().ok_or("新轮未被接受")?,
+                ])
+                .map_err(|e| e.to_string())?;
+            evidence.record_command("重开升级库读取新轮", &reopened);
+            if !reopened.is_clean_exit(0) {
+                return Err("重开升级库查询失败".into());
+            }
+            let saved: serde_json::Value =
+                serde_json::from_slice(&reopened.stdout).map_err(|e| e.to_string())?;
+            if saved["summary"]["outcome"] != "completed" {
+                return Err(format!("重开后新轮结局错误：{saved}"));
+            }
+            evidence.record_captures(server.captured_requests());
         }
         world
             .stop_daemon()

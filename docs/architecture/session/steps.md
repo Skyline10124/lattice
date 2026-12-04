@@ -13,7 +13,7 @@ Step 节点保存这一步的全部内容：
 | 部分 | 内容 |
 | --- | --- |
 | `progress` | 这一步最后到达的阶段；`Closed` 带结束方式 `end` |
-| 尝试 | 按尝试序号排列的各次模型请求：来源（协议与 provider `id`）、用量、`usage_kind`、费用结果 `cost` 与 `progress`，`Ended` 带终态与诊断；失败后安排了重试的尝试另有等待时长 |
+| 尝试 | 按尝试序号排列的各次模型请求：来源（协议与 provider `id`）、用量、`usage_kind`、费用结果 `cost` 与 `progress`，`Ended` 带终态与诊断（停止终态含 `partial_text`）；失败后安排了重试的尝试另有等待时长 |
 | 回复 | 完整模型回复；还没有完整回复时为空 |
 | 槽位 | 回复中每个工具调用一个，顺序与回复一致：调用的身份与 `progress`，`Terminal` 带结构化工具结果 |
 | 推进时间 | 最后一次推进这一步的时间 |
@@ -28,13 +28,15 @@ StepEnd = Continue | Finish | Stop { cause }
 | --- | --- | --- |
 | 接受（`accept_turn` / `trigger_turn`） | `blobs` 表中尚无的图片条目（按摘要去重）、本轮 `Input` 节点（仅 `accept_turn`，`trigger_turn` 为空）、配置表中尚无的配置、带 `turn_start` 元数据的预留第 0 步与 TurnId 索引 | Step `Reserved` |
 | 开始请求 | Step 推进到 `Requesting`；新增一次尝试，`Sent` | 等待 provider |
-| 尝试停止 | 该尝试推进到 `Ended`，带实际终态与诊断；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
+| 尝试停止 | 该尝试推进到 `Ended`，写入 `AttemptEnd::Stopped { cause, partial_text }` 与诊断；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
 | 登记调用 | 该尝试推进到 `Ended`，终态为 `Completed`；写入完整回复；每个调用一个槽位，`Registered`；写入 InvocationId 索引；Step 推进到 `Executing` | `Executing` |
 | 调用开始 | 一个槽位推进到 `Started` | 等待执行器返回 |
 | 调用返回 | 一个槽位推进到 `Terminal`，带工具结局与载荷 | 下一调用或关闭 Step |
 | 关闭 Step | Step 推进到 `Closed`，带实际的结束方式 `end`；无工具调用的回复同时写入 `Completed` 与回复；`end` 为 `Continue` 时同一事务预留下一个 Step 并前移当前位置 | 下一 Step 或 Turn 结束 |
 
 已完成尝试的终态为 `AttemptEnd::Completed { finish_reason: Option<FinishReason> }`，原值归一与脱敏见[适配器的职责](../llm/protocols.md#适配器的职责)。新写入的完成尝试必为 `Some`；`None` 只表示从 v11 升级后保留的历史完成尝试。持久与公开反序列化都要求显式存在 `finish_reason` 键，旧记录以 `null` 表示未知，不用缺失键代替。`AttemptEndDetail::Completed` 同步投影该字段。
+
+停止尝试的持久终态与公开 `AttemptEndDetail::Stopped` 均要求显式存在 `partial_text` 键，无正文为 `null`；正文边界与孤儿尝试规则见[模型请求与执行预算](acceptance.md#模型请求与执行预算)。
 
 `Completed` 不单独提交：它总与登记调用或关闭 Step 在同一事务写入，所以不存在“完整回复已保存、尚未登记也未关闭”的持久状态。
 
