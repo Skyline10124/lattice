@@ -35,7 +35,7 @@ status: active
 - **写入。** 后台进程内串行写入，经 `PrivateDirectory` 执行：先在同目录写临时文件（0600）并 fsync，发布前复核当前目标不是坏权限、符号链接或特殊文件，再改名替换，最后 fsync 目录。
 - **大小。** 文件最多 1 MiB；单个 key 1～16,384 字节，不含控制字符。
 - **严格解析。** 不认识的 `version` 或结构错误时整个文件无效，所有需要凭据的操作按配置错误拒绝；`lattice auth status` 将依赖凭据的 provider 标为 `invalid` 并报告文件错误。
-- **不外泄。** 凭据不进入会话库、会话设置、日志、诊断、公开 DTO 或 Debug 输出。配置拒绝的脱敏以 `auth.json` 中的全部凭据值为已知值，见[会话合同的配置拒绝](../session/acceptance.md#配置拒绝的原因)。
+- **不外泄。** 凭据不进入会话库、会话设置、日志、诊断、公开 DTO 或 Debug 输出。模型请求、SIWC 与配置拒绝的文本脱敏统一委托 [`lattice-redact`](../sanitization.md)：模型请求与 SIWC 诊断使用 `auth.json` 与本次临时秘密列表的无长度门槛替换加全量形状规则（`provider_request_id` 采用 `ExplicitOnly` 豁免不透明长串兜底），配置拒绝采用 `MinChars(8)` 门槛，见[文本脱敏与诊断规整](../sanitization.md)与[配置拒绝的原因](../session/acceptance.md#配置拒绝的原因)。
 
 ### 凭据命令
 

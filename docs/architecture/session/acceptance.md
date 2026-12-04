@@ -85,18 +85,7 @@ status: active
 - **`configure` 时拒绝**：profile 的查找、全局 `agents` 权限校验、未知或禁止的顶层节（如 `[lancet]`、`[tools]`）、TOML 解析与字段构造（给出文件路径、节名与字段名）、`[agent].name` 与所选不一致、系统提示文件缺失或超限、`providers.toml` 与模型元数据的解析失败，以及档位规则拒绝（模型为空时给出了 `effort`，或模型不支持所求档位，诊断来源为 `(from --effort)`、`(from [agent].effort in <路径>)` 或 `(from session settings)`，见[档位规则](settings.md#档位规则)）。
 - **提交时拒绝**：会话设置中的模型为空，`providers.toml` 或 `auth.json` 解析失败，provider 与模型未满足可用性要求（未声明、未录入 API key、未登录 ChatGPT 或配置无效），没有可用的根证书时所选 provider 的端点是 https，全局配置或元数据变更后模型不支持会话设置中的推理档位（诊断来源为 `(from session settings)`），以及当前路径历史或本轮输入包含图片而目标模型明确不支持图片输入。
 
-说明由 [`ConfigRejection`](../../../crates/lattice-server/src/config_rejection.rs) 承载。它只有一个构造入口，文字在其中经 [`redact`](../../../crates/lattice-server/src/redact.rs) 处理，被替换处写作 `[REDACTED]`。脱敏按以下顺序执行：
-
-| 顺序 | 替换什么 |
-| --- | --- |
-| 1 | 已知值：`auth.json` 中的全部凭据值；长度不足 8 个字符的跳过 |
-| 2 | URL 中的用户名与密码 |
-| 3 | `Bearer`、`Basic`、`Token` 之后的值 |
-| 4 | 凭据类查询参数的值，例如 `api_key`、`token`、`password`、`secret`、`sig` |
-| 5 | 带已知前缀、长度不少于 20 个字符的密钥，例如 `sk-`、`sk-ant-`、`AIza`、`ghp_`、`glpat-`、`AKIA` |
-| 6 | 连续 40 个以上、同时含字母和数字的 `[A-Za-z0-9_-]` 串 |
-
-规则参考 `rtb-redact` 的规则集并按本项目调整。第 6 条的字符集不含 `/`、`+`、`=`，文件路径因此保留；SessionId 与 UUID 不足 40 个字符，纯字母的长标识符不含数字，都不受影响。脱敏按值、位置与形状识别，是尽力而为：既不在 `auth.json` 中、形状又不在上表内的短秘密会原样显示。凭据只保存在 `auth.json`，profile 与 `providers.toml` 都不存放凭据。
+说明由 [`ConfigRejection`](../../../crates/lattice-server/src/config_rejection.rs) 承载。它只有一个构造入口，文字在其中经 [`lattice-redact`](../sanitization.md) 执行脱敏与单行规整：已知值取自 `auth.json` 中的全部凭据值并采用 `KnownSecretPolicy::MinChars(8)`（跳过不足 8 个字符的短值），形状规则采用 `ShapePolicy::Full`，被替换处写作 `[REDACTED]`；完整脱敏流水线与 7 条形状规则见[文本脱敏与诊断规整](../sanitization.md#规则)。凭据只保存在 `auth.json`，profile 与 `providers.toml` 都不存放凭据。
 
 TOML 解析错误给出路径、行号与解析器的错误描述，不附源码行。说明是单行文字：控制字符换成空格，空白折叠，最多 1024 个字符，超出时以 `…` 截断。
 

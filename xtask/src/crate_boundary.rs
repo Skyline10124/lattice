@@ -40,6 +40,10 @@ pub struct ExclusiveConsumerRule {
 
 pub const RULES: &[DirectDependencyRule] = &[
     DirectDependencyRule {
+        package: "lattice-redact",
+        policy: WorkspaceDependencyPolicy::AllowOnly(&[]),
+    },
+    DirectDependencyRule {
         package: "lattice-context",
         policy: WorkspaceDependencyPolicy::AllowOnly(&["lattice-conversation"]),
     },
@@ -92,6 +96,7 @@ pub const RULES: &[DirectDependencyRule] = &[
             "lattice-server",
             "lattice-ipc",
             "lattice-store",
+            "lattice-redact",
             "net-guard",
         ]),
     },
@@ -575,6 +580,7 @@ mod tests {
         "lattice-conversation",
         "lattice-context",
         "lattice-store",
+        "lattice-redact",
         "lattice-llm",
         "lattice-profile",
         "lattice-agent",
@@ -635,6 +641,7 @@ mod tests {
                 "lattice-server = { path = \"../lattice-server\" }\n",
                 "lattice-ipc = { path = \"../lattice-ipc\" }\n",
                 "lattice-store = { path = \"../lattice-store\" }\n",
+                "lattice-redact = { path = \"../lattice-redact\" }\n",
                 "net-guard = { path = \"../net-guard\" }\n",
                 "outside-util = { path = \"../../../outside-util\" }\n",
             )),
@@ -655,6 +662,7 @@ mod tests {
                 "lattice-context = { path = \"../lattice-context\" }\n",
                 "lattice-conversation = { path = \"../lattice-conversation\" }\n",
                 "lattice-store = { path = \"../lattice-store\" }\n",
+                "lattice-redact = { path = \"../lattice-redact\" }\n",
                 "lattice-llm = { path = \"../lattice-llm\" }\n",
                 "lattice-profile = { path = \"../lattice-profile\" }\n",
                 "lattice-agent = { path = \"../lattice-agent\" }\n",
@@ -1179,13 +1187,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_rule_lattice_redact_rejects_any_workspace_dependency() {
+        let ws = TestWorkspace::new();
+        assert_direct_rule_rejects_all_forms(
+            &ws,
+            "lattice-redact",
+            "lattice-store",
+            "允许的内部依赖：[]",
+        );
+        assert_direct_normal_violation(&ws, "lattice-redact", "plain-helper");
+    }
+
+    #[test]
     fn direct_rule_lattice_im_rejects_unlisted_workspace_dependencies() {
         let ws = TestWorkspace::new();
         assert_direct_rule_rejects_all_forms(
             &ws,
             "lattice-im",
             "lattice-llm",
-            "允许的内部依赖：[lattice-server, lattice-ipc, lattice-store, net-guard]",
+            "允许的内部依赖：[lattice-server, lattice-ipc, lattice-store, lattice-redact, net-guard]",
         );
         assert_direct_normal_violation(&ws, "lattice-im", "lattice-local");
         assert_direct_normal_violation(&ws, "lattice-im", "plain-helper");

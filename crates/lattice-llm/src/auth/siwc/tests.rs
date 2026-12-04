@@ -862,6 +862,21 @@ async fn refresh_diagnostics_redact_before_bounding_and_status_does_not_refresh(
         assert!(!format!("{error:?} {error}").contains(secret));
     }
     assert!(f.document()["providers"]["chatgpt"].get("tokens").is_some());
+
+    // 合法长 x-request-id 经 Redaction::apply 透传时必须保留，不被不透明串规则误杀。
+    let long_req_id = "req_01J9X7K2M4N5P6Q7R8S9T0U1V2W3X4Y5Z6A7B8C9D0";
+    *f.endpoint.outcome.lock().unwrap() = Outcome::Failure(LlmError::ProviderHttp {
+        status_code: 503,
+        message: format!("ChatGPT token refresh failed: HTTP 503; request_id={long_req_id}"),
+        retryable: true,
+        retry_after: None,
+    });
+    f.endpoint.release.add_permits(1);
+    let error = f.auth.access_token().await.err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!("ChatGPT token refresh failed: HTTP 503; request_id={long_req_id}")
+    );
 }
 
 #[tokio::test]

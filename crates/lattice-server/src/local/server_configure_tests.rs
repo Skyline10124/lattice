@@ -516,6 +516,7 @@ pub(super) async fn seed_draft(
     let directory = super::super::auth::directory(backend.home.as_deref()).unwrap();
     let agent_name = AgentName::parse("local-test").unwrap();
     let loaded = crate::profile::load_for_turn(&agent_name, &root, &directory).unwrap();
+    let auth = lattice_llm::auth::AuthStore::new(directory.clone());
     let (settings, _) = crate::configure::resolve_settings(
         crate::configure::SettingsBase::Agent(crate::configure::LoadedAgent {
             profile: crate::profile::TurnProfile::from_loaded(&loaded),
@@ -523,6 +524,7 @@ pub(super) async fn seed_draft(
         }),
         None,
         None,
+        Some(&auth),
         |target| lattice_llm::model_supported_efforts(&directory, target),
     )
     .unwrap();
@@ -1058,6 +1060,45 @@ async fn cleanup_drafts_keeps_session_accepted_between_scan_and_delete() {
         .await
         .expect("扫描后已接受轮次的会话不应被清理删除");
     assert_eq!(log.nodes.len(), 3, "扫描后已接受轮次的会话树节点应完整保留");
+
+    let _ = provider.finish().await;
+    finish(&backend, task).await;
+}
+
+#[tokio::test]
+async fn configure_rejection_redacts_known_secrets_with_quotes_and_backslashes() {
+    let (dir, backend, client, task) = backend().await;
+    let provider = tests::Provider::start().await;
+    super::super::tests::configure(dir.path(), &provider.endpoint);
+    let workspace = canonical_dir(dir.path());
+    let auth = lattice_llm::auth::AuthStore::new(dir.path().join(".lattice"));
+
+    for secret in ["alpha\"omega", r"alpha\omega", "alpha;omega"] {
+        auth.set("openai", secret).unwrap();
+        let model = ModelRef::parse(&format!("openai/example?password={secret}"))
+            .expect("测试模型引用应合法");
+        let err = client
+            .configure(ConfigureRequest {
+                session: ConfigureSession::New(new_session_id()),
+                workspace: workspace.clone(),
+                agent: Some(AgentName::parse("local-test").unwrap()),
+                model: Some(model),
+                effort: Some(Effort::High),
+            })
+            .await
+            .expect_err("不支持的档位应返回配置拒绝");
+        assert_eq!(err.kind, LocalErrorKind::BadRequest);
+        assert!(
+            err.message.contains("openai/example?password=[REDACTED]"),
+            "configure 拒绝必须单次带已知凭据完整遮蔽密钥（secret={secret:?}）：{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("alpha") && !err.message.contains("omega"),
+            "configure 拒绝不得残留密钥前后缀（secret={secret:?}）：{}",
+            err.message
+        );
+    }
 
     let _ = provider.finish().await;
     finish(&backend, task).await;
