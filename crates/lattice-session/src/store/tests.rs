@@ -20,6 +20,7 @@ mod conversation_history;
 mod encoding;
 mod invocations;
 mod opening;
+mod partial_text;
 mod projections;
 mod record_validation;
 mod reply_validation;
@@ -198,6 +199,7 @@ fn reply(k: ModelAttemptKey, count: usize) -> CompleteReply {
 
 fn stopped(k: ModelAttemptKey, cause: StopCause) -> AttemptStopped {
     AttemptStopped {
+        partial_text: None,
         usage_kind: lattice_conversation::UsageCompleteness::Partial,
         cost: None,
         key: k,

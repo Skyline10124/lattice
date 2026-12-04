@@ -122,6 +122,57 @@ impl Node {
             _ => None,
         }
     }
+    /// 模型读路径、写事务与全库 DFS 共用同一份步骤投影。
+    pub(super) fn path_record(
+        &self,
+        session: SessionId,
+        id: NodeId,
+    ) -> Result<Option<PathRecord<'_>>> {
+        let record = match self {
+            Self::Root => return Ok(None),
+            Self::Input { input, .. } => PathRecord::Input { id, input },
+            Self::ContextOp { op, .. } => PathRecord::Op { id, op },
+            Self::Step { attempts, .. } => {
+                if let Some(content) = self.step_content() {
+                    return Ok(Some(PathRecord::step_or_stopped(
+                        id,
+                        Some(content),
+                        std::iter::empty(),
+                    )));
+                }
+                let mut stopped = Vec::with_capacity(attempts.len());
+                for attempt in attempts {
+                    let (partial_text, cause) = match &attempt.progress {
+                        AttemptProgress::Sent => (None, StopCause::ProcessExit),
+                        AttemptProgress::Ended {
+                            end:
+                                AttemptEnd::Stopped {
+                                    cause,
+                                    partial_text,
+                                },
+                            ..
+                        } => (partial_text.as_deref(), cause.clone()),
+                        AttemptProgress::Ended {
+                            end: AttemptEnd::Completed { .. },
+                            ..
+                        } => {
+                            return Err(super::corrupt(
+                                "nodes",
+                                &format!("{session}/{}", id.0),
+                                "无完整回复的步骤不能包含已完成尝试",
+                            ));
+                        }
+                    };
+                    stopped.push(lattice_context::StoppedAttempt {
+                        partial_text,
+                        cause,
+                    });
+                }
+                PathRecord::step_or_stopped(id, None, stopped)
+            }
+        };
+        Ok(Some(record))
+    }
     /// Step 节点中所有安排过重试的尝试提示。
     pub fn retry_notices(&self) -> Result<Vec<RetryNotice>> {
         match self {
@@ -209,7 +260,7 @@ pub enum AttemptProgress {
         diagnostic: AttemptDiagnostic,
     },
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttemptEnd {
     Completed {
@@ -218,6 +269,8 @@ pub enum AttemptEnd {
     },
     Stopped {
         cause: StopCause,
+        #[serde(deserialize_with = "deserialize_partial_text")]
+        partial_text: Option<String>,
     },
 }
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,7 +411,7 @@ pub enum AcceptedTurn {
     Accepted(TurnDetail),
     Existing(TurnDetail),
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AttemptStopped {
     pub key: ModelAttemptKey,
     pub origin: AttemptOrigin,
@@ -366,6 +419,7 @@ pub struct AttemptStopped {
     pub usage_kind: lattice_conversation::UsageCompleteness,
     pub cost: Option<lattice_conversation::CostEstimate>,
     pub cause: StopCause,
+    pub partial_text: Option<String>,
     pub diagnostic: AttemptDiagnostic,
     pub retry_delay_ms: Option<u64>,
 }
@@ -575,6 +629,8 @@ pub enum AttemptEndDetail {
     Stopped {
         cause: StopCause,
         diagnostic: Option<String>,
+        #[serde(deserialize_with = "deserialize_partial_text")]
+        partial_text: Option<String>,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -683,6 +739,8 @@ pub enum MaterialSummary {
 }
 
 redacted_debug!(
+    AttemptEnd,
+    AttemptStopped,
     Node,
     ConversationEntry,
     Notice,
@@ -785,4 +843,18 @@ pub enum StoreError {
     },
     #[error("storage kernel: {0}")]
     Kernel(#[from] lattice_store::StoreError),
+}
+
+fn deserialize_partial_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let partial_text = Option::<String>::deserialize(deserializer)?;
+    if partial_text.as_ref().is_some_and(|text| {
+        text.is_empty() || text.len() > lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES
+    }) {
+        return Err(serde::de::Error::custom(
+            "停止尝试的部分正文必须非空且不超过字节上限",
+        ));
+    }
+    Ok(partial_text)
 }

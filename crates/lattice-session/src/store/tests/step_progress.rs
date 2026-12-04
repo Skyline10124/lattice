@@ -104,6 +104,7 @@ fn progress_conclusions_and_stop_precedence() {
         resolve_attempt(&attempt),
         (
             AttemptEnd::Stopped {
+                partial_text: None,
                 cause: StopCause::ProcessExit
             },
             AttemptDiagnostic::default()
@@ -111,6 +112,7 @@ fn progress_conclusions_and_stop_precedence() {
     );
     for end in [
         AttemptEnd::Stopped {
+            partial_text: None,
             cause: StopCause::Deadline,
         },
         AttemptEnd::Completed {

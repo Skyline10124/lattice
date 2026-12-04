@@ -794,3 +794,188 @@ fn v11_migration_reports_malformed_nodes_at_transform_stage() {
         assert_eq!(raw_records(&path), before, "转换失败保持旧记录原样");
     }
 }
+
+#[test]
+fn v12_migration_only_adds_stopped_partial_text() {
+    let untouched = BTreeMap::from([("保留".into(), json!({"原值":[1, "正文"]}))]);
+    let nodes = BTreeMap::from([
+        (vec![0], json!({"kind":"root"})),
+        (vec![1], json!({"kind":"input", "input":"原值"})),
+        (vec![2], json!({"kind":"context_op", "op":"原值"})),
+        (
+            vec![3],
+            json!({"kind":"step", "reply":"正文", "attempts":[
+                {"progress":{"progress":"sent"}},
+                {"progress":{"progress":"ended", "end":{"end":"stopped", "cause":{"cause":"deadline"}}}},
+                {"progress":{"progress":"ended", "end":{"end":"completed", "finish_reason":null}, "diagnostic":null}}
+            ]}),
+        ),
+    ]);
+    let mut expected = nodes.clone();
+    expected.get_mut(&vec![3]).unwrap()["attempts"][1]["progress"]["end"]["partial_text"] =
+        Value::Null;
+    let mut snapshot = JsonStoreSnapshot {
+        sessions: untouched.clone(),
+        session_settings: untouched.clone(),
+        nodes,
+        configs: untouched.clone(),
+        turn_index: untouched.clone(),
+        invocation_index: untouched.clone(),
+    };
+    let step = super::super::migrations::REGISTRY
+        .iter()
+        .find(|step| step.from == 12 && step.to == 13)
+        .expect("必须登记 v12 到 v13 转换");
+    let VersionTransition::Migrate(migrate) = step.transition else {
+        panic!("必须保留旧会话");
+    };
+    migrate(&mut snapshot).unwrap();
+    assert_eq!(snapshot.nodes, expected);
+    for table in [
+        snapshot.sessions,
+        snapshot.session_settings,
+        snapshot.configs,
+        snapshot.turn_index,
+        snapshot.invocation_index,
+    ] {
+        assert_eq!(table, untouched);
+    }
+}
+
+#[test]
+fn v12_migration_reports_malformed_nodes_at_transform_stage() {
+    let cases = [
+        (json!(false), "nodes 记录不是 JSON 对象"),
+        (json!({}), "nodes 记录的 kind 标签无效"),
+        (json!({"kind":"step"}), "step 节点缺少 attempts 数组"),
+        (
+            json!({"kind":"step", "attempts":false}),
+            "step 节点缺少 attempts 数组",
+        ),
+        (
+            json!({"kind":"step", "attempts":[false]}),
+            "step 尝试不是 JSON 对象",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{}]}),
+            "step 尝试缺少 progress 对象",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{}}]}),
+            "step 尝试的 progress 标签无效",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{"progress":"ended"}}]}),
+            "ended 尝试缺少 end 对象",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{"progress":"ended", "end":{}}}]}),
+            "ended 尝试的 end 标签无效",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{"progress":"ended", "end":{"end":"stopped", "cause":{"cause":"cancelled"}, "partial_text":null}}}]}),
+            "v12 stopped 尝试包含未知字段",
+        ),
+    ];
+    let cases = cases.into_iter().chain([(
+        json!({"kind":"step", "attempts":[{"progress":{"progress":"ended", "end":{"end":"stopped"}}}]}),
+        "v12 stopped 尝试缺少 cause 字段",
+    )]);
+    for (wire, expected_detail) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-format/v12.redb"),
+            &path,
+        )
+        .unwrap();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(NODES).unwrap();
+                let mut bytes = 12_u32.to_be_bytes().to_vec();
+                bytes.extend(canonical(&wire).unwrap());
+                table
+                    .insert(node_key(sid(1), NodeId(2)).as_slice(), bytes.as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let before = raw_records(&path);
+        let Err(UpgradeError::BeforeCommit {
+            stage,
+            failed_version,
+            detail,
+            ..
+        }) = upgrade_store(&layout)
+        else {
+            panic!("损坏的旧节点必须在转换阶段拒绝");
+        };
+        assert_eq!(stage, UpgradeFailureStage::Transform);
+        assert_eq!(failed_version, 13);
+        assert_eq!(detail, expected_detail);
+        assert_eq!(raw_records(&path), before, "转换失败保持旧记录原样");
+        assert_eq!(
+            raw_records(&backup(&layout, 12)),
+            before,
+            "转换失败保留原版本副本"
+        );
+    }
+}
+
+#[test]
+fn stopped_attempts_survive_real_v11_and_v12_upgrades() {
+    for version in [11_u32, 12] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/store-format/v{version}.redb")),
+            &path,
+        )
+        .unwrap();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut nodes = tx.open_table(NODES).unwrap();
+                let key = node_key(sid(1), NodeId(6));
+                let mut node: Value = serde_json::from_slice(
+                    &nodes.get(key.as_slice()).unwrap().unwrap().value()[4..],
+                )
+                .unwrap();
+                node["reply"] = Value::Null;
+                node["progress"] = json!({"progress":"closed", "end":{"end":"stop", "cause":{"cause":"cancelled"}}});
+                node["attempts"][0]["progress"]["end"] =
+                    json!({"end":"stopped", "cause":{"cause":"cancelled"}});
+                let mut bytes = version.to_be_bytes().to_vec();
+                bytes.extend(canonical(&node).unwrap());
+                nodes.insert(key.as_slice(), bytes.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(
+            matches!(upgrade_store(&layout).unwrap(), UpgradeOutcome::Upgraded(report) if report.from_version == version && report.to_version == 13)
+        );
+        let db = SessionStore::open(&layout).unwrap();
+        let turn = db
+            .begin_read()
+            .unwrap()
+            .turn_detail(sid(1), tid(2))
+            .unwrap();
+        assert_eq!(turn.summary.outcome, PublicTurnOutcome::Cancelled);
+        assert_eq!(
+            turn.steps[0].attempts[0].end,
+            AttemptEndDetail::Stopped {
+                cause: StopCause::Cancelled,
+                diagnostic: None,
+                partial_text: None
+            }
+        );
+    }
+}

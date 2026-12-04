@@ -86,6 +86,7 @@ pub fn resolve_attempt(attempt: &AttemptRecord) -> (AttemptEnd, AttemptDiagnosti
     match &attempt.progress {
         AttemptProgress::Sent => (
             AttemptEnd::Stopped {
+                partial_text: None,
                 cause: StopCause::ProcessExit,
             },
             AttemptDiagnostic::default(),

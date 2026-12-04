@@ -96,7 +96,77 @@ impl UsageAttempt {
 
 #[derive(serde::Deserialize)]
 struct LogAttempt {
+    #[serde(deserialize_with = "deserialize_log_attempt_progress")]
     progress: AttemptProgress,
+}
+
+#[derive(serde::Deserialize)]
+struct LogAttemptProgress {
+    progress: AttemptStateKind,
+    end: Option<LogAttemptEnd>,
+    diagnostic: Option<LogAttemptDiagnostic>,
+}
+
+#[derive(serde::Deserialize)]
+struct LogAttemptEnd {
+    end: LogAttemptEndKind,
+    cause: Option<StopCause>,
+    #[serde(default, deserialize_with = "deserialize_present_finish_reason")]
+    finish_reason: Option<Option<lattice_conversation::FinishReason>>,
+    #[serde(default, rename = "partial_text")]
+    _partial_text: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LogAttemptEndKind {
+    Completed,
+    Stopped,
+}
+
+#[derive(serde::Deserialize)]
+struct LogAttemptDiagnostic {
+    provider_error: Option<String>,
+}
+
+fn deserialize_present_finish_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<lattice_conversation::FinishReason>>, D::Error> {
+    use serde::Deserialize;
+    Option::deserialize(deserializer).map(Some)
+}
+
+// 先按扁平结构跳过部分正文，再构造结局推导需要的最小进度。
+fn deserialize_log_attempt_progress<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<AttemptProgress, D::Error> {
+    use serde::{Deserialize, de::Error};
+    let value = LogAttemptProgress::deserialize(deserializer)?;
+    match (value.progress, value.end, value.diagnostic) {
+        (AttemptStateKind::Sent, None, None) => Ok(AttemptProgress::Sent),
+        (AttemptStateKind::Ended, Some(end), Some(diagnostic)) => {
+            let end = match (end.end, end.cause, end.finish_reason) {
+                (LogAttemptEndKind::Completed, None, Some(finish_reason)) => {
+                    AttemptEnd::Completed { finish_reason }
+                }
+                (LogAttemptEndKind::Stopped, Some(cause), None) if cause.is_attempt_cause() => {
+                    AttemptEnd::Stopped {
+                        cause,
+                        partial_text: None,
+                    }
+                }
+                _ => return Err(D::Error::custom("尝试结论标签与字段不一致")),
+            };
+            Ok(AttemptProgress::Ended {
+                end,
+                diagnostic: AttemptDiagnostic {
+                    provider_error: diagnostic.provider_error,
+                    invalid_batch: None,
+                },
+            })
+        }
+        _ => Err(D::Error::custom("尝试进度标签与结论或诊断不一致")),
+    }
 }
 
 // 扁平投影供 `log()` 使用：跳过 input、op、reply、slots 与 turn_start.config_digest。
@@ -290,7 +360,11 @@ fn attempt(
             step: address,
             finish_reason,
         },
-        AttemptEnd::Stopped { cause } => AttemptEndDetail::Stopped {
+        AttemptEnd::Stopped {
+            cause,
+            partial_text,
+        } => AttemptEndDetail::Stopped {
+            partial_text,
             cause,
             diagnostic: diagnostic.provider_error,
         },
@@ -505,25 +579,8 @@ pub(super) fn resolve_path_with_loader(
 
     let mut records = Vec::with_capacity(chain.len() + pending.len());
     for (id, node) in &chain {
-        match node {
-            Node::Root => {
-                return Err(corrupt(
-                    "nodes",
-                    &format!("{session}/{}", id.0),
-                    "nonzero root",
-                ));
-            }
-            Node::Input { input, .. } => {
-                records.push(PathRecord::Input { id: *id, input });
-            }
-            Node::ContextOp { op, .. } => {
-                records.push(PathRecord::Op { id: *id, op });
-            }
-            Node::Step { .. } => {
-                if let Some(content) = node.step_content() {
-                    records.push(PathRecord::Step { id: *id, content });
-                }
-            }
+        if let Some(record) = node.path_record(session, *id)? {
+            records.push(record);
         }
     }
     if !pending.is_empty() {

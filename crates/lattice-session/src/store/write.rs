@@ -808,6 +808,13 @@ impl SessionStore {
         input: AttemptStopped,
         now: Timestamp,
     ) -> Result<AttemptStopResult> {
+        let partial_text = input.partial_text.filter(|text| !text.is_empty());
+        if partial_text
+            .as_ref()
+            .is_some_and(|text| text.len() > lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES)
+        {
+            return Err(invalid("partial_text", "停止尝试的部分正文超过字节上限"));
+        }
         validate::diagnostic(&input.cause, &input.diagnostic)?;
         let retryable_cause = matches!(input.cause, StopCause::ProviderError { retryable: true });
         if !retryable_cause && input.retry_delay_ms.is_some() {
@@ -843,6 +850,7 @@ impl SessionStore {
             last.usage_kind = input.usage_kind;
             last.progress = AttemptProgress::Ended {
                 end: AttemptEnd::Stopped {
+                    partial_text,
                     cause: input.cause.clone(),
                 },
                 diagnostic: input.diagnostic,
