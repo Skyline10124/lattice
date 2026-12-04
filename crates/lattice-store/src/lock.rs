@@ -731,6 +731,7 @@ mod tests {
     const CHILD_LOCK_A_ENV: &str = "LATTICE_TEST_LOCK_A";
     const CHILD_LOCK_B_ENV: &str = "LATTICE_TEST_LOCK_B";
     const CHILD_EVENTS_FIFO_ENV: &str = "LATTICE_TEST_EVENTS_FIFO";
+    const CHILD_STARTUP_DELAY_MS_ENV: &str = "LATTICE_TEST_CHILD_STARTUP_DELAY_MS";
 
     struct ExternalLocker {
         _ipc_dir: tempfile::TempDir,
@@ -742,6 +743,14 @@ mod tests {
 
     impl ExternalLocker {
         fn spawn(lock_a: &Path, lock_b: &Path) -> Self {
+            Self::spawn_with_startup_delay(lock_a, lock_b, None)
+        }
+
+        fn spawn_with_startup_delay(
+            lock_a: &Path,
+            lock_b: &Path,
+            startup_delay: Option<std::time::Duration>,
+        ) -> Self {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
             use std::os::unix::fs::OpenOptionsExt;
@@ -768,7 +777,8 @@ mod tests {
                 .expect("父进程打开握手命名管道读端失败");
 
             let exe = std::env::current_exe().expect("获取当前测试二进制路径失败");
-            let mut child = Command::new(exe)
+            let mut command = Command::new(exe);
+            command
                 .arg("--exact")
                 .arg("lock::tests::external_flock_child_helper")
                 .arg("--ignored")
@@ -778,9 +788,11 @@ mod tests {
                 .env(CHILD_EVENTS_FIFO_ENV, &fifo_path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .expect("拉起跨进程持锁辅助子进程失败");
+                .stderr(Stdio::inherit());
+            if let Some(delay) = startup_delay {
+                command.env(CHILD_STARTUP_DELAY_MS_ENV, delay.as_millis().to_string());
+            }
+            let mut child = command.spawn().expect("拉起跨进程持锁辅助子进程失败");
             let stdin = child.stdin.take().expect("子进程标准输入管道缺失");
             let mut locker = Self {
                 _ipc_dir: ipc_dir,
@@ -860,15 +872,24 @@ mod tests {
                     panic!("轮询子进程同步事件管道失败：{err}");
                 }
 
-                let eof = self
-                    .drain_available_events()
-                    .expect("读取子进程同步事件管道失败");
-                if self.event_buf.contains(&b'\n') {
-                    continue;
+                if rc > 0 {
+                    let eof = self
+                        .drain_available_events()
+                        .expect("读取子进程同步事件管道失败");
+                    if self.event_buf.contains(&b'\n') {
+                        continue;
+                    }
+                    // Linux FIFO 在首个写端打开前不会置位 POLLHUP（此时 poll 返回 0）；
+                    // 仅当写端曾经打开又全部关闭时才会观测到 POLLHUP 且 read 返回 0。
+                    if eof && (pfd.revents & libc::POLLHUP != 0) {
+                        if let Some(status) = self.child.try_wait().expect("查询子进程状态失败")
+                        {
+                            panic!("子进程在发送同步事件 `{expected}` 前提前退出：{status:?}");
+                        }
+                        panic!("子进程在发送同步事件 `{expected}` 前关闭了事件管道");
+                    }
                 }
-                if eof {
-                    panic!("子进程在发送同步事件 `{expected}` 前关闭了事件管道");
-                }
+
                 if let Some(status) = self.child.try_wait().expect("查询子进程状态失败") {
                     let _ = self.drain_available_events();
                     if self.event_buf.contains(&b'\n') {
@@ -925,6 +946,13 @@ mod tests {
         };
         let lock_a = PathBuf::from(lock_a);
         let lock_b = std::env::var_os(CHILD_LOCK_B_ENV).map(PathBuf::from);
+        if let Some(delay_ms) = std::env::var_os(CHILD_STARTUP_DELAY_MS_ENV) {
+            let ms: u64 = delay_ms
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .expect("子进程启动延迟毫秒数格式无效");
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         let mut events = OpenOptions::new()
             .write(true)
             .open(events_fifo)
@@ -1293,6 +1321,33 @@ mod tests {
     #[test]
     fn cross_process_strict_queued_handoff_wait_does_not_block_other_paths() {
         run_cross_process_isolation_case(CrossProcessBlockingCase::StrictQueuedHandoff);
+    }
+
+    #[test]
+    fn external_locker_waits_past_poll_slice_before_writer_opens_fifo() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock_a = dir.path().join("delayed-a.lock");
+        let lock_b = dir.path().join("delayed-b.lock");
+
+        // 延迟 200 ms 再打开 FIFO 写端（跨越多个 50 ms poll 切片），验证不会误判为提前退出。
+        let mut external = ExternalLocker::spawn_with_startup_delay(
+            &lock_a,
+            &lock_b,
+            Some(Duration::from_millis(200)),
+        );
+        let err = acquire_flock(&lock_a, LockMode::Exclusive, Blocking::NonBlocking)
+            .expect_err("子进程持有锁 A 期间，非阻塞获取应返回 Busy");
+        assert!(
+            matches!(err, StoreError::Busy { .. }),
+            "预期 StoreError::Busy，实际：{err}"
+        );
+        external.release_and_wait();
+
+        let guard = acquire_flock(&lock_a, LockMode::Exclusive, Blocking::NonBlocking)
+            .expect("子进程释放锁 A 后应可立即非阻塞获锁");
+        drop(guard);
     }
 
     #[test]
