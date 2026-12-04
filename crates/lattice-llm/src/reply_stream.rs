@@ -334,6 +334,7 @@ mod tests {
                     outcome:
                         ReplyOutcome::Interrupted {
                             reason: ReplyStop::Stream(StreamStop::Provider(failure)),
+                            ..
                         },
                     report,
                 },
@@ -410,7 +411,7 @@ mod tests {
                 if finish.is_some() {
                     assert!(matches!(outcome, ReplyOutcome::Complete { .. }), "{name}: {outcome:?}");
                 } else {
-                    assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::UnexpectedEof) }), "{name}: {outcome:?}");
+                    assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::UnexpectedEof) , .. }), "{name}: {outcome:?}");
                     assert_eq!(report.usage_kind, lattice_conversation::UsageCompleteness::Partial, "{name}");
                 }
                 let usage = serde_json::to_value(report.usage.unwrap()).unwrap();
@@ -497,6 +498,15 @@ mod tests {
                 ProtocolEvent::Usage(first),
                 ProtocolEvent::Usage(last),
                 ProtocolEvent::Part(PartDelta::Begin {
+                    index: 0,
+                    kind: PartKind::Text,
+                }),
+                ProtocolEvent::Part(PartDelta::Text {
+                    index: 0,
+                    delta: "正文".into(),
+                }),
+                ProtocolEvent::Part(PartDelta::End { index: 0 }),
+                ProtocolEvent::Part(PartDelta::Begin {
                     index: 9,
                     kind: PartKind::ToolCall,
                 }),
@@ -520,7 +530,8 @@ mod tests {
             );
             assert!(matches!(
                 outcome,
-                ReplyOutcome::Rejected { .. } | ReplyOutcome::Interrupted { .. }
+                ReplyOutcome::Rejected { partial_text, .. } | ReplyOutcome::Interrupted { partial_text, .. }
+                    if partial_text.as_deref() == Some("正文")
             ));
         }
     }
@@ -551,7 +562,8 @@ mod tests {
                 LlmEvent::Delta(LiveDelta::Text("partial".into())),
                 LlmEvent::Finished {
                     outcome: ReplyOutcome::Interrupted {
-                        reason: ReplyStop::Stream(StreamStop::UnexpectedEof)
+                        reason: ReplyStop::Stream(StreamStop::UnexpectedEof),
+                        partial_text: Some("partial".into())
                     },
                     report: AttemptReport::default()
                 }
@@ -636,7 +648,7 @@ mod tests {
                     .unwrap()
             };
             assert!(matches!(event, Some(LlmEvent::Finished {
-                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(actual) }, report
+                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(actual) , .. }, report
             }) if actual == stop && report.usage.unwrap().context_tokens() == Some(3)));
             assert!(
                 output.next().await.is_none(),
@@ -663,7 +675,8 @@ mod tests {
                     reason: ReplyStop::Stream(StreamStop::Provider(ProviderFailure {
                         retryable: true,
                         ..
-                    }))
+                    })),
+                    ..
                 },
                 ..
             }

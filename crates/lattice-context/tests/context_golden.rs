@@ -3611,3 +3611,456 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         "第 8 条 ReplaceImage 失败后前 7 步修改必须原子零污染回滚"
     );
 }
+
+fn stopped_record(
+    id: u64,
+    attempts: Vec<(Option<&str>, lattice_context::StopCause)>,
+) -> PathRecord<'_> {
+    PathRecord::step_or_stopped(
+        NodeId(id),
+        None,
+        attempts
+            .into_iter()
+            .map(|(partial_text, cause)| lattice_context::StoppedAttempt {
+                partial_text,
+                cause,
+            }),
+    )
+}
+
+fn projected_step_text(context: &lattice_context::EffectiveContext) -> String {
+    let items = context.project();
+    let [ConversationItem::Step(step)] = items.as_slice() else {
+        panic!("预期单条助手步骤")
+    };
+    assert_eq!(step.assistant.role, MessageRole::Assistant);
+    assert_eq!(step.assistant.provider_origin, None);
+    assert_eq!(step.assistant.parts.len(), 1);
+    assert_eq!(step.assistant.parts[0].replay_state, None);
+    assert!(step.results.is_empty());
+    step.assistant.plain_text().unwrap()
+}
+
+#[test]
+fn stopped_step_selection_empty_skipping_and_entrance_validation() {
+    use lattice_context::{StopCause, StoppedAttempt};
+    let full = step_with_parts(None, vec![text_part("完整回复")], vec![]);
+    let record = PathRecord::step_or_stopped(
+        NodeId(1),
+        Some(full.clone()),
+        [StoppedAttempt {
+            partial_text: Some("失败残片"),
+            cause: StopCause::Cancelled,
+        }],
+    );
+    assert_eq!(
+        record,
+        PathRecord::Step {
+            id: NodeId(1),
+            content: full
+        }
+    );
+    assert_eq!(
+        projected_step_text(&resolve(&[record]).unwrap()),
+        "完整回复"
+    );
+    for attempts in [
+        vec![],
+        vec![(None, StopCause::Cancelled)],
+        vec![(Some(""), StopCause::Deadline)],
+        vec![
+            (None, StopCause::ProcessExit),
+            (Some(""), StopCause::Cancelled),
+        ],
+    ] {
+        let record = stopped_record(1, attempts);
+        let context = resolve(&[record.clone()]).unwrap();
+        assert!(context.project().is_empty());
+        assert!(context.inspect().entries.is_empty());
+        let mut cursor = ContextCursor::new();
+        let undo = cursor.advance(record.clone()).unwrap();
+        assert!(!cursor.has_projected_items());
+        assert_eq!(
+            cursor.advance(record.clone()).unwrap_err(),
+            ContextError::DuplicateNodeId { node: NodeId(1) }
+        );
+        cursor.rollback(undo);
+        assert_eq!(cursor.clone().into_effective(), resolve(&[]).unwrap());
+        cursor.advance(record.clone()).unwrap();
+        assert_eq!(
+            resolve(&[record.clone(), record]),
+            Err(ContextError::DuplicateNodeId { node: NodeId(1) })
+        );
+    }
+    let first = (
+        Some("断流前正文"),
+        StopCause::ProviderError { retryable: true },
+    );
+    let retained = resolve(&[stopped_record(
+        1,
+        vec![
+            first.clone(),
+            (None, StopCause::ProviderError { retryable: false }),
+            (Some(""), StopCause::ProcessExit),
+        ],
+    )])
+    .unwrap();
+    assert!(
+        projected_step_text(&retained)
+            .starts_with("断流前正文\n<lattice-interrupted cause=\"provider_error\">")
+    );
+    let latest = resolve(&[stopped_record(
+        1,
+        vec![first, (Some("最后正文"), StopCause::Cancelled)],
+    )])
+    .unwrap();
+    assert!(
+        projected_step_text(&latest)
+            .starts_with("最后正文\n<lattice-interrupted cause=\"cancelled\">")
+    );
+    assert!(!projected_step_text(&latest).contains("断流前正文"));
+    assert_eq!(
+        latest.inspect().entries,
+        vec![EffectiveEntrySummary::Step {
+            node: NodeId(1),
+            text_bytes: "最后正文".len(),
+            reasoning_bytes: 0,
+            tool_call_count: 0,
+            tool_result_bytes: 0
+        }]
+    );
+    assert_eq!(latest.inspect().total_text_bytes, "最后正文".len());
+    let exact = "é".repeat(lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES / 2);
+    assert!(
+        resolve(&[stopped_record(
+            1,
+            vec![(Some(&exact), StopCause::OutputLimit)]
+        )])
+        .is_ok()
+    );
+    let oversized = format!("{exact}!");
+    for (text, cause) in [
+        (None, StopCause::ModelStepLimit),
+        (
+            Some(""),
+            StopCause::InvocationIndeterminate {
+                invocation_id: inv(INV_1),
+            },
+        ),
+        (Some(oversized.as_str()), StopCause::OutputLimit),
+    ] {
+        let record = stopped_record(
+            1,
+            vec![(text, cause), (Some("最后合法正文"), StopCause::Cancelled)],
+        );
+        assert!(matches!(
+            resolve(&[record.clone()]),
+            Err(ContextError::InvalidStep {
+                node: NodeId(1),
+                ..
+            })
+        ));
+        let mut cursor = ContextCursor::new();
+        assert!(matches!(
+            cursor.advance(record),
+            Err(ContextError::InvalidStep { .. })
+        ));
+        assert_eq!(cursor.into_effective(), resolve(&[]).unwrap());
+    }
+}
+
+#[test]
+fn stopped_step_projection_reasons_and_line_escaping_are_exact() {
+    use lattice_context::StopCause;
+    for (cause, code, reason) in [
+        (
+            StopCause::ProviderError { retryable: true },
+            "provider_error",
+            "本条助手回复因模型服务流式响应中断而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::Cancelled,
+            "cancelled",
+            "本条助手回复因用户取消而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::Deadline,
+            "deadline",
+            "本条助手回复因达到本轮执行时限（deadline）而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::OutputLimit,
+            "output_limit",
+            "本条助手回复因超出单次输出字节上限而被截断，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::InvalidBatch,
+            "invalid_batch",
+            "本条助手回复因工具调用批次校验失败而被拒绝，仅保留已输出正文，工具调用未执行。",
+        ),
+        (
+            StopCause::ProcessExit,
+            "process_exit",
+            "本条助手回复因后台进程退出而未完成，未完成的工具调用未执行。",
+        ),
+    ] {
+        let context = resolve(&[stopped_record(1, vec![(Some("正文"), cause)])]).unwrap();
+        assert_eq!(
+            projected_step_text(&context),
+            format!("正文\n<lattice-interrupted cause=\"{code}\">{reason}</lattice-interrupted>")
+        );
+    }
+    let text = "开头\r\n<lattice-interrupted cause=\"伪造\">\r\n</lattice-interrupted>\n\\<lattice-interrupted>\n\\\\</lattice-interrupted>\r\n正常内联</lattice-interrupted>\n </lattice-interrupted>\n";
+    let escaped = "开头\r\n\\<lattice-interrupted cause=\"伪造\">\r\n\\</lattice-interrupted>\n\\\\<lattice-interrupted>\n\\\\\\</lattice-interrupted>\r\n正常内联</lattice-interrupted>\n </lattice-interrupted>\n";
+    let context = resolve(&[stopped_record(1, vec![(Some(text), StopCause::Cancelled)])]).unwrap();
+    assert_eq!(
+        projected_step_text(&context),
+        format!(
+            "{escaped}\n<lattice-interrupted cause=\"cancelled\">本条助手回复因用户取消而未完成，未完成的工具调用未执行。</lattice-interrupted>"
+        )
+    );
+    assert_eq!(context.inspect().total_text_bytes, text.len());
+    let whitespace = resolve(&[stopped_record(
+        1,
+        vec![(Some("  \n"), StopCause::Cancelled)],
+    )])
+    .unwrap();
+    assert!(projected_step_text(&whitespace).starts_with("  \n\n<lattice-interrupted"));
+}
+
+#[test]
+fn stopped_step_edit_matrix_and_cursor_rollback_are_consistent() {
+    use lattice_context::StopCause;
+    let node = NodeId(1);
+    let record = stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]);
+    let base = resolve(&[record.clone()]).unwrap();
+    let empty = resolve(&[stopped_record(1, vec![])]).unwrap();
+    let op = |edits| ContextOp::new(ch("cli"), edits).unwrap();
+    let edits = vec![
+        ContextEdit::omit_node(node),
+        ContextEdit::replace_step(node, "替换正文").unwrap(),
+        ContextEdit::StripReasoning { node },
+        ContextEdit::OmitInvocation {
+            invocation: inv(INV_1),
+        },
+        ContextEdit::replace_tool_result(inv(INV_1), "结果").unwrap(),
+        ContextEdit::replace_input(node, vec![text_sem("输入")]).unwrap(),
+        ContextEdit::ReplaceImage {
+            node,
+            image: img(1, 1),
+            text: None,
+        },
+    ];
+    for (index, edit) in edits.iter().enumerate() {
+        let operation = op(vec![edit.clone()]);
+        let expected_error = match index {
+            0..=2 => None,
+            3..=4 => Some(ContextError::UnknownInvocation {
+                invocation: inv(INV_1),
+            }),
+            _ => Some(ContextError::NodeKindMismatch {
+                node,
+                actual: PathNodeKind::Step,
+            }),
+        };
+        assert_eq!(
+            base.validate_op(&operation),
+            expected_error.clone().map_or(Ok(()), Err)
+        );
+        let mut cursor = ContextCursor::new();
+        let root_undo = cursor.advance(record.clone()).unwrap();
+        let result = cursor.advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &operation,
+        });
+        if let Some(error) = expected_error {
+            assert_eq!(result.unwrap_err(), error);
+        } else {
+            let undo = result.unwrap();
+            let effective = cursor.clone().into_effective();
+            assert_eq!(
+                effective,
+                resolve(&[
+                    record.clone(),
+                    PathRecord::Op {
+                        id: NodeId(2),
+                        op: &operation
+                    }
+                ])
+                .unwrap()
+            );
+            assert_eq!(
+                effective.inspect().operated_nodes,
+                vec![OperatedNode {
+                    node,
+                    status: if index == 0 {
+                        NodeStatus::Omitted
+                    } else {
+                        NodeStatus::Modified
+                    }
+                }]
+            );
+            match index {
+                0 => assert!(!cursor.has_projected_items()),
+                1 => assert_eq!(projected_step_text(&effective), "替换正文"),
+                2 => assert_eq!(effective.project(), base.project()),
+                _ => unreachable!(),
+            }
+            for (next_index, next) in edits.iter().enumerate() {
+                let expected = match (index, next_index) {
+                    (_, 3 | 4) => Err(ContextError::UnknownInvocation {
+                        invocation: inv(INV_1),
+                    }),
+                    (_, 5 | 6) => Err(ContextError::NodeKindMismatch {
+                        node,
+                        actual: PathNodeKind::Step,
+                    }),
+                    (0, _) => Err(ContextError::NodeAlreadyOmitted { node }),
+                    (1, 2) => Err(ContextError::StepAlreadyReplaced { node }),
+                    _ => Ok(()),
+                };
+                let follow_up = op(vec![next.clone()]);
+                assert_eq!(effective.validate_op(&follow_up), expected);
+                let follow_up_result = cursor.advance(PathRecord::Op {
+                    id: NodeId(3),
+                    op: &follow_up,
+                });
+                match expected {
+                    Ok(()) => cursor.rollback(follow_up_result.unwrap()),
+                    Err(error) => assert_eq!(follow_up_result.unwrap_err(), error),
+                }
+                assert_eq!(cursor.clone().into_effective(), effective);
+            }
+            cursor.rollback(undo);
+        }
+        assert_eq!(cursor.clone().into_effective(), base);
+        cursor.rollback(root_undo);
+        assert_eq!(cursor.into_effective(), resolve(&[]).unwrap());
+        let expected = if matches!(index, 3 | 4) {
+            ContextError::UnknownInvocation {
+                invocation: inv(INV_1),
+            }
+        } else {
+            ContextError::UnknownNode { node }
+        };
+        assert_eq!(empty.validate_op(&operation), Err(expected));
+    }
+    for terminal in [edits[0].clone(), edits[1].clone(), edits[2].clone()] {
+        for cross_batch in [false, true] {
+            let mut cursor = ContextCursor::new();
+            cursor.advance(record.clone()).unwrap();
+            let strip = op(vec![edits[2].clone()]);
+            let strip_undo = if cross_batch {
+                Some(
+                    cursor
+                        .advance(PathRecord::Op {
+                            id: NodeId(2),
+                            op: &strip,
+                        })
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let before = cursor.clone().into_effective();
+            let batch = op(vec![edits[2].clone(), terminal.clone()]);
+            assert!(before.validate_op(&batch).is_ok());
+            let undo = cursor
+                .advance(PathRecord::Op {
+                    id: NodeId(3),
+                    op: &batch,
+                })
+                .unwrap();
+            assert_eq!(
+                cursor.has_projected_items(),
+                !cursor.clone().into_effective().project().is_empty()
+            );
+            cursor.rollback(undo);
+            assert_eq!(cursor.clone().into_effective(), before);
+            let failed = op(vec![edits[2].clone(), terminal.clone(), edits[3].clone()]);
+            assert!(before.validate_op(&failed).is_err());
+            assert!(
+                cursor
+                    .advance(PathRecord::Op {
+                        id: NodeId(3),
+                        op: &failed
+                    })
+                    .is_err()
+            );
+            assert_eq!(cursor.clone().into_effective(), before);
+            let retry = cursor
+                .advance(PathRecord::Op {
+                    id: NodeId(3),
+                    op: &strip,
+                })
+                .unwrap();
+            cursor.rollback(retry);
+            if let Some(undo) = strip_undo {
+                cursor.rollback(undo);
+            }
+            assert_eq!(cursor.into_effective(), base);
+        }
+    }
+}
+
+#[test]
+fn stopped_step_duplicates_cover_every_record_kind_and_forks_restore_seen_nodes() {
+    use lattice_context::StopCause;
+    let input = ContextInput::new(ch("cli"), vec![text_sem("前置输入")]).unwrap();
+    let operation = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_input(NodeId(9), vec![text_sem("替换输入")]).unwrap()],
+    )
+    .unwrap();
+    let records = [
+        PathRecord::Input {
+            id: NodeId(1),
+            input: &input,
+        },
+        PathRecord::Step {
+            id: NodeId(1),
+            content: step_with_parts(None, vec![text_part("完整回复")], vec![]),
+        },
+        stopped_record(1, vec![]),
+        stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]),
+        PathRecord::Op {
+            id: NodeId(1),
+            op: &operation,
+        },
+    ];
+    let prefix = PathRecord::Input {
+        id: NodeId(9),
+        input: &input,
+    };
+    for first in &records {
+        let mut cursor = ContextCursor::new();
+        cursor.advance(prefix.clone()).unwrap();
+        let baseline = cursor.clone().into_effective();
+        let undo = cursor.advance(first.clone()).unwrap();
+        let before = cursor.clone().into_effective();
+        for second in &records {
+            assert_eq!(
+                cursor.advance(second.clone()).unwrap_err(),
+                ContextError::DuplicateNodeId { node: NodeId(1) }
+            );
+            assert_eq!(cursor.clone().into_effective(), before);
+            assert_eq!(
+                resolve(&[prefix.clone(), first.clone(), second.clone()]),
+                Err(ContextError::DuplicateNodeId { node: NodeId(1) })
+            );
+        }
+        cursor.rollback(undo);
+        assert_eq!(cursor.clone().into_effective(), baseline);
+        for branch in &records {
+            let undo = cursor.advance(branch.clone()).unwrap();
+            let expected = resolve(&[prefix.clone(), branch.clone()]).unwrap();
+            assert_eq!(cursor.has_projected_items(), !expected.project().is_empty());
+            let actual = cursor.clone().into_effective();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.inspect(), expected.inspect());
+            assert_eq!(actual.project(), expected.project());
+            cursor.rollback(undo);
+            assert_eq!(cursor.clone().into_effective(), baseline);
+        }
+    }
+}

@@ -119,6 +119,7 @@ pub enum ModelStepAttempt {
     },
     Stopped {
         cause: ModelStopCause,
+        partial_text: Option<String>,
         usage: Option<lattice_conversation::TokenUsage>,
         usage_kind: lattice_conversation::UsageCompleteness,
         cost: Option<lattice_conversation::CostEstimate>,
@@ -226,6 +227,7 @@ impl ModelStepDriver {
             return Ok(stopped(
                 ReplyStop::Stream(reason),
                 None,
+                None,
                 lattice_conversation::UsageCompleteness::Partial,
                 None,
             ));
@@ -244,7 +246,7 @@ impl ModelStepDriver {
                     };
                 }
                 _ = tokio::time::sleep(CONTROL_POLL_INTERVAL), if request.deadline.is_some() || request.cancel.is_some() => {
-                    if let Some(reason) = control.stop() { return Ok(stopped(ReplyStop::Stream(reason), None, lattice_conversation::UsageCompleteness::Partial, None)); }
+                    if let Some(reason) = control.stop() { return Ok(stopped(ReplyStop::Stream(reason), None, None, lattice_conversation::UsageCompleteness::Partial, None)); }
                 }
             }
         };
@@ -295,8 +297,10 @@ impl ModelStepDriver {
                         },
                         ReplyOutcome::Rejected {
                             rejection: AttemptRejection::InvalidToolCall { validation },
+                            partial_text,
                         } => ModelStepAttempt::Stopped {
                             cause: ModelStopCause::InvalidBatch,
+                            partial_text,
                             usage: report.usage,
                             usage_kind: report.usage_kind,
                             cost: report.cost,
@@ -305,15 +309,23 @@ impl ModelStepDriver {
                                 invalid_batch: Some(validation),
                             },
                         },
-                        ReplyOutcome::Interrupted { reason } => {
-                            stopped(reason, report.usage, report.usage_kind, report.cost)
-                        }
+                        ReplyOutcome::Interrupted {
+                            reason,
+                            partial_text,
+                        } => stopped(
+                            reason,
+                            partial_text,
+                            report.usage,
+                            report.usage_kind,
+                            report.cost,
+                        ),
                     });
                 }
             }
         }
         Ok(stopped(
             ReplyStop::Stream(StreamStop::UnexpectedEof),
+            None,
             None,
             lattice_conversation::UsageCompleteness::Partial,
             None,
@@ -323,6 +335,7 @@ impl ModelStepDriver {
 
 fn stopped(
     reason: ReplyStop,
+    partial_text: Option<String>,
     usage: Option<lattice_conversation::TokenUsage>,
     usage_kind: lattice_conversation::UsageCompleteness,
     cost: Option<lattice_conversation::CostEstimate>,
@@ -348,6 +361,7 @@ fn stopped(
     };
     ModelStepAttempt::Stopped {
         cause,
+        partial_text,
         usage,
         usage_kind,
         cost,
@@ -694,6 +708,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_attempt_preserves_report_cost_usage_and_diagnostic() {
+        use lattice_conversation::{CostEstimate, TokenUsage, UsageCompleteness};
+        for rejected in [false, true] {
+            let usage = TokenUsage {
+                input: Some(7),
+                output: Some(3),
+                ..Default::default()
+            };
+            let cost = CostEstimate {
+                usd: 0.25,
+                exact: rejected,
+            };
+            let usage_kind = if rejected {
+                UsageCompleteness::Complete
+            } else {
+                UsageCompleteness::Partial
+            };
+            let outcome = if rejected {
+                ReplyOutcome::Rejected {
+                    rejection: AttemptRejection::InvalidToolCall {
+                        validation: lattice_conversation::ToolCallValidation::MalformedArguments {
+                            call_ordinal: 0,
+                        },
+                    },
+                    partial_text: Some("正文".into()),
+                }
+            } else {
+                ReplyOutcome::Interrupted {
+                    reason: ReplyStop::Stream(StreamStop::Provider(lattice_llm::ProviderFailure {
+                        message: "服务中断".into(),
+                        retryable: true,
+                    })),
+                    partial_text: Some("正文".into()),
+                }
+            };
+            let stream = Box::pin(futures::stream::iter([LlmEvent::Finished {
+                outcome,
+                report: lattice_llm::AttemptReport {
+                    usage: Some(usage),
+                    usage_kind,
+                    cost: Some(cost),
+                    finish_reason: None,
+                },
+            }]));
+            let attempt = driver(vec![])
+                .consume(stream, &request(), None)
+                .await
+                .unwrap();
+            let ModelStepAttempt::Stopped {
+                partial_text,
+                usage: actual_usage,
+                usage_kind: actual_kind,
+                cost: actual_cost,
+                cause,
+                diagnostic,
+            } = attempt
+            else {
+                panic!("预期停止尝试")
+            };
+            assert_eq!(partial_text.as_deref(), Some("正文"));
+            assert_eq!(actual_usage, Some(usage));
+            assert_eq!(actual_kind, usage_kind);
+            assert_eq!(actual_cost, Some(cost));
+            if rejected {
+                assert_eq!(cause, ModelStopCause::InvalidBatch);
+                assert!(diagnostic.invalid_batch.is_some());
+            } else {
+                assert_eq!(cause, ModelStopCause::ProviderError { retryable: true });
+                assert_eq!(diagnostic.provider_error.as_deref(), Some("服务中断"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stopped_requests_respect_cancellation_and_deadline() {
         enum Deadline {
             None,
@@ -777,12 +865,19 @@ mod tests {
                 );
             }
             assert!(
-                matches!(&result, ModelStepAttempt::Stopped { cause, .. } if cause == &expected_cause),
+                matches!(&result, ModelStepAttempt::Stopped { cause, partial_text: None, .. } if cause == &expected_cause),
                 "{name}: expected {expected_cause:?}"
             );
             if check_usage_none {
                 assert!(
-                    matches!(result, ModelStepAttempt::Stopped { usage: None, .. }),
+                    matches!(
+                        result,
+                        ModelStepAttempt::Stopped {
+                            usage: None,
+                            partial_text: None,
+                            ..
+                        }
+                    ),
                     "{name}: usage must be unknown"
                 );
             }

@@ -8,10 +8,10 @@ use std::fmt;
 use std::mem;
 
 use lattice_conversation::{
-    BoundToolCall, ImageRef, InvocationId, MessagePart, MessageRole, MessageSemantic,
-    NativeMessage, NodeId, ReplayOrigin, ResultPayload, StepContent, StoredToolResult,
-    SuccessContent, ToolError, ToolResultOutcome, canonical_json, tool_content_digest,
-    validate_image_placement,
+    BoundToolCall, ImageRef, InvocationId, MAX_ASSISTANT_CONTENT_BYTES, MessagePart, MessageRole,
+    MessageSemantic, NativeMessage, NodeId, ReplayOrigin, ResultPayload, StepContent, StopCause,
+    StoredToolResult, SuccessContent, ToolError, ToolResultOutcome, canonical_json,
+    tool_content_digest, validate_image_placement,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,6 +21,13 @@ use crate::inspect::NodeStatus;
 use crate::project::entry_is_projected;
 use crate::types::{ContextEdit, ContextInput, ContextOp};
 
+/// 单次已停止模型尝试供上下文归约读取的只读摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoppedAttempt<'a> {
+    pub partial_text: Option<&'a str>,
+    pub cause: StopCause,
+}
+
 /// 沿根到当前位置收集的单条路径记录。
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathRecord<'a> {
@@ -28,8 +35,30 @@ pub enum PathRecord<'a> {
     Input { id: NodeId, input: &'a ContextInput },
     /// 一条已有完整回复的 `Step` 节点。
     Step { id: NodeId, content: StepContent },
+    /// 无完整回复的停止步骤；只纳入最后一次非空正文。
+    StoppedStep {
+        id: NodeId,
+        attempts: Vec<StoppedAttempt<'a>>,
+    },
     /// 一次批量上下文操作节点。
     Op { id: NodeId, op: &'a ContextOp },
+}
+
+impl<'a> PathRecord<'a> {
+    /// 完整回复优先；存在完整回复时忽略先前失败尝试的残片。
+    pub fn step_or_stopped(
+        id: NodeId,
+        complete: Option<StepContent>,
+        stopped_attempts: impl IntoIterator<Item = StoppedAttempt<'a>>,
+    ) -> Self {
+        match complete {
+            Some(content) => Self::Step { id, content },
+            None => Self::StoppedStep {
+                id,
+                attempts: stopped_attempts.into_iter().collect(),
+            },
+        }
+    }
 }
 
 /// 路径节点类别，用于诊断目标类型错配。
@@ -110,6 +139,10 @@ pub(crate) enum StepState {
         content: StepContent,
         omitted_invocations: BTreeSet<InvocationId>,
     },
+    Partial {
+        text: String,
+        cause: StopCause,
+    },
     Replaced(StepContent),
     Omitted,
 }
@@ -130,6 +163,7 @@ pub(crate) struct PathEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ResolveState {
     pub(crate) entries: Vec<PathEntry>,
+    seen_nodes: BTreeSet<NodeId>,
     entry_index: BTreeMap<NodeId, usize>,
     node_kinds: BTreeMap<NodeId, PathNodeKind>,
     invocation_owner: BTreeMap<InvocationId, NodeId>,
@@ -159,6 +193,7 @@ struct EditUndo {
 
 #[derive(Debug)]
 enum EditUndoDetail {
+    StatusOnly,
     InputState(InputState),
     StepState(StepState),
     ToolResultPayload {
@@ -194,6 +229,9 @@ struct OpUndoRecorder<'a> {
 
 #[derive(Debug)]
 enum UndoKind {
+    SkippedStep {
+        id: NodeId,
+    },
     Input {
         id: NodeId,
     },
@@ -242,13 +280,22 @@ impl ContextCursor {
                     kind: UndoKind::Step { id, invocations },
                 })
             }
+            PathRecord::StoppedStep { id, attempts } => self.push_stopped_step(id, &attempts),
             PathRecord::Op { id, op } => self.advance_op(id, op),
         }
     }
 
     /// 按与 [`Self::advance`] 严格的 LIFO 顺序撤销单步推进，恢复到父节点状态。
     pub fn rollback(&mut self, undo: ContextUndo) {
+        let id = match &undo.kind {
+            UndoKind::Input { id }
+            | UndoKind::Step { id, .. }
+            | UndoKind::Op { id, .. }
+            | UndoKind::SkippedStep { id } => *id,
+        };
+        assert!(self.state.seen_nodes.remove(&id), "回滚节点必须已登记");
         match undo.kind {
+            UndoKind::SkippedStep { .. } => {}
             UndoKind::Input { id } => {
                 let popped = self
                     .state
@@ -319,6 +366,7 @@ impl ContextCursor {
         self.state.entries.push(entry);
         self.state.entry_index.insert(id, index);
         self.state.node_kinds.insert(id, PathNodeKind::Input);
+        self.state.seen_nodes.insert(id);
         Ok(())
     }
 
@@ -346,10 +394,49 @@ impl ContextCursor {
         self.state.entries.push(entry);
         self.state.entry_index.insert(id, index);
         self.state.node_kinds.insert(id, PathNodeKind::Step);
+        self.state.seen_nodes.insert(id);
         for &invocation in &invocations {
             self.state.invocation_owner.insert(invocation, id);
         }
         Ok(invocations)
+    }
+
+    fn push_stopped_step(
+        &mut self,
+        id: NodeId,
+        attempts: &[StoppedAttempt<'_>],
+    ) -> Result<ContextUndo, ContextError> {
+        ensure_unique_node(&self.state, id)?;
+        validate_stopped_step_entrance(id, attempts)?;
+        let selected = attempts.iter().rev().find_map(|attempt| {
+            let text = attempt.partial_text.filter(|text| !text.is_empty())?;
+            Some((text, attempt.cause.clone()))
+        });
+        self.state.seen_nodes.insert(id);
+        let Some((text, cause)) = selected else {
+            return Ok(ContextUndo {
+                kind: UndoKind::SkippedStep { id },
+            });
+        };
+        self.state.entry_index.insert(id, self.state.entries.len());
+        self.state.node_kinds.insert(id, PathNodeKind::Step);
+        self.state.entries.push(PathEntry {
+            node: id,
+            data: EntryData::Step {
+                state: StepState::Partial {
+                    text: text.to_owned(),
+                    cause,
+                },
+            },
+            status: None,
+        });
+        self.state.projected_count += 1;
+        Ok(ContextUndo {
+            kind: UndoKind::Step {
+                id,
+                invocations: Vec::new(),
+            },
+        })
     }
 
     fn advance_op(&mut self, id: NodeId, op: &ContextOp) -> Result<ContextUndo, ContextError> {
@@ -358,6 +445,7 @@ impl ContextCursor {
         // 若多编辑批中途失败，apply_op_reversible 逆序恢复全部字段级回滚项，确保零污染。
         let undos = apply_op_reversible(&mut self.state, op)?;
         self.state.node_kinds.insert(id, PathNodeKind::Op);
+        self.state.seen_nodes.insert(id);
         Ok(ContextUndo {
             kind: UndoKind::Op { id, undos },
         })
@@ -373,6 +461,9 @@ pub fn resolve(path: &[PathRecord<'_>]) -> Result<EffectiveContext, ContextError
             PathRecord::Step { id, content } => {
                 cursor.push_step(*id, content.clone())?;
             }
+            PathRecord::StoppedStep { id, attempts } => {
+                cursor.push_stopped_step(*id, attempts)?;
+            }
             PathRecord::Op { id, op } => {
                 ensure_unique_node(&cursor.state, *id)?;
                 // 普通归约遇错即丢弃局部状态，无需记录回滚项，直接复用同一 apply_edit 原地演进。
@@ -380,6 +471,7 @@ pub fn resolve(path: &[PathRecord<'_>]) -> Result<EffectiveContext, ContextError
                     apply_edit(&mut cursor.state, edit, None)?;
                 }
                 cursor.state.node_kinds.insert(*id, PathNodeKind::Op);
+                cursor.state.seen_nodes.insert(*id);
             }
         }
     }
@@ -398,8 +490,32 @@ impl EffectiveContext {
 }
 
 fn ensure_unique_node(state: &ResolveState, id: NodeId) -> Result<(), ContextError> {
-    if state.node_kinds.contains_key(&id) {
+    if state.seen_nodes.contains(&id) {
         return Err(ContextError::DuplicateNodeId { node: id });
+    }
+    Ok(())
+}
+
+fn validate_stopped_step_entrance(
+    node: NodeId,
+    attempts: &[StoppedAttempt<'_>],
+) -> Result<(), ContextError> {
+    for attempt in attempts {
+        if !attempt.cause.is_attempt_cause() {
+            return Err(ContextError::InvalidStep {
+                node,
+                reason: "停止尝试不能使用步骤级停止原因".to_owned(),
+            });
+        }
+        if attempt
+            .partial_text
+            .is_some_and(|text| text.len() > MAX_ASSISTANT_CONTENT_BYTES)
+        {
+            return Err(ContextError::InvalidStep {
+                node,
+                reason: format!("停止尝试正文超过 {MAX_ASSISTANT_CONTENT_BYTES} 字节上限"),
+            });
+        }
     }
     Ok(())
 }
@@ -564,6 +680,7 @@ fn restore_edit_undos(state: &mut ResolveState, undos: Vec<EditUndo>) {
         state.mutate_entry(undo.idx, |entry| {
             entry.status = undo.old_status;
             match undo.detail {
+                EditUndoDetail::StatusOnly => {}
                 EditUndoDetail::InputState(old) => {
                     let EntryData::Input { state, .. } = &mut entry.data else {
                         unreachable!("回滚 InputState 目标必须为 Input 条目");
@@ -876,6 +993,23 @@ fn apply_edit<T: EditTarget>(
                 });
             }
             let idx = target.entry_index(*node);
+            if matches!(
+                &target.entry(idx).data,
+                EntryData::Step {
+                    state: StepState::Partial { .. }
+                }
+            ) {
+                let old_status =
+                    target.mutate_entry(idx, |entry| entry.status.replace(NodeStatus::Modified));
+                if let Some(recorder) = recorder {
+                    recorder.undos.push(EditUndo {
+                        idx,
+                        old_status,
+                        detail: EditUndoDetail::StatusOnly,
+                    });
+                }
+                return Ok(());
+            }
             check_active_step(target.entry(idx), *node)?;
             let save_assistant = recorder
                 .as_mut()
@@ -1031,6 +1165,7 @@ fn check_active_step(
             content,
             omitted_invocations,
         } => Ok((content, omitted_invocations)),
+        StepState::Partial { .. } => unreachable!("部分正文不登记调用，剥离推理已单独处理"),
         StepState::Replaced(_) => Err(ContextError::StepAlreadyReplaced { node }),
         StepState::Omitted => Err(ContextError::NodeAlreadyOmitted { node }),
     }

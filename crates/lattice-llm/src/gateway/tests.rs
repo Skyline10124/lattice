@@ -649,21 +649,32 @@ async fn finished_cost_is_delivered_once_for_each_terminal_outcome() {
                 "cancel" => matches!(
                     outcome,
                     ReplyOutcome::Interrupted {
-                        reason: crate::ReplyStop::Stream(crate::StreamStop::Cancelled)
+                        reason: crate::ReplyStop::Stream(crate::StreamStop::Cancelled),
+                        ..
                     }
                 ),
                 "deadline" => matches!(
                     outcome,
                     ReplyOutcome::Interrupted {
-                        reason: crate::ReplyStop::Stream(crate::StreamStop::Deadline)
+                        reason: crate::ReplyStop::Stream(crate::StreamStop::Deadline),
+                        ..
                     }
                 ),
                 "error" => {
-                    matches!(outcome, ReplyOutcome::Interrupted { reason: crate::ReplyStop::Stream(crate::StreamStop::Provider(failure)) } if failure.retryable)
+                    matches!(outcome, ReplyOutcome::Interrupted { reason: crate::ReplyStop::Stream(crate::StreamStop::Provider(failure)) , .. } if failure.retryable)
                 }
                 _ => matches!(outcome, ReplyOutcome::Rejected { .. }),
             };
             assert!(correct, "{ending}: {outcome:?}");
+            if let ReplyOutcome::Interrupted { partial_text, .. }
+            | ReplyOutcome::Rejected { partial_text, .. } = outcome
+            {
+                assert_eq!(
+                    partial_text.as_deref(),
+                    Some("priced"),
+                    "停止结局保留已交付的正文"
+                );
+            }
             let interrupted = matches!(outcome, ReplyOutcome::Interrupted { .. });
             let cost = report.cost.unwrap();
             assert!((cost.usd - 0.0028).abs() < 1e-15, "{ending}");
@@ -819,7 +830,7 @@ async fn finished_cost_compares_chat_alias_zero_and_gemini_final_usage() {
             if complete {
                 assert!(matches!(outcome, ReplyOutcome::Complete { .. }), "{name}: {outcome:?}");
             } else {
-                assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: crate::ReplyStop::Stream(crate::StreamStop::UnexpectedEof) }), "{name}: {outcome:?}");
+                assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: crate::ReplyStop::Stream(crate::StreamStop::UnexpectedEof) , .. }), "{name}: {outcome:?}");
             }
             let usage = serde_json::to_value(report.usage.unwrap()).unwrap();
             assert_eq!(json!([usage["input"],usage["cache_read"],usage["cache_write"],usage["output"],usage["reasoning"]]), expected, "{name}");
@@ -3318,6 +3329,7 @@ async fn diagnostics_redact_all_current_credentials_before_bounding() {
         outcome:
             ReplyOutcome::Interrupted {
                 reason: crate::ReplyStop::Stream(crate::StreamStop::Provider(failure)),
+                ..
             },
         ..
     }) = events.last()
@@ -3362,7 +3374,8 @@ async fn stream_control_reaches_the_shared_reply_assembler() {
             LlmEvent::Started,
             LlmEvent::Finished {
                 outcome: ReplyOutcome::Interrupted {
-                    reason: crate::ReplyStop::Stream(crate::StreamStop::Cancelled)
+                    reason: crate::ReplyStop::Stream(crate::StreamStop::Cancelled),
+                    ..
                 },
                 ..
             }
