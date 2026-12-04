@@ -16,9 +16,9 @@ lattice-conversation = { workspace = true }
 lattice-ipc = { workspace = true }
 lattice-llm = { workspace = true }
 lattice-profile = { workspace = true }
+lattice-redact = { workspace = true }
 lattice-session = { workspace = true }
 lattice-store = { workspace = true }
-regex = { workspace = true }
 rustix = { workspace = true, features = ["fs", "net"] }
 # 崩溃屏障需要线程定向的 `raise(SIGSTOP)`，只随 `test-crash-barriers` 引入。
 libc = { workspace = true, optional = true }

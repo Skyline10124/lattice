@@ -41,17 +41,13 @@ impl Redaction {
     }
 
     fn apply(&self, error: LlmError) -> LlmError {
-        let mut values: Vec<_> = self.0.iter().map(|value| value.0.as_str()).collect();
-        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-        values.dedup();
+        let redactor = lattice_redact::Redactor::new(
+            self.0.iter().map(|value| value.0.as_str()),
+            lattice_redact::KnownSecretPolicy::AnyNonEmpty,
+            lattice_redact::ShapePolicy::Full,
+        );
         crate::client::redact_error_with(error, |message| {
-            let mut message = message.to_owned();
-            for value in values {
-                if !value.is_empty() {
-                    message = message.replace(value, "[REDACTED]");
-                }
-            }
-            crate::transport::bound_diagnostic(&message)
+            redactor.redact_diagnostic(message, crate::transport::MAX_DIAGNOSTIC_CHARS)
         })
     }
 }

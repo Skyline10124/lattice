@@ -16,7 +16,6 @@ mod configure;
 mod im_auth;
 mod local;
 mod profile;
-mod redact;
 mod root;
 mod session;
 mod stores;

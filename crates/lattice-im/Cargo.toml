@@ -10,6 +10,7 @@ description = "LATTICE 本地后台内置 IM 网关（Telegram 私聊文本与�
 async-trait = { workspace = true }
 chrono = { workspace = true }
 lattice-ipc = { workspace = true }
+lattice-redact = { workspace = true }
 lattice-server = { workspace = true }
 lattice-store = { workspace = true }
 net-guard = { workspace = true }

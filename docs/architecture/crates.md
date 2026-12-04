@@ -23,6 +23,7 @@ flowchart LR
     IM --> SERVER
     IM --> IPC
     IM --> STORE
+    IM --> REDACT["lattice-redact"]
     IM --> NET["net-guard"]
     TUI --> LOCAL
     LOCAL --> IPC
@@ -31,6 +32,7 @@ flowchart LR
     LOCAL --> CONV["lattice-conversation"]
     SERVER --> IPC
     SERVER --> STORE
+    SERVER --> REDACT
     SERVER --> LLM["lattice-llm"]
     SERVER --> PROFILE["lattice-profile"]
     SERVER --> AGENT["lattice-agent"]
@@ -38,6 +40,7 @@ flowchart LR
     SERVER --> CTX
     SERVER --> CONV
     LLM --> STORE
+    LLM --> REDACT
     LLM --> NET
     IPC --> SESSION
     IPC --> CTX
@@ -51,12 +54,13 @@ flowchart LR
 | [`lattice-ipc`](../../crates/lattice-ipc/src/lib.rs) | 本地 IPC 请求/响应/登录帧（`Request`、`Response`、`LoginAction`、`LoginResponse`，含 IM 凭据与重载消息；提交与上下文载荷含 `UserInputPart`、`TurnInputItem<I>`、`TurnRequest<I>`、`FeedRequest<I>`、`FeedReply`、`ContextImage<I>`、`ContextOpRequest<I>`、`ContextOpReply`、`TriggerRequest`、`InspectReply`，图片为标准 base64；携带用户输入或图片字节的类型均不派生明文 `Debug`）、版本无关控制停机帧（`ControlRequest`、`ControlStopStatus`、`ControlStopResponse`、`ControlStopExchange`、`IncomingRequest`、`FirstResponse` 与固定魔数 `LTCTRL\0\x01`）、纯 `rustix` 对端进程句柄 `PeerProcess`、扁平对话条目 `ConversationEntry`、带 `has_older: Option<bool>` 的 `SessionHead`、带 `has_more: bool` 的 `LocalHistory`、`LocalError` 与五类冲突/恢复诊断（含 `ConflictReason::PositionChanged`）、模型查询与模型/凭据展示类型（含带后台 `diagnostic` 字段的 `ProviderAuthStatus`）、IM 与后台组件状态类型（`ImMountResult`、`ImAuthSetReply`、`ImAuthRemoveReply`、`ImCredentialStatus`、`ImPlatformAuthStatus`、`ImAuthStatus`、`ComponentState`、`ComponentStatus`）、`AuthKey`、共用的非上线排空时长 `DrainTimeout`、`PROTOCOL_VERSION`（当前为 `71`）及 `wire_shape.json` 基线 | 16 MiB 单帧魔数校验、携带目标协议版本的版本无关控制停机帧收发与分片拼回（版本不兼容时写出双方协议号，并在持有连接期间经 `SO_PEERCRED` 附带对端进程号，并区分更旧/更新协议版本）、零载荷提交/投喂/上下文操作帧计长（`ipc::encoded_submit_len`、`ipc::encoded_feed_len`、`ipc::encoded_context_op_len`，输入分别为读取图片字节前的 `PlannedTurnRequest`、`PlannedFeedRequest`、`PlannedContextOpRequest`）、响应帧敏感缓冲清零、基于 `rustix` 的本进程有效 UID 读取、Unix socket 对端 UID/PID 核验与防 PID 复用的 `pidfd_open`/`poll(POLLIN)` 存活探测/`pidfd_send_signal` 句柄捕获、本地目录所有者与权限核验（`ipc::check_dir`）、`--drain-timeout` 时长解析（`parse_drain_timeout`）、SIWC 登录 provider 参数校验（`require_chatgpt`）及线上形状逐字节快照比对 | 根模块显式重导出的协议类型（含 `UserInputPart`、`TurnInputItem`、`TurnRequest`、`PlannedTurnRequest`、`FeedRequest`、`PlannedFeedRequest`、`FeedReply`、`ContextImage`、`ContextOpRequest`、`PlannedContextOpRequest`、`ContextOpReply`、`TriggerRequest`、`InspectReply`）、展示类型、`DrainTimeout`、`parse_drain_timeout`、`require_chatgpt` 与领域只读值类型（含 `lattice-context` 的 `Channel`、`ContextInput`、`ContextOp`、`ContextEdit`、`ContextInspection`、`EffectiveEntrySummary`、`OperatedNode`、`NodeStatus`、`PathNodeKind`、`ContextError`，以及图片与输入模态原语 `ImageMediaType`、`ImageRef`、`InputModality` 和用户侧图文上限常量 `MAX_IMAGE_BYTES`、`MAX_USER_IMAGES_PER_TURN`、`MAX_USER_IMAGE_TOTAL_BYTES`、`MAX_USER_TEXT_BYTES`；不再重导出物理存储类型 `Node`、`TurnStartMeta`、`AttemptProgress`、`SlotProgress`、`AttemptDiagnostic`；`auth`、`drain_timeout`、`models`、`types` 为私有模块，其他 crate 用不到的条目保持私有），以及唯一公开子模块 `ipc` 的帧读写（含 `current_protocol_version`、`format_incompatible_peer`、`read_incoming_request`、`write_control`、`exchange_control_stop`、`send_and_read_first_or_older`、`capture_peer_process`）、`encoded_submit_len`、`encoded_feed_len`、`encoded_context_op_len`、`MAX_FRAME`、目录权限与 UID/对端核验入口（`PROTOCOL_VERSION`、`MAGIC`、`CONTROL_MAGIC`、`magic_for_version` 与 `read` 仅在 `test` 或 `test-utils` 下导出） |
 | [`lattice-local`](../../crates/lattice-local/src/lib.rs) | 客户端句柄（`LocalClient`、`StatusProbe`、`StopOutcome`、`LocalWatch`、`LocalTurn`）、不可序列化的客户端结果（`DetachReport`、`ConfigureOutcome`）、登录客户端句柄与授权链接包装（`LocalAuthLogin`、`AuthLoginEvent`、`SensitiveLoginUrl`）、退场等待句柄 `Departure`（测试与 `test-utils` 导出）及观察空闲阈值 `STREAM_IDLE_TIMEOUT_SECS` | 客户端 Unix socket 寻址与连接已运行的本地后台（未运行时返回中文 `not_running` 错误，不自动拉起后台）、请求（含 `feed`、`context_op`、`trigger`、`inspect`、`im_auth_set`、`im_auth_remove`、`im_auth_status`、`im_reload`）与观察流驱动（单轮跟随模式仅放行归属目标 `TurnId` 的 `Step` 条目）、客户端观察 idle 判定、提交/触发/取消回执交接（`start_turn`/`start_submission`/`start_trigger`/`start_trigger_submission` 共用 `LocalTurn` 状态机）与 `detach` 退出收尾、`stop`（对更旧协议后台先核对 socket `(dev, ino)`、对端 PID 与 `pidfd` 存活状态，再经携带目标版本的 `LTCTRL\0\x01` 控制帧或纯 `rustix` `pidfd` `SIGTERM` 兜底停机，检测到后台替换即中止）后的 socket 撤下与 `owner.lock` 释放等待（`Departure`）、同连接 SIWC 登录事件流读取与 Drop 清零中止、`SessionId` / `TurnId` 生成、图片字节与文件读取、粘贴探测核验与重读核对（`image_bytes_ref`、`image_file_ref`、`probe_image_file`、`read_verified_image`）、提交/投喂/上下文操作前本地预检（`check_turn_plan`、`check_feed_plan`、`check_context_op_plan`）、面向人阅读的图片标记格式化（`format_image_marker`）与会话库格式提示（`store_diagnostic_hint`），以及基于 stderr 与 `NO_COLOR` 的日志初始化（`init_logging`） | 根模块扁平显式重导出门面（内部模块全部私有：对外提供 `LocalClient`、`StatusProbe`、`StopOutcome`、`LocalTurn`、`LocalAuthLogin`、`SensitiveLoginUrl`、`check_turn_plan`、`check_feed_plan`、`check_context_op_plan`、`format_image_marker`、`store_diagnostic_hint`、`image_bytes_ref`、`image_file_ref`、`probe_image_file`、`read_verified_image`、`init_logging`、`new_session_id`、`new_turn_id`、`current_protocol_version`、`format_incompatible_peer` 及前端所需的公开协议（含 `PlannedTurnRequest`、`PlannedFeedRequest`、`PlannedContextOpRequest`、`FeedReply`、`ContextOpReply`、`TriggerRequest`、`InspectReply`）、组件/IM 回执、排空时长、模型上下文只读值类型（`Channel`、`ContextOp`、`ContextEdit`、`ContextInspection`、`EffectiveEntrySummary`、`OperatedNode`、`NodeStatus`、`PathNodeKind`、`ContextError`）、对话与图片/输入模态原语（含 `MAX_IMAGE_BYTES`）、`PrivateDirectory`、`StateLayout` 类型；不重导出物理存储类型 `Node`、`TurnStartMeta`、`AttemptProgress`、`SlotProgress`；其他 crate 用不到的自有条目不公开，仅供测试复用的 `LocalWatch`、`Departure`、`test_support` 及底层客户端/重连方法收窄在 `test` 或 `test-utils` 下；前端经 `LocalTurn` 观察会话） |
 | [`lattice-server`](../../crates/lattice-server/src/lib.rs) | 本地后台实例锁与监听端点（`InstanceLock`、`Instance`、`SocketEndpoint`）、`Backend` 与 `Owner` 运行态、进程内可选组件托管器与注册类型（`ComponentManager`、`ComponentRegistration`、`ComponentBuildOutcome`、`PreparedComponent`、`ComponentStop`、`ComponentRemountHandle`、`ScopedComponentFuture`）、进程内服务门面与只读轮次观察句柄（`Service`、`InProcessTurn`、`InProcessTurnOutcome`、`StopNotification`）、IM 平台凭据文件存储（`ImAuthStore`、`ImToken`、`ImPlatformCredentialState`、`ImAuthError`）、`ServeExit` / `DrainOutcome` / `HostLifecycle`、内部会话门面 `SessionApi`、`TurnCoordinator` 及 `ToolExecutor` 接缝 | 基于 `rustix::fs::flock` 的实例锁持有与残留 socket 核验、连接存活非阻塞 `PEEK` 探测、IPC 与进程内共用的 `Service` 操作分发（含 `configure`、`submit`、`trigger`、`feed`、`context_op`、`inspect`、`cancel`、`head`、`turn`、`usage`）及启动期根证书只读暴露（`Service::tls_roots_der`）、四类写操作统一错误优先级与 `expected_position` 双核对、`feed`/`context_op` 落库后经 `ObserverSink::record_appended_node` 实时推送视图、托管组件就绪后异步初始挂载/合并重新挂载/旧实例保留回退/组件作用域 panic 载荷抑制与故障隔离及停机第 3 步严格 10 秒上限收尾（[`local/components.rs`](../../crates/lattice-server/src/local/components.rs)）、`<config_dir>/im/auth.json` 的 `PrivateDirectory` 权限核验与严格零泄露读写（[`im_auth.rs`](../../crates/lattice-server/src/im_auth.rs)）及 IM IPC 分发、后台准入与独立 `Owner` 监督、就绪与停机开始时的宿主生命周期回调及状态感知停机通知、信号与 IPC `stop` 共用的有界停机顺序、会话与 Turn 协调、工作区规范路径解析与项目绑定核对（[`root.rs`](../../crates/lattice-server/src/root.rs)）、`ApiError` 到 `LocalError` 的映射（[`local/error.rs`](../../crates/lattice-server/src/local/error.rs)）、`lattice-llm` 类型与 IPC 展示类型的逐字段转换及后台供应商可用性诊断填充（[`local/presentation.rs`](../../crates/lattice-server/src/local/presentation.rs)） | 内部模块全部私有；生产公开面由根模块导出支持的会话库格式号 `current_store_format_version`、后台宿主入口、组件注册与 panic 作用域接口、进程内 `Service` 接口与 `im_auth` 凭据存储接口，测试专用导出按条件单独列出 |
-| [`lattice-im`](../../crates/lattice-im/src/lib.rs) | 只读挂载构造结果 `ImBuildOutcome`、已就绪网关实例 `PreparedImGateway`、平台前缀身份键（`SenderKey`、`ChatKey`、`InboundId`）、相册收集状态机 `AlbumCollector`、私有台账 `Ledger`（v2，含 `Merged` 相位）、连续确认游标 `OffsetTracker`、活跃草稿登记与单对话节流表、无长度门槛脱敏器 `ImRedactor` 及唯一的测试替身接口 `TelegramIo` | 只读检查 `im/config.toml` 与 `ImAuthStore`、维护 `<state-root>/lattice/im/ledger` v2 相位（整组原子登记 `Registered` 与 `Merged`）与窗口清理、启动期遗留 `Registered` 同对话准入屏障与并行恢复、Telegram 私聊白名单与文本/单图/`media_group_id` 多图相册接入及六项内置命令处理、固定公网地址与后台启动期根证书的 HTTPS 长轮询/受控 `getFile` 流式下载与魔数核验/消息发送、后台图片模态与请求体大小拒绝引导、单对话 1 秒草稿节流与 25 秒保活、草稿停止按钮取消、4096 字符三级切分及停止时的子任务排空（见[IM 网关](im.md)） | 内部子模块全部私有；根模块仅导出 `prepare_im_gateway`、`ImBuildOutcome`、`PreparedImGateway` 与 `ImGatewayError` 四项，仅供 `lattice-daemon` 消费 |
+| [`lattice-redact`](../../crates/lattice-redact/src/lib.rs) | 无持久状态；固定占位符 `REDACTED`、策略枚举 `KnownSecretPolicy` / `ShapePolicy` 与编译后的脱敏器 `Redactor`（屏蔽秘密原文的 `Debug`） | 内置线性 Aho-Corasick 已知凭据单遍重叠区间并集替换、7 条确定性 JSON 安全形状规则与按 Unicode 字符边界的单行折叠/截断规整（见[文本脱敏与诊断规整](sanitization.md)） | 根模块导出 `REDACTED`、`KnownSecretPolicy`、`ShapePolicy`、`Redactor`、`collapse_single_line`、`truncate_chars` 与 `bound_single_line`，零内部 workspace 依赖 |
+| [`lattice-im`](../../crates/lattice-im/src/lib.rs) | 只读挂载构造结果 `ImBuildOutcome`、已就绪网关实例 `PreparedImGateway`、平台前缀身份键（`SenderKey`、`ChatKey`、`InboundId`）、相册收集状态机 `AlbumCollector`、私有台账 `Ledger`（v2，含 `Merged` 相位）、连续确认游标 `OffsetTracker`、活跃草稿登记与单对话节流表、委托 `lattice-redact` 的平台脱敏包装 `ImRedactor` 及唯一的测试替身接口 `TelegramIo` | 只读检查 `im/config.toml` 与 `ImAuthStore`、维护 `<state-root>/lattice/im/ledger` v2 相位（整组原子登记 `Registered` 与 `Merged`）与窗口清理、启动期遗留 `Registered` 同对话准入屏障与并行恢复、Telegram 私聊白名单与文本/单图/`media_group_id` 多图相册接入及六项内置命令处理、固定公网地址与后台启动期根证书的 HTTPS 长轮询/受控 `getFile` 流式下载与魔数核验/消息发送、后台图片模态与请求体大小拒绝引导、单对话 1 秒草稿节流与 25 秒保活、草稿停止按钮取消、4096 字符三级切分及停止时的子任务排空（见[IM 网关](im.md)） | 内部子模块全部私有；根模块仅导出 `prepare_im_gateway`、`ImBuildOutcome`、`PreparedImGateway` 与 `ImGatewayError` 四项，仅供 `lattice-daemon` 消费 |
 | [`lattice-daemon`](../../crates/lattice-daemon/src/main.rs) | 中文命令行参数 `Cli`（`--state-root`、`--drain-timeout`、`--version` / `-V`）、宿主回调实现 `DaemonLifecycle`、私有的 `$NOTIFY_SOCKET` 通知器 `Notifier`（[`notify.rs`](../../crates/lattice-daemon/src/notify.rs)）以及 IM 组件宿主 `ImHost` 与异步 `inotify` 监视器（[`im.rs`](../../crates/lattice-daemon/src/im.rs)、[`im_watch.rs`](../../crates/lattice-daemon/src/im_watch.rs)） | `--version` / `-V` 单行输出版本号、构建身份、IPC 协议号与支持的会话库格式并以 `0` 退出；启动时校验必填绝对路径 `--state-root`、直接配置 `tracing-subscriber` 日志与显式 Tokio runtime、监听 `SIGTERM` 与 `SIGINT`、安装受托管组件 panic hook、注册 `"im"` 组件（启动准备 `0700` `~/.lattice/im`、按目录 inode 建立与恢复 `rustix::fs::inotify` 配置监视、桥接 `lattice_im::prepare_im_gateway`）、经 `rustix::net` 非阻塞数据报发送 `READY=1` 与 `STOPPING=1`、状态根被占用时经 `SO_PEERCRED` 探测对端进程号并退出 `3`、将 `ServeExit` 映射为 `0`/`1`/`2`/`3`/`4` 退出码并持有 `InstanceLock` 直至进程退出 | 纯二进制 crate（`lattice-daemon`），不提供库目标，不公开内部模块，不定义测试转发 feature |
 
 ### `lattice-server` 公开面
 
-`lattice-server` 的内部子模块（`local`、`im_auth`、`turn`、`root`、`session`、`configure`、`profile`、`config_rejection`、`redact`、`stores`）全部私有，不重导出其他 crate 的领域类型：
+`lattice-server` 的内部子模块（`local`、`im_auth`、`turn`、`root`、`session`、`configure`、`profile`、`config_rejection`、`stores`）全部私有，不重导出其他 crate 的领域类型：
 
 | 公开层级 | 导出条件 | 根模块导出项 |
 | --- | --- | --- |
@@ -79,11 +83,11 @@ flowchart LR
 | 供应商可用性诊断文案 | `lattice-llm`（[`availability.rs`](../../crates/lattice-llm/src/availability.rs)） | 诊断文案由 `lattice-llm::Availability::diagnostic` 单一持有，后台在 [`local/presentation.rs`](../../crates/lattice-server/src/local/presentation.rs) 结合自身配置目录下的 `<config_dir>/providers.toml` 生成 `ProviderAuthStatus.diagnostic: Option<String>`（`Ready` 为 `None`）并随 `AuthStatus` 与 `AuthLoginResult::SignedIn` 经 IPC 下发；`lattice-ipc` 与前端不再重复维护诊断文案或本地拼接配置路径 |
 | 会话、对话与模型上下文领域值类型 | `lattice-session`、`lattice-conversation`、`lattice-context` | 持久格式、校验、归约与存储事务归原 crate 持有；`lattice-ipc` 仅按线上消息所需显式选择性重导出领域只读值类型，再由 `lattice-local` 扁平重导出给前端，不重导出 `SessionStore` 或写入接口 |
 | 共用的 `--drain-timeout` 时长解析 | [`lattice-ipc`](../../crates/lattice-ipc/src/lib.rs)（私有模块 [`drain_timeout.rs`](../../crates/lattice-ipc/src/drain_timeout.rs)，经根模块显式导出） | `DrainTimeout` 与 `parse_drain_timeout` 只用于命令行参数解析，不实现 `serde`、不进入线上快照；`lattice-daemon` 直接使用 `lattice-ipc` 的导出，`lattice-local` 为 CLI 重导出所需条目 |
-| 前端与后台托管消费路径 | `lattice-tui`、`lattice-cli`、`lattice-im`、`lattice-daemon` | 内部直接依赖（`dependencies` 与 `build-dependencies`）受白名单约束（`dev-dependencies` 允许按需用于跨前端与后台测试）：`lattice-tui` 只依赖 `lattice-local`；`lattice-cli` 只依赖 `lattice-local` 与 `lattice-tui`；`lattice-im` 内部直接依赖仅限 `lattice-server`、`lattice-ipc`、`lattice-store` 与 `net-guard`，且整个工作区中只有 `lattice-daemon` 允许依赖 `lattice-im`（含 `dev-dependencies`）；后台守护进程由独立的 `lattice-daemon` 二进制承担 |
+| 前端与后台托管消费路径 | `lattice-tui`、`lattice-cli`、`lattice-im`、`lattice-daemon` | 内部直接依赖（`dependencies` 与 `build-dependencies`）受白名单约束（`dev-dependencies` 允许按需用于跨前端与后台测试）：`lattice-tui` 只依赖 `lattice-local`；`lattice-cli` 只依赖 `lattice-local` 与 `lattice-tui`；`lattice-redact` 不允许依赖任何内部 workspace 成员；`lattice-im` 内部直接依赖仅限 `lattice-server`、`lattice-ipc`、`lattice-store`、`lattice-redact` 与 `net-guard`，且整个工作区中只有 `lattice-daemon` 允许依赖 `lattice-im`（含 `dev-dependencies`）；后台守护进程由独立的 `lattice-daemon` 二进制承担 |
 
 ## 依赖边界门禁
 
-[`xtask/src/crate_boundary.rs`](../../xtask/src/crate_boundary.rs) 同时执行九条内部直接依赖检查（`RULES`）、一条内部独占消费限制检查（`EXCLUSIVE_CONSUMER_RULES`）与三条普通依赖闭包检查（`CLOSURE_RULES`）；门禁在本地 `cargo xtask ci` 与 GitHub Actions（`ci.yml`、`full-gate.yml`）中一并运行，并以中文输出总结、分组标签与违规/异常诊断（包名、依赖段名、`target` 表达式、依赖改名与 Cargo 原始错误保持原文）。
+[`xtask/src/crate_boundary.rs`](../../xtask/src/crate_boundary.rs) 同时执行十条内部直接依赖检查（`RULES`）、一条内部独占消费限制检查（`EXCLUSIVE_CONSUMER_RULES`）与三条普通依赖闭包检查（`CLOSURE_RULES`）；门禁在本地 `cargo xtask ci` 与 GitHub Actions（`ci.yml`、`full-gate.yml`）中一并运行，并以中文输出总结、分组标签与违规/异常诊断（包名、依赖段名、`target` 表达式、依赖改名与 Cargo 原始错误保持原文）。
 
 ### 内部直接依赖规则
 
@@ -91,6 +95,7 @@ flowchart LR
 
 | 受检包 | 内部直接依赖规则 |
 | --- | --- |
+| `lattice-redact` | 禁止依赖任何内部 workspace 成员（`AllowOnly(&[])`） |
 | `lattice-context` | 只允许依赖 `lattice-conversation` |
 | `lattice-session` | 只允许依赖 `lattice-context`、`lattice-conversation`、`lattice-store` |
 | `lattice-ipc` | 只允许依赖 `lattice-session`、`lattice-conversation`、`lattice-context`、`lattice-store` |
@@ -98,7 +103,7 @@ flowchart LR
 | `lattice-local` | 只允许依赖 `lattice-ipc`、`lattice-conversation`、`lattice-context`、`lattice-store` |
 | `lattice-cli` | 只允许依赖 `lattice-local`、`lattice-tui` |
 | `lattice-daemon` | 只允许依赖 `lattice-server`、`lattice-ipc`、`lattice-store`、`lattice-im` |
-| `lattice-im` | 只允许依赖 `lattice-server`、`lattice-ipc`、`lattice-store`、`net-guard` |
+| `lattice-im` | 只允许依赖 `lattice-server`、`lattice-ipc`、`lattice-store`、`lattice-redact`、`net-guard` |
 | `lattice-server` | 禁止依赖 `lattice-local`（`dev-dependencies` 用于协议与后台测试除外） |
 
 ### 内部独占消费限制
@@ -130,7 +135,7 @@ flowchart LR
 
 ## 范围之外
 
-- 实例锁（`owner.lock`）、socket 绑定与清理时序、后台任务监督、工作区规范路径解析、配置脱敏与凭据文件读写由 `lattice-server` 与 `lattice-llm` 承担，`lattice-ipc` 与 `lattice-local` 不持有后台运行态或会话库写句柄。
+- 实例锁（`owner.lock`）、socket 绑定与清理时序、后台任务监督、工作区规范路径解析与凭据文件读写由 `lattice-server` 与 `lattice-llm` 承担，统一文本脱敏与单行规整原语由 `lattice-redact` 承担，`lattice-ipc` 与 `lattice-local` 不持有后台运行态或会话库写句柄。
 - `lattice-system-harness` 的零产品 crate 依赖与生产 `test-*` feature 隔离由 [`xtask/src/harness_boundary.rs`](../../xtask/src/harness_boundary.rs) 独立检查，见[测试工程](../development/testing.md)。
 
 ## 验证

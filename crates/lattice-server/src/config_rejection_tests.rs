@@ -146,7 +146,7 @@ fn toml_locations_keep_parser_message_without_source_excerpt() {
         let ProfileError::Toml { source: parser, .. } = &error else {
             panic!("expected TOML error");
         };
-        let diagnostic = crate::redact::redact(parser.message(), &[]);
+        let diagnostic = ConfigRejection::new(parser.message(), None).to_string();
         let result = profile_local(error);
         assert!(result.message.contains("TOML parse error"));
         assert!(result.message.ends_with(&diagnostic));
@@ -308,9 +308,17 @@ fn configuration_wrapper_preserves_processed_message() {
     .unwrap();
     let auth = lattice_llm::auth::AuthStore::new(directory.path().into());
     auth.set("openai", "known-secret-value").unwrap();
-    let reason = ConfigRejection::new("ordinary sonet key=known-secret-value\nnext", Some(&auth));
+    auth.set("anthropic", "known-secret-value-extended")
+        .unwrap();
+    let reason = ConfigRejection::new(
+        "ordinary sonet key=known-secret-value-extended fallback=known-secret-value\nnext",
+        Some(&auth),
+    );
     let expected = reason.to_string();
-    assert_eq!(expected, "ordinary sonet key=[REDACTED] next");
+    assert_eq!(
+        expected,
+        "ordinary sonet key=[REDACTED] fallback=[REDACTED] next"
+    );
     let error = local(reason);
     assert_eq!(error.kind, LocalErrorKind::BadRequest);
     assert_eq!(error.message, expected);
@@ -376,4 +384,51 @@ fn llm_display_is_preserved_after_redaction() {
         assert_eq!(result.message, expected);
         assert!(!result.message.contains(SENTINEL));
     }
+}
+
+#[test]
+fn two_pass_configure_rejection_redacts_semicolon_query_secret_completely() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        directory.path(),
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let auth = lattice_llm::auth::AuthStore::new(directory.path().into());
+    auth.set("openai", "alpha;omega").unwrap();
+
+    let model = lattice_conversation::ModelRef::parse("openai/example?password=alpha;omega")
+        .expect("测试模型引用应合法");
+    let current = lattice_session::store::SessionSettings {
+        profile: lattice_session::store::EffectiveProfile {
+            agent_name: lattice_session::AgentName::parse("coder").unwrap(),
+            description: None,
+            default_model: None,
+            default_effort: None,
+            timeout_secs: lattice_session::store::TurnTimeout::default(),
+            retry: lattice_session::store::RetryPolicy::default(),
+        },
+        system_prompt: None,
+        model: None,
+        effort: None,
+    };
+
+    // 模拟 configure::resolve_settings 先不带 AuthStore 脱敏，再由 local/server 带 AuthStore 二次包装。
+    let first_pass = crate::configure::resolve_settings(
+        crate::configure::SettingsBase::Current(&current),
+        Some(model),
+        Some(lattice_conversation::Effort::High),
+        |_| Ok(vec![lattice_conversation::Effort::Low]),
+    )
+    .expect_err("不支持的档位应被拒绝");
+    let final_reason = ConfigRejection::new(&first_pass.to_string(), Some(&auth)).to_string();
+
+    assert!(
+        final_reason.contains("openai/example?password=[REDACTED]"),
+        "含分号的查询参数凭据应被完整替换：{final_reason}"
+    );
+    assert!(
+        !final_reason.contains("alpha") && !final_reason.contains(";omega"),
+        "两遍脱敏后不得泄露凭据前后缀：{final_reason}"
+    );
 }

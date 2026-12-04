@@ -57,13 +57,25 @@ impl Document {
         values
     }
 
+    pub(super) fn redactor(
+        &self,
+        shape_policy: lattice_redact::ShapePolicy,
+    ) -> lattice_redact::Redactor {
+        lattice_redact::Redactor::new(
+            self.values(),
+            lattice_redact::KnownSecretPolicy::AnyNonEmpty,
+            shape_policy,
+        )
+    }
+
     pub(super) fn redact(&self, message: &str) -> String {
-        self.values()
-            .into_iter()
-            .filter(|value| !value.is_empty())
-            .fold(message.to_owned(), |text, value| {
-                text.replace(value, "[REDACTED]")
-            })
+        self.redactor(lattice_redact::ShapePolicy::Full)
+            .redact(message)
+    }
+
+    pub(super) fn redact_identifier(&self, identifier: &str) -> String {
+        self.redactor(lattice_redact::ShapePolicy::ExplicitOnly)
+            .redact(identifier)
     }
 }
 
