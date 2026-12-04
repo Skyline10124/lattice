@@ -90,7 +90,7 @@ pub enum ProtocolEvent {
     Part(PartDelta),
     Usage(lattice_conversation::TokenUsage),
     Done {
-        finish_reason: String,
+        finish_reason: lattice_conversation::FinishReason,
     },
     Failed(StreamStop),
     /// 保留 Responses 错误码，在传输边界统一分类并生成诊断。

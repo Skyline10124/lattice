@@ -1103,6 +1103,7 @@ impl SessionStore {
         };
         self.write(lock, Selection::Turn(turn), |r, _| match input {
             CloseStep::Finish(reply) => {
+                let reply = *reply;
                 validate::assistant(&reply.message)?;
                 if reply.message.tool_calls().next().is_some() {
                     return Err(invalid("reply", "finish must have no calls"));

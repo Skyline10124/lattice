@@ -115,7 +115,7 @@ pub enum ModelStepAttempt {
         usage: Option<lattice_conversation::TokenUsage>,
         usage_kind: lattice_conversation::UsageCompleteness,
         cost: Option<lattice_conversation::CostEstimate>,
-        finish_reason: Option<String>,
+        finish_reason: lattice_conversation::FinishReason,
     },
     Stopped {
         cause: ModelStopCause,
@@ -289,7 +289,9 @@ impl ModelStepDriver {
                             usage: report.usage,
                             usage_kind: report.usage_kind,
                             cost: report.cost,
-                            finish_reason: report.finish_reason,
+                            finish_reason: report.finish_reason.expect(
+                                "完成回复仅由 ProtocolEvent::Done 产生，必有 finish_reason",
+                            ),
                         },
                         ReplyOutcome::Rejected {
                             rejection: AttemptRejection::InvalidToolCall { validation },
@@ -710,7 +712,7 @@ mod tests {
             (
                 "deadline_with_uncancelled_flag",
                 vec![ScriptEvent::Done {
-                    finish_reason: "stop".into(),
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     usage: None,
                 }],
                 Some(false),
@@ -722,7 +724,7 @@ mod tests {
             (
                 "cancel_takes_priority_over_expired_deadline",
                 vec![ScriptEvent::Done {
-                    finish_reason: "stop".into(),
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     usage: None,
                 }],
                 Some(true),
@@ -811,7 +813,7 @@ mod tests {
                         },
                         ScriptEvent::ToolEnd { index: 0 },
                         ScriptEvent::Done {
-                            finish_reason: "tool_calls".to_string(),
+                            finish_reason: lattice_conversation::FinishReason::tool_calls(),
                             usage: None,
                         },
                     ])
@@ -820,9 +822,19 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             match expected {
                 Expected::CompleteToolCall => {
-                    let ModelStepAttempt::Complete { message, usage, .. } = attempt else {
+                    let ModelStepAttempt::Complete {
+                        message,
+                        usage,
+                        finish_reason,
+                        ..
+                    } = attempt
+                    else {
                         panic!("{name}: complete message");
                     };
+                    assert_eq!(
+                        finish_reason,
+                        lattice_conversation::FinishReason::tool_calls()
+                    );
                     let calls: Vec<_> = message.tool_calls().collect();
                     assert_eq!(calls.len(), 1, "{name}");
                     assert_eq!(
@@ -864,7 +876,7 @@ mod tests {
                         content: "y".to_string(),
                     },
                     ScriptEvent::Done {
-                        finish_reason: "stop".to_string(),
+                        finish_reason: lattice_conversation::FinishReason::stop(),
                         usage: None,
                     },
                 ],
@@ -933,7 +945,7 @@ mod tests {
             content: "hi".into(),
         }));
         events.push(ScriptEvent::Done {
-            finish_reason: "stop".into(),
+            finish_reason: lattice_conversation::FinishReason::stop(),
             usage: None,
         });
         runtime().block_on(async {
@@ -989,7 +1001,7 @@ mod tests {
                         provider_id: request.target.model.provider().clone(),
                     },
                     vec![ScriptEvent::Done {
-                        finish_reason: "stop".into(),
+                        finish_reason: lattice_conversation::FinishReason::stop(),
                         usage: None,
                     }],
                     control,

@@ -96,7 +96,7 @@ TOML 解析错误给出路径、行号与解析器的错误描述，不附源码
 一次 provider 请求以 `ModelAttemptKey` 标识，包含 TurnId、步骤序号和该步骤的尝试序号。一次尝试对应一个被 provider 接收的请求：HTTP 库对 provider 明确没有处理的请求的重发（复用的空闲连接在请求发出前已被服务端关闭；HTTP/2 `GOAWAY(NO_ERROR)` 或 `REFUSED_STREAM`，RFC 9113 §8.7）计入同一次尝试，不另记尝试，只在日志中留下记录，见 [`lattice-llm`](../../../crates/lattice-llm/AGENTS.md)。协调层每次先在 Step 节点新增这次尝试并提交，此时它是 `Sent`，停在这里的结论为 `Stopped { ProcessExit }`；再让 ModelStepDriver 打开和消费流。暂行写法（见 #331）：尝试前重新解析配置失败时，仍写入一次 `Sent`，provider id 取自模型引用，协议取本 Turn 最近一次成功解析的结果，随即以不可重试的 `ProviderError` 结束且不发送请求。每步实际发送模型请求前，`stream_chat` 仍执行与准入预检同一入口的 `ResolvedRequest::check_request` 检查（不读取图片字节）：若目标模型不再支持当前路径历史中的图片，或工具结果追加导致编码后的请求体超过 `32 MiB` 本地请求体预算，均不发起 HTTP 请求，直接以不可重试的 `ProviderError` 结束本次尝试并关闭 Step 与 Turn，提示[发送前检查与大小限制](../llm/protocols.md#发送前检查与大小限制)规定的固定说明。请求结束时，把这次尝试推进到 `Ended`，带上实际终态：
 
 ```text
-AttemptEnd = Completed { step }
+AttemptEnd = Completed { step, finish_reason }
            | Stopped { cause, diagnostic }
 
 cause = ProviderError { retryable }
@@ -106,6 +106,8 @@ cause = ProviderError { retryable }
       | InvalidBatch
       | ProcessExit
 ```
+
+`finish_reason` 的归一规则见[适配器的职责](../llm/protocols.md#适配器的职责)，持久可选值与读取时的结局推导见[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)。
 
 | 尝试结果 | 保存什么及下一动作 |
 | --- | --- |

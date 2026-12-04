@@ -3,7 +3,7 @@
 
 //! generateContent 的请求构造与 SSE 解析。
 
-use lattice_conversation::{Protocol, ReplayOrigin};
+use lattice_conversation::{FinishReason, FinishReasonKind, Protocol, ReplayOrigin};
 
 use super::encoding::RequestBody;
 use crate::protocol::projection::{ProjectionError, request_messages_with_replay};
@@ -121,14 +121,22 @@ impl GeminiSseParser {
             events.push(ProtocolEvent::Part(PartDelta::End { index }));
         }
     }
-    fn map_finish_reason(reason: &str) -> String {
-        match reason.to_uppercase().as_str() {
-            "STOP" => "stop",
-            "MAX_TOKENS" => "length",
-            "SAFETY" | "RECITATION" => "content_filter",
-            _ => "unknown",
-        }
-        .into()
+    fn map_finish_reason(reason: &str, had_tool_calls: bool) -> FinishReason {
+        let kind = match reason.to_ascii_uppercase().as_str() {
+            "STOP" if had_tool_calls => FinishReasonKind::ToolCalls,
+            "STOP" => FinishReasonKind::Stop,
+            "MAX_TOKENS" => FinishReasonKind::Length,
+            "SAFETY"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION" => FinishReasonKind::ContentFilter,
+            _ => FinishReasonKind::Other,
+        };
+        FinishReason::new(kind, reason)
     }
     pub fn parse_chunk(&mut self, _event_type: Option<&str>, data: &str) -> Vec<ProtocolEvent> {
         if self.completed {
@@ -281,11 +289,7 @@ impl GeminiSseParser {
                     }
                 }
                 events.push(ProtocolEvent::Done {
-                    finish_reason: if self.had_tool_calls {
-                        "tool_calls".into()
-                    } else {
-                        Self::map_finish_reason(reason)
-                    },
+                    finish_reason: Self::map_finish_reason(reason, self.had_tool_calls),
                 });
                 return events;
             }
@@ -306,6 +310,61 @@ mod tests {
     use super::*;
     use crate::test_reply::Parser;
     use crate::{LlmEvent, ReplyOutcome, ReplyStop, StreamStop};
+
+    #[test]
+    fn finish_reason_preserves_candidate_reason_even_with_tools() {
+        use serde_json::json;
+        for (raw, kind) in [
+            ("STOP", "stop"),
+            ("stop", "stop"),
+            ("Stop", "stop"),
+            ("MAX_TOKENS", "length"),
+            ("max_tokens", "length"),
+            ("SAFETY", "content_filter"),
+            ("RECITATION", "content_filter"),
+            ("BLOCKLIST", "content_filter"),
+            ("PROHIBITED_CONTENT", "content_filter"),
+            ("SPII", "content_filter"),
+            ("IMAGE_SAFETY", "content_filter"),
+            ("IMAGE_PROHIBITED_CONTENT", "content_filter"),
+            ("IMAGE_RECITATION", "content_filter"),
+            ("MALFORMED_FUNCTION_CALL", "other"),
+            ("UNEXPECTED_TOOL_CALL", "other"),
+            ("FINISH_REASON_UNSPECIFIED", "other"),
+            ("CUSTOM", "other"),
+        ] {
+            for tools in [false, true] {
+                let mut parser = Parser::new(Protocol::GenerateContent);
+                let part = if tools {
+                    json!({"functionCall":{"name":"tool","id":"call","args":{}}})
+                } else {
+                    json!({"text":"ok"})
+                };
+                parser.parse_chunk(
+                    "",
+                    &json!({"candidates":[{"content":{"parts":[part]}}]}).to_string(),
+                );
+                let events = parser.parse_chunk("", &json!({"candidates":[{"finishReason":raw,"finishMessage":"附加说明"},{"finishReason":"IGNORED"}]}).to_string());
+                let Some(LlmEvent::Finished {
+                    outcome: ReplyOutcome::Complete { .. },
+                    report,
+                }) = events.last()
+                else {
+                    panic!("应完整结束：{events:?}")
+                };
+                let kind = if tools && raw.eq_ignore_ascii_case("STOP") {
+                    "tool_calls"
+                } else {
+                    kind
+                };
+                assert_eq!(
+                    serde_json::to_value(&report.finish_reason).unwrap(),
+                    json!({"kind":kind,"raw":raw}),
+                    "原因：{raw}，含工具：{tools}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn stream_preserves_signed_empty_text_and_tool_call_positions() {

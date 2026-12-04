@@ -93,8 +93,12 @@ fn invocation_registration_and_transitions_are_atomic() {
             .is_err()
     );
     assert!(
-        db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 0), 0)), now())
-            .is_err()
+        db.close_step(
+            &lock,
+            CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+            now()
+        )
+        .is_err()
     );
     let mut fake = calls.bindings[0].clone();
     fake.identity.arguments_digest = [0; 32];

@@ -672,3 +672,125 @@ fn commit_error_returns_uncertain_releases_db_and_preserves_all_backups() {
         }
     }
 }
+
+#[test]
+fn v11_migration_only_adds_legacy_completed_reason() {
+    let untouched = BTreeMap::from([("保留".into(), json!({"原值":[1, "正文"]}))]);
+    let nodes = BTreeMap::from([
+        (vec![0], json!({"kind":"root"})),
+        (vec![1], json!({"kind":"input", "input":"原值"})),
+        (vec![2], json!({"kind":"context_op", "op":"原值"})),
+        (
+            vec![3],
+            json!({"kind":"step", "reply":"正文", "attempts":[
+                {"progress":{"progress":"sent"}},
+                {"progress":{"progress":"ended", "end":{"end":"stopped", "cause":{"cause":"deadline"}}}},
+                {"progress":{"progress":"ended", "end":{"end":"completed"}, "diagnostic":null}}
+            ]}),
+        ),
+    ]);
+    let mut expected = nodes.clone();
+    expected.get_mut(&vec![3]).unwrap()["attempts"][2]["progress"]["end"]["finish_reason"] =
+        Value::Null;
+    let mut snapshot = JsonStoreSnapshot {
+        sessions: untouched.clone(),
+        session_settings: untouched.clone(),
+        nodes,
+        configs: untouched.clone(),
+        turn_index: untouched.clone(),
+        invocation_index: untouched.clone(),
+    };
+    let step = super::super::migrations::REGISTRY
+        .iter()
+        .find(|step| step.from == 11 && step.to == 12)
+        .expect("必须登记 v11 到 v12 转换");
+    let VersionTransition::Migrate(migrate) = step.transition else {
+        panic!("必须保留旧会话");
+    };
+    migrate(&mut snapshot).unwrap();
+    assert_eq!(snapshot.nodes, expected);
+    for table in [
+        snapshot.sessions,
+        snapshot.session_settings,
+        snapshot.configs,
+        snapshot.turn_index,
+        snapshot.invocation_index,
+    ] {
+        assert_eq!(table, untouched);
+    }
+}
+
+#[test]
+fn v11_migration_reports_malformed_nodes_at_transform_stage() {
+    let cases = [
+        (json!(false), "nodes 记录不是 JSON 对象"),
+        (json!({}), "nodes 记录的 kind 标签无效"),
+        (json!({"kind":"step"}), "step 节点缺少 attempts 数组"),
+        (
+            json!({"kind":"step", "attempts":false}),
+            "step 节点缺少 attempts 数组",
+        ),
+        (
+            json!({"kind":"step", "attempts":[false]}),
+            "step 尝试不是 JSON 对象",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{}]}),
+            "step 尝试缺少 progress 对象",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{}}]}),
+            "step 尝试的 progress 标签无效",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{"progress":"ended"}}]}),
+            "ended 尝试缺少 end 对象",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{"progress":"ended", "end":{}}}]}),
+            "ended 尝试的 end 标签无效",
+        ),
+        (
+            json!({"kind":"step", "attempts":[{"progress":{"progress":"ended", "end":{"end":"completed", "finish_reason":null}}}]}),
+            "v11 completed 尝试包含未知字段",
+        ),
+    ];
+    for (wire, expected_detail) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-format/v11.redb"),
+            &path,
+        )
+        .unwrap();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(NODES).unwrap();
+                let mut bytes = 11_u32.to_be_bytes().to_vec();
+                bytes.extend(canonical(&wire).unwrap());
+                table
+                    .insert(node_key(sid(1), NodeId(2)).as_slice(), bytes.as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let before = raw_records(&path);
+        let Err(UpgradeError::BeforeCommit {
+            stage,
+            failed_version,
+            detail,
+            ..
+        }) = upgrade_store(&layout)
+        else {
+            panic!("损坏的旧节点必须在转换阶段拒绝");
+        };
+        assert_eq!(stage, UpgradeFailureStage::Transform);
+        assert_eq!(failed_version, 12);
+        assert_eq!(detail, expected_detail);
+        assert_eq!(raw_records(&path), before, "转换失败保持旧记录原样");
+    }
+}

@@ -61,15 +61,23 @@ async fn finish(
 
 #[tokio::test]
 async fn store_upgrade_real_ipc_absent_current_old_newer_and_legacy() {
-    for version in [None, Some(11), Some(10), Some(12), Some(0)] {
+    for version in [None, Some(12), Some(11), Some(10), Some(13), Some(0)] {
         let dir = tempfile::tempdir().unwrap();
         let layout = StateLayout::in_state_root(dir.path());
         if let Some(version) = version {
             if version == 0 {
                 std::fs::create_dir_all(layout.lattice_root().join("sessions.git")).unwrap();
+            } else if version == 11 {
+                std::fs::create_dir_all(layout.lattice_root()).unwrap();
+                std::fs::copy(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../lattice-session/tests/fixtures/store-format/v11.redb"),
+                    layout.lattice_root().join("lattice.redb"),
+                )
+                .unwrap();
             } else {
                 drop(SessionStore::create(&layout).unwrap());
-                if version != 11 {
+                if version != 12 {
                     rewrite_test_store_meta_version(&layout, version).unwrap();
                 }
             }
@@ -96,22 +104,51 @@ async fn store_upgrade_real_ipc_absent_current_old_newer_and_legacy() {
                 ));
                 assert_no_store_files(&layout);
             }
-            Some(11) => {
-                assert_eq!(status.unwrap(), StoreFormatStatus::Current { version: 11 });
+            Some(12) => {
+                assert_eq!(status.unwrap(), StoreFormatStatus::Current { version: 12 });
                 assert_eq!(
                     upgrade.unwrap(),
-                    StoreUpgradeResult::AlreadyCurrent { version: 11 }
+                    StoreUpgradeResult::AlreadyCurrent { version: 12 }
                 );
                 super::super::tests::configure(dir.path(), "http://127.0.0.1:1/v1");
                 client.configure(configure_new(dir.path())).await.unwrap();
                 assert_eq!(
                     client.store_format().await.unwrap(),
-                    StoreFormatStatus::Current { version: 11 }
+                    StoreFormatStatus::Current { version: 12 }
                 );
                 assert_eq!(
                     client.upgrade_store().await.unwrap(),
-                    StoreUpgradeResult::AlreadyCurrent { version: 11 }
+                    StoreUpgradeResult::AlreadyCurrent { version: 12 }
                 );
+            }
+            Some(11) => {
+                let StoreFormatStatus::UpgradeAvailable { plan } = status.unwrap() else {
+                    panic!("v11 必须提供升级计划");
+                };
+                assert_eq!((plan.from_version, plan.to_version), (11, 12));
+                let StoreUpgradeResult::Upgraded { report } = upgrade.unwrap() else {
+                    panic!("v11 必须经真实 IPC 完成升级");
+                };
+                assert_eq!((report.from_version, report.to_version), (11, 12));
+                assert!(report.backup_path.is_file());
+                assert_eq!(
+                    client.store_format().await.unwrap(),
+                    StoreFormatStatus::Current { version: 12 }
+                );
+                let turn =
+                    lattice_local::TurnId::parse("00000000-0000-4000-8000-000000000001").unwrap();
+                let lattice_ipc::TurnLookup::Accepted { turn: detail } =
+                    client.turn(turn).await.unwrap()
+                else {
+                    panic!("升级后必须保留轮次");
+                };
+                assert!(matches!(
+                    &detail.steps[1].attempts[0].end,
+                    lattice_local::AttemptEndDetail::Completed {
+                        finish_reason: None,
+                        ..
+                    }
+                ));
             }
             Some(0) => {
                 for error in [status.unwrap_err(), upgrade.unwrap_err()] {
@@ -125,7 +162,7 @@ async fn store_upgrade_real_ipc_absent_current_old_newer_and_legacy() {
             Some(version) => {
                 let info = lattice_ipc::StoreNoMigrationPathInfo {
                     found_version: version,
-                    supported_version: 11,
+                    supported_version: 12,
                     reason: if version < 11 {
                         lattice_ipc::StoreNoMigrationReason::BelowRetentionFloor { min_version: 11 }
                     } else {
@@ -195,10 +232,10 @@ impl crate::stores::StoreUpgradeOps for UpgradeGate {
             .expect("升级屏障未放行");
         match self.behavior {
             UpgradeBehavior::Upgraded => {
-                rewrite_test_store_meta_version(layout, 11).unwrap();
+                rewrite_test_store_meta_version(layout, 12).unwrap();
                 crate::stores::UpgradeResult::Upgraded(lattice_session::store::UpgradeReport {
                     from_version: 10,
-                    to_version: 11,
+                    to_version: 12,
                     backup_path: layout.lattice_root().join("lattice.redb.v10.bak"),
                     removed_old_backups: vec![layout.lattice_root().join("lattice.redb.v9.bak")],
                     cleanup_warnings: vec![],
@@ -206,7 +243,7 @@ impl crate::stores::StoreUpgradeOps for UpgradeGate {
             }
             UpgradeBehavior::CommitUncertain => crate::stores::UpgradeResult::CommitUncertain {
                 from_version: 10,
-                to_version: 11,
+                to_version: 12,
                 backup_path: layout.lattice_root().join("lattice.redb.v10.bak"),
             },
             UpgradeBehavior::Panic => panic!("模拟升级线程 panic"),
@@ -232,7 +269,7 @@ fn upgrade_report(layout: &StateLayout) -> StoreUpgradeResult {
     StoreUpgradeResult::Upgraded {
         report: lattice_ipc::StoreUpgradeReport {
             from_version: 10,
-            to_version: 11,
+            to_version: 12,
             backup_path: layout.lattice_root().join("lattice.redb.v10.bak"),
             removed_old_backups: vec![layout.lattice_root().join("lattice.redb.v9.bak")],
             cleanup_warnings: vec![],
@@ -290,7 +327,7 @@ async fn store_upgrade_blocks_store_requests_but_wakes_query_and_preserves_sessi
     );
     assert_eq!(
         bounded(query).await.unwrap(),
-        StoreFormatStatus::Current { version: 11 }
+        StoreFormatStatus::Current { version: 12 }
     );
     let sessions = bounded(client.list_sessions()).await.unwrap();
     assert_eq!(sessions.len(), 1);
@@ -354,7 +391,7 @@ async fn store_upgrade_stop_drains_or_times_out_and_rejects_new_upgrade() {
             release.send(()).unwrap();
             assert_eq!(
                 bounded(&mut query).await.unwrap(),
-                StoreFormatStatus::Current { version: 11 }
+                StoreFormatStatus::Current { version: 12 }
             );
             let status = bounded(stop_task).await.unwrap();
             assert_eq!(status.unconfirmed_operations, 0);
@@ -365,7 +402,7 @@ async fn store_upgrade_stop_drains_or_times_out_and_rejects_new_upgrade() {
                 result,
                 StoreUpgradeResult::CommitOutcomeUnknown {
                     from_version: 10,
-                    to_version: 11,
+                    to_version: 12,
                     backup_path: layout.lattice_root().join("lattice.redb.v10.bak"),
                     reason: "后台已停写，无法重开会话库核对提交结果".into(),
                     store: None,
@@ -430,7 +467,7 @@ async fn store_upgrade_unknown_outcome_or_worker_panic_counts_unconfirmed() {
                     result.unwrap(),
                     StoreUpgradeResult::CommitOutcomeUnknown {
                         from_version: 10,
-                        to_version: 11,
+                        to_version: 12,
                         backup_path,
                         ..
                     } if backup_path == layout.lattice_root().join("lattice.redb.v10.bak")
@@ -441,7 +478,7 @@ async fn store_upgrade_unknown_outcome_or_worker_panic_counts_unconfirmed() {
                     result.unwrap(),
                     StoreUpgradeResult::CommitVerifiedUpgraded {
                         from_version: 10,
-                        to_version: 11,
+                        to_version: 12,
                         backup_path: layout.lattice_root().join("lattice.redb.v10.bak"),
                     }
                 );

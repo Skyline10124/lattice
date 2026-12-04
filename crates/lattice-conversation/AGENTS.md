@@ -6,7 +6,8 @@
 
 | 模块 | 负责 |
 | --- | --- |
-| `src/lib.rs` | 重导出身份类型、结构地址、规范 JSON、参数摘要、图片与输入模态原语、对话类型、单轮用户输入规范化与协议上限常量 |
+| `src/lib.rs` | 重导出身份类型、`FinishReason`、`FinishReasonKind`、`FinishReasonError`、`MAX_FINISH_REASON_RAW_BYTES`、结构地址、规范 JSON、参数摘要、图片与输入模态原语、对话类型、单轮用户输入规范化与协议上限常量 |
+| `src/finish_reason.rs` | 结束原因纯数据 `FinishReason`、`FinishReasonKind`、`FinishReasonError` 与 `MAX_FINISH_REASON_RAW_BYTES`：单行折叠、64 字节 UTF-8 边界截断与严格反序列化校验，规则见[适配器的职责](../../docs/architecture/llm/protocols.md#适配器的职责) |
 | `src/identity.rs` | `SessionId`（32 位小写十六进制）、`TurnId` 与 `InvocationId`（小写连字符 UUID v4）严格解析、显示与 serde 表示，`NodeId`（透明 `u64` 会话树节点序号值类型），以及 `IdParseError` |
 | `src/address.rs` | 结构化地址 `ModelMessageAddress`、`ToolCallAddress` 与模型尝试键 `ModelAttemptKey` |
 | `src/canonical.rs` | 键按 UTF-8 字节序显式排序的无空白规范 JSON 序列化 `canonical_json` |

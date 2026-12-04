@@ -694,12 +694,12 @@ fn status_text(status: &Status) -> String {
     }
 }
 
-/// 对话记录中状态行的前景：完成用 ToolOk，Error 用 ToolErr，其余（含释放后的 Warn）用 DimMeta；
-/// 序号未知的结局不属于助手段，保持暗色。
+/// 对话记录中状态行的前景：无提示的完成（Info）用 ToolOk，Error 用 ToolErr，
+/// 其余（含释放后的 Warn 完成结局）用 DimMeta；序号未知的结局不属于助手段，保持暗色。
 fn status_role(status: &Status, in_segment: bool) -> Role {
     match (&status.closing, &status.level) {
         (Some(_), _) if !in_segment => Role::DimMeta,
-        (Some((_, PublicTurnOutcome::Completed)), _) => Role::ToolOk,
+        (Some((_, PublicTurnOutcome::Completed)), NoticeLevel::Info) => Role::ToolOk,
         (_, NoticeLevel::Error) => Role::ToolErr,
         (_, NoticeLevel::Info | NoticeLevel::Warn) => Role::DimMeta,
     }
@@ -955,6 +955,57 @@ mod tests {
     use crate::session::SessionContext;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn closing_status_role_respects_notice_level_and_segment() {
+        let turn = lattice_local::new_turn_id();
+        for (outcome, level, in_segment, expected) in [
+            (
+                PublicTurnOutcome::Completed,
+                NoticeLevel::Info,
+                true,
+                Role::ToolOk,
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                NoticeLevel::Info,
+                false,
+                Role::DimMeta,
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                NoticeLevel::Warn,
+                true,
+                Role::DimMeta,
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                NoticeLevel::Warn,
+                false,
+                Role::DimMeta,
+            ),
+            (
+                PublicTurnOutcome::Failed,
+                NoticeLevel::Error,
+                true,
+                Role::ToolErr,
+            ),
+            (
+                PublicTurnOutcome::Failed,
+                NoticeLevel::Error,
+                false,
+                Role::DimMeta,
+            ),
+        ] {
+            let status = Status {
+                level,
+                text: String::new(),
+                closing: Some((turn, outcome)),
+                retry: None,
+            };
+            assert_eq!(status_role(&status, in_segment), expected);
+        }
+    }
 
     pub(super) fn test_app() -> App {
         let session_id =

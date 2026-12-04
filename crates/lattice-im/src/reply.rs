@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use lattice_ipc::{PublicTurnOutcome, TurnId};
+use lattice_ipc::{NoticeLevel, PublicTurnOutcome, TurnId};
 use lattice_server::{InProcessTurn, InProcessTurnOutcome};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -404,11 +404,22 @@ pub(crate) async fn drive_turn_drafts(
     }
 }
 
-/// 组装轮次结束后的最终纯文本回复：非 `Completed` 时附一行脱敏后的中文结局说明，不附用量。
+/// 组装轮次结束后的最终纯文本回复：携带结局说明或非 Completed 终态时在末尾附一行脱敏后的中文说明，不附用量。
 pub(crate) fn compose_final_reply(outcome: &InProcessTurnOutcome, redactor: &ImRedactor) -> String {
     let body = &outcome.assistant_text;
     match outcome.detail.summary.outcome {
         PublicTurnOutcome::Completed => {
+            if let Some(notice) = &outcome.detail.summary.notice {
+                let detail = redactor.sanitize_single_line(&notice.text);
+                if !detail.is_empty() {
+                    let note = match notice.level {
+                        NoticeLevel::Warn => format!("［警告：{detail}］"),
+                        NoticeLevel::Error => format!("［错误：{detail}］"),
+                        NoticeLevel::Info => format!("［{detail}］"),
+                    };
+                    return append_outcome_note(body, &note);
+                }
+            }
             if body.is_empty() {
                 "（本轮已完成，模型未输出文本正文）".to_owned()
             } else {
@@ -673,6 +684,124 @@ mod tests {
             hard_text,
             "硬切拼接后须与原文逐字符一致"
         );
+    }
+
+    #[test]
+    fn finish_notices_preserve_reply_redact_credentials_and_fall_back_when_empty() {
+        let redactor = ImRedactor::new([ImToken::parse("secret-tok-99").unwrap()]);
+        for (result, body, notice, expected) in [
+            (
+                PublicTurnOutcome::Completed,
+                "半截回答",
+                Some((NoticeLevel::Warn, "模型达到输出上限，回复已截断")),
+                "半截回答\n\n［警告：模型达到输出上限，回复已截断］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "部分输出",
+                Some((
+                    NoticeLevel::Warn,
+                    "模型以未识别的原因停止（stop-secret-tok-99）",
+                )),
+                "部分输出\n\n［警告：模型以未识别的原因停止（stop-[REDACTED]）］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "",
+                Some((NoticeLevel::Warn, "模型回复未完整结束")),
+                "［警告：模型回复未完整结束］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "正文",
+                Some((NoticeLevel::Error, "错误说明\nsecret-tok-99")),
+                "正文\n\n［错误：错误说明 [REDACTED]］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "",
+                Some((NoticeLevel::Error, "错误说明")),
+                "［错误：错误说明］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "正文",
+                Some((NoticeLevel::Info, "补充说明")),
+                "正文\n\n［补充说明］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "",
+                Some((NoticeLevel::Info, "补充说明")),
+                "［补充说明］",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "原正文",
+                Some((NoticeLevel::Warn, " \n\t")),
+                "原正文",
+            ),
+            (
+                PublicTurnOutcome::Completed,
+                "",
+                Some((NoticeLevel::Warn, " \n\t")),
+                "（本轮已完成，模型未输出文本正文）",
+            ),
+            (PublicTurnOutcome::Completed, "原正文", None, "原正文"),
+            (
+                PublicTurnOutcome::Completed,
+                "",
+                None,
+                "（本轮已完成，模型未输出文本正文）",
+            ),
+            (
+                PublicTurnOutcome::Failed,
+                "部分正文",
+                Some((NoticeLevel::Error, "模型回复已被内容过滤拦截")),
+                "部分正文\n\n［本轮执行失败：模型回复已被内容过滤拦截］",
+            ),
+            (
+                PublicTurnOutcome::Failed,
+                "部分正文",
+                Some((NoticeLevel::Error, "模型已拒绝回答")),
+                "部分正文\n\n［本轮执行失败：模型已拒绝回答］",
+            ),
+            (
+                PublicTurnOutcome::Failed,
+                "",
+                Some((NoticeLevel::Error, "模型未返回任何内容")),
+                "［本轮执行失败：模型未返回任何内容］",
+            ),
+        ] {
+            let outcome = InProcessTurnOutcome {
+                detail: TurnDetail {
+                    turn_id: new_turn_id(),
+                    session_id: new_session_id(),
+                    start_node: NodeId(2),
+                    input_nodes: vec![NodeId(1)],
+                    agent_name: AgentName::parse("test").unwrap(),
+                    accepted_at: Utc::now(),
+                    ended_at: Utc::now(),
+                    summary: TurnSummary {
+                        outcome: result,
+                        notice: notice.map(|(level, text)| Notice {
+                            level,
+                            text: text.into(),
+                        }),
+                        progress: StepProgress::Closed {
+                            end: lattice_ipc::StepEnd::Finish,
+                        },
+                    },
+                    usage: Box::new(UsageSummary::from_attempts([])),
+                    steps: Vec::new(),
+                },
+                assistant_text: body.into(),
+                diagnostic: None,
+            };
+            let reply = compose_final_reply(&outcome, &redactor);
+            assert_eq!(reply, expected);
+            assert!(!reply.contains("secret-tok-99"));
+        }
     }
 
     #[test]

@@ -34,6 +34,8 @@ StepEnd = Continue | Finish | Stop { cause }
 | 调用返回 | 一个槽位推进到 `Terminal`，带工具结局与载荷 | 下一调用或关闭 Step |
 | 关闭 Step | Step 推进到 `Closed`，带实际的结束方式 `end`；无工具调用的回复同时写入 `Completed` 与回复；`end` 为 `Continue` 时同一事务预留下一个 Step 并前移当前位置 | 下一 Step 或 Turn 结束 |
 
+已完成尝试的终态为 `AttemptEnd::Completed { finish_reason: Option<FinishReason> }`，原值归一与脱敏见[适配器的职责](../llm/protocols.md#适配器的职责)。新写入的完成尝试必为 `Some`；`None` 只表示从 v11 升级后保留的历史完成尝试。持久与公开反序列化都要求显式存在 `finish_reason` 键，旧记录以 `null` 表示未知，不用缺失键代替。`AttemptEndDetail::Completed` 同步投影该字段。
+
 `Completed` 不单独提交：它总与登记调用或关闭 Step 在同一事务写入，所以不存在“完整回复已保存、尚未登记也未关闭”的持久状态。
 
 ```mermaid
@@ -105,7 +107,7 @@ NotExecuted 不带原因。停止原因沿 Turn → Step → 槽位的嵌套只�
 全部槽位已返回，或协调器决定停止后，协调层在一个事务中把 Step 推进到 `Closed`，带上实际的结束方式 `end`：
 
 - `Continue`：协调器决定继续请求模型。同一事务预留下一个 Step，并把当前位置前移到它。
-- `Finish`：模型给出无工具调用的完整回答。
+- `Finish`：provider 正常收尾且回复无工具调用；完整回复与结束原因照常保存，是否完成由读取时的规则判定。
 - `Stop { cause }`：因取消、错误、调用效果不确定（`InvocationIndeterminate`）、Deadline 或步骤上限停止。`cause` 是实际导致停止的原因：
   - 没有完整回复、因某次尝试不再重试而停止：取该尝试的原因。
   - 没有完整回复、在尝试之前或两次尝试之间（重试退避中）收到取消或 Turn deadline 已到：取 Cancelled 或 Deadline，不开始新尝试，也不沿用先前尝试的原因。
@@ -116,14 +118,27 @@ Step 没有到达 `Closed` 时，它的结束方式是所在阶段的结论：`S
 
 以 `Finish` 或 `Stop` 关闭的 Step 是 Turn 的最后一个 Step，Turn 随它关闭，不另写记录。Turn 的结局从最后一个 Step 的结束方式得出；最后一个 Step 尚未关闭时，用它所在阶段的结论：
 
-```text
-TurnOutcome = Completed | Failed { reason } | Cancelled
-```
+`lattice-session` 从最后一个 Step 的结束方式、最后一次完成尝试的 `finish_reason`、回复部件语义和步骤序号纯读取推导 `(PublicTurnOutcome, Option<Notice>)`，不另存结局状态。`StepEnd::Finish` 的结束步按下表从上到下匹配，原因优先于内容形状；带工具调用的步骤沿用调用槽位规则，不进入此表。
 
-- `Finish` 得到 Completed；`Stop { cause: Cancelled }` 得到 Cancelled；其他 `Stop` 得到 Failed。
-- `notice = Option<{ level, text }>` 按结局定级：Failed 为 Error，Cancelled 为 Info，Completed 无 notice。`text` 由最后一个 Step 的 `Stop` 原因决定：`ProviderError` 取产生该原因的那次尝试的诊断，先经现有脱敏。HTTP 错误的诊断是一行文字：状态码，加上从 Anthropic、OpenAI、Gemini 错误信封解析出的类型或代码与消息，例如 `HTTP 429 rate_limit_exceeded: …`；正文不是这些格式时取开头一段；类型、代码与消息中的控制字符和空白都折成单个空格，流内错误事件的诊断同样处理；有建议等待时在末尾注明。生成时整行最多 `MAX_DIAGNOSTIC_CHARS`（256 字符），超长以 `…` 截断；provider 请求 ID 只写日志。其他原因（含 Cancelled、ProcessExit、Deadline、调用效果不确定、模型步骤上限）使用按原因固定、由代码定义的文案。尝试诊断的存储上限是 `MAX_PROVIDER_ERROR_CHARS`（2048 字符）。先前已被重试取代的失败尝试不作为 Turn 结局 notice 的来源。notice 不另存，每次读取用同一规则从节点得出，最后一个 Step 条目的 `TurnSummary` 带同一对象；实时观察与重新打开会话看到的是同一种条目，所以显示同一句。
-- `level` 取 Info、Warn 或 Error，由后端给出，前端按它呈现，不从其他字段推断等级。Turn 结局的 notice 只取 Info 或 Error；Warn 只用于[重试提示](acceptance.md#模型请求与执行预算)。
-- 公开读取投影为 `TurnSummary { outcome, notice, progress }`，其中不含内部 `reason`。`progress` 取最后一个 Step 的 `progress`，读者据此解读 `outcome`：
+| 优先级 | 情况与原因类别 | 正文 | 结局 | notice 等级 |
+| --- | --- | --- | --- | --- |
+| 1 | `content_filter` 或 `refusal` | 任意 | `Failed` | `Error` |
+| 2 | `length` 或 `context_window_exceeded` | 无 | `Failed` | `Error` |
+| 2 | `length` 或 `context_window_exceeded` | 有 | `Completed` | `Warn` |
+| 3 | `incomplete`、`other`，或 `tool_calls` 但无调用部件 | 无 | `Failed` | `Error` |
+| 3 | `incomplete`、`other`，或 `tool_calls` 但无调用部件 | 有 | `Completed` | `Warn` |
+| 4 | 只有 `Reasoning` 部件 | 无 | `Failed` | `Error` |
+| 5 | 第 0 步空回复 | 无 | `Failed` | `Error` |
+| — | 工具结果后的空回复：`step > 0`，且原因为 `stop` 或旧记录 `None` | 无 | `Completed` | 无 |
+| — | 正常完成：原因为 `stop` 或旧记录 `None` | 有 | `Completed` | 无 |
+
+正文表示存在非空 `Text` 内容，不裁剪空白；推理按 `Reasoning` 部件存在与否判定，空推理文本也算推理。前两类都不存在时视为空回复。`log` 通过零缓冲 `StepFinishReply` 投影取得同一组语义标志，与详情、条目和视图共用结局函数。
+
+异常 notice 的文字由 `close.rs::finish_outcome` 定义：过滤为“模型回复已被内容过滤拦截”，拒答为“模型已拒绝回答”；输出上限与上下文窗口分别用“模型达到输出上限”与“模型上下文窗口已满”，有正文时后接“，回复已截断”，无正文时后接“，未生成正文”。未完整结束为“模型回复未完整结束”，未知原因为“模型以未识别的原因停止”（`raw` 非空时附 `（<raw>）`），工具信号矛盾为“模型声明工具调用但未返回调用内容”；这三类无正文时后接“，未生成正文”。只有推理为“模型仅输出推理内容，未生成正文”，首步空回复为“模型未返回任何内容”。
+
+- `Stop { cause: Cancelled }` 得到 `Cancelled + Info`；其他 `Stop` 得到 `Failed + Error`。`notice = Option<{ level, text }>` 中的 `text` 由最后一个 Step 的 `Stop` 原因决定：`ProviderError` 取产生该原因的那次尝试的诊断，先经现有脱敏。HTTP 错误的诊断是一行文字：状态码，加上从 Anthropic、OpenAI、Gemini 错误信封解析出的类型或代码与消息，例如 `HTTP 429 rate_limit_exceeded: …`；正文不是这些格式时取开头一段；类型、代码与消息中的控制字符和空白都折成单个空格，流内错误事件的诊断同样处理；有建议等待时在末尾注明。生成时整行最多 `MAX_DIAGNOSTIC_CHARS`（256 字符），超长以 `…` 截断；provider 请求 ID 只写日志。其他原因（含 Cancelled、ProcessExit、Deadline、调用效果不确定、模型步骤上限）使用按原因固定、由代码定义的文案。尝试诊断的存储上限是 `MAX_PROVIDER_ERROR_CHARS`（2048 字符）。先前已被重试取代的失败尝试不作为 Turn 结局 notice 的来源。notice 不另存，每次读取用同一规则从节点得出，最后一个 Step 条目的 `TurnSummary` 带同一对象；实时观察与重新打开会话看到的是同一种条目，所以显示同一句。
+- `level` 取 Info、Warn 或 Error，由后端给出，前端按它呈现，不从其他字段推断等级。`Finish` 正常完成无 notice，异常时可得 `Completed + Warn` 或 `Failed + Error`；`Warn` 也用于[重试提示](acceptance.md#模型请求与执行预算)。
+- 公开读取投影为 `TurnSummary { outcome, notice, progress }`，其中不另设 `reason` 字段。`progress` 取最后一个 Step 的 `progress`，读者据此解读 `outcome`：
   - `Closed`：这一轮已经结束，`outcome` 是最终结局。
   - 未关闭，后台持有这一轮的 Owner：仍在执行，`outcome` 只说明此刻停下会得到什么，前端按进行中显示。
   - 未关闭，没有 Owner：执行者已消失，这一轮停在这一步，`outcome` 就是它的结局，见[执行者消失后的 Turn](recovery.md#执行者消失后的-turn)。

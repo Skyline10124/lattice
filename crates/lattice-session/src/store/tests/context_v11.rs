@@ -140,8 +140,12 @@ fn feed_input_and_trigger_turn_and_idempotency() {
     // 5. 关闭第 1 轮后，立即对第 1 轮的结果再次独立触发（Step 0 紧跟 Step 0），核验分页边界 is_unit_start。
     db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
     let mut second_trigger = empty_trigger;
     second_trigger.turn_id = tid(2);
     let AcceptedTurn::Accepted(detail2) = db.trigger_turn(&lock, second_trigger).unwrap() else {
@@ -254,8 +258,12 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
     .unwrap();
     db.start_request(&lock, key(tid(1), 1, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 1, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 1, 0), 0))),
+        now(),
+    )
+    .unwrap();
 
     // 校验 apply_context_op 的图片载荷守卫：
     // (a) 多余未引用图片被拒绝；
@@ -939,8 +947,12 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
         .unwrap();
         db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
             .unwrap();
-        db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 0), 0)), now())
-            .unwrap();
+        db.close_step(
+            &lock,
+            CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+            now(),
+        )
+        .unwrap();
         drop(lock);
         drop(db);
 

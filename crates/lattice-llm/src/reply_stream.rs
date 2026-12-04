@@ -354,43 +354,43 @@ mod tests {
 
     #[tokio::test]
     async fn protocol_completion_applies_input_zero_rules_and_gemini_defaults() {
-        use lattice_conversation::Protocol;
+        use lattice_conversation::{FinishReason, FinishReasonKind, Protocol};
         use serde_json::json;
         tokio::time::timeout(Duration::from_secs(5), async {
             for (name, protocol, frames, expected, finish) in [
                 ("messages zero preserves all known inputs", Protocol::Messages, vec![
                     (Some("message_start"), json!({"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":3}}})),
                     (Some("message_delta"), json!({"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0},"delta":{"stop_reason":"end_turn"}})),
-                ], json!([16,4,2,0,null]), Some("stop")),
+                ], json!([16,4,2,0,null]), Some(FinishReason::new(FinishReasonKind::Stop, "end_turn"))),
                 ("messages first report of zero inputs", Protocol::Messages, vec![
                     (Some("message_start"), json!({"message":{"usage":{}}})),
                     (Some("message_delta"), json!({"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3},"delta":{"stop_reason":"end_turn"}})),
-                ], json!([0,0,0,3,null]), Some("stop")),
+                ], json!([0,0,0,3,null]), Some(FinishReason::new(FinishReasonKind::Stop, "end_turn"))),
                 ("messages positive replaces inputs and null preserves", Protocol::Messages, vec![
                     (Some("message_start"), json!({"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}}})),
                     (Some("message_delta"), json!({"usage":{"input_tokens":12,"cache_read_input_tokens":5,"cache_creation_input_tokens":1,"output_tokens":3}})),
                     (Some("message_delta"), json!({"usage":{"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null},"delta":{"stop_reason":"end_turn"}})),
-                ], json!([18,5,1,3,null]), Some("stop")),
+                ], json!([18,5,1,3,null]), Some(FinishReason::new(FinishReasonKind::Stop, "end_turn"))),
                 ("gemini omitted zero fields", Protocol::GenerateContent, vec![
                     (None, json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2}})),
-                ], json!([8,0,null,2,0]), Some("stop")),
+                ], json!([8,0,null,2,0]), Some(FinishReason::new(FinishReasonKind::Stop, "STOP"))),
                 ("gemini thoughts exhaust output budget", Protocol::GenerateContent, vec![
                     (None, json!({"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":8,"thoughtsTokenCount":2}})),
-                ], json!([8,0,null,2,2]), Some("length")),
+                ], json!([8,0,null,2,2]), Some(FinishReason::new(FinishReasonKind::Length, "MAX_TOKENS"))),
                 ("gemini candidate safety", Protocol::GenerateContent, vec![
                     (None, json!({"candidates":[{"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":8}})),
-                ], json!([8,0,null,0,0]), Some("content_filter")),
+                ], json!([8,0,null,0,0]), Some(FinishReason::new(FinishReasonKind::ContentFilter, "SAFETY"))),
                 ("gemini missing prompt", Protocol::GenerateContent, vec![
                     (None, json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"toolUsePromptTokenCount":2,"thoughtsTokenCount":3}})),
-                ], json!([null,0,null,3,3]), Some("stop")),
+                ], json!([null,0,null,3,3]), Some(FinishReason::new(FinishReasonKind::Stop, "STOP"))),
                 ("gemini final block has no metadata", Protocol::GenerateContent, vec![
                     (None, json!({"usageMetadata":{"promptTokenCount":8}})),
                     (None, json!({"candidates":[{"finishReason":"STOP"}]})),
-                ], json!([8,0,null,0,0]), Some("stop")),
+                ], json!([8,0,null,0,0]), Some(FinishReason::new(FinishReasonKind::Stop, "STOP"))),
                 ("gemini explicit zero replaces", Protocol::GenerateContent, vec![
                     (None, json!({"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":5,"thoughtsTokenCount":2,"cachedContentTokenCount":3,"toolUsePromptTokenCount":1}})),
                     (None, json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0,"thoughtsTokenCount":0,"cachedContentTokenCount":0,"toolUsePromptTokenCount":0}})),
-                ], json!([0,0,null,0,0]), Some("stop")),
+                ], json!([0,0,null,0,0]), Some(FinishReason::new(FinishReasonKind::Stop, "STOP"))),
                 ("gemini interruption preserves unknown output", Protocol::GenerateContent, vec![
                     (None, json!({"usageMetadata":{"promptTokenCount":8}})),
                 ], json!([8,null,null,null,null]), None),
@@ -406,7 +406,7 @@ mod tests {
                 }
                 let events = assemble_reply_stream(None, Box::pin(stream::iter(input)), StreamControl::default()).collect::<Vec<_>>().await;
                 let Some(LlmEvent::Finished { outcome, report }) = events.last() else { panic!("{name}: {events:?}") };
-                assert_eq!(report.finish_reason.as_deref(), finish, "{name}");
+                assert_eq!(report.finish_reason, finish, "场景：{name}");
                 if finish.is_some() {
                     assert!(matches!(outcome, ReplyOutcome::Complete { .. }), "{name}: {outcome:?}");
                 } else {
@@ -421,7 +421,7 @@ mod tests {
 
     fn done() -> ProtocolEvent {
         ProtocolEvent::Done {
-            finish_reason: "stop".into(),
+            finish_reason: lattice_conversation::FinishReason::stop(),
         }
     }
     fn failure() -> ProtocolEvent {

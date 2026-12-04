@@ -45,6 +45,90 @@ fn tool_states(app: &App) -> Vec<ToolState> {
 }
 
 #[test]
+fn completed_warn_parks_in_dock_and_returns_once_to_transcript_on_escape() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    let mut completed = step(2, t, 0)
+        .completed_attempt(1)
+        .text("半截回答")
+        .finished()
+        .entry();
+    if let ConversationEntry::Step { summary, .. } = &mut completed {
+        summary.as_mut().unwrap().notice = Some(lattice_local::Notice {
+            level: NoticeLevel::Warn,
+            text: "模型达到输出上限，回复已截断".into(),
+        });
+    }
+    app.apply_view(entry_update(completed.clone()));
+    let status = app.dock.message().expect("完成警告应暂驻 Dock");
+    let expected = format!(
+        "turn {} 完成：模型达到输出上限，回复已截断",
+        &t.to_string()[..8]
+    );
+    assert_eq!(status.level, NoticeLevel::Warn);
+    assert_eq!(status.closing, Some((t, PublicTurnOutcome::Completed)));
+    assert_eq!(status.text, expected);
+    assert!(
+        !transcript(&app)
+            .lines()
+            .any(|line| line.trim() == format!("✓ {expected}"))
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::view::draw(frame, &mut app))
+        .unwrap();
+    let screen = buffer_text(terminal.backend().buffer());
+    assert!(screen.lines().any(|line| line.contains("── WARN ──")));
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim() == format!("✓ {expected}")),
+        "{screen}"
+    );
+    app.apply_action(KeyAction::Clear);
+    assert!(app.dock.shows_input());
+    assert_eq!(
+        transcript(&app)
+            .lines()
+            .filter(|line| line.trim() == format!("✓ {expected}"))
+            .count(),
+        1
+    );
+    app.apply_view(entry_update(completed));
+    assert!(app.dock.message().is_none(), "重复条目不应再次暂驻");
+    assert_eq!(
+        transcript(&app)
+            .lines()
+            .filter(|line| line.trim() == format!("✓ {expected}"))
+            .count(),
+        1
+    );
+
+    let mut clean = test_app(true);
+    open_view(
+        &mut clean,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    clean.apply_view(entry_update(
+        step(2, t, 0)
+            .completed_attempt(1)
+            .text("完整回答")
+            .finished()
+            .entry(),
+    ));
+    assert!(
+        clean.dock.message().is_none(),
+        "无 notice 的完成直接进入对话记录"
+    );
+}
+
+#[test]
 fn entries_replace_by_node_in_place_and_new_ones_append() {
     let mut app = test_app(true);
     let t = turn(1);

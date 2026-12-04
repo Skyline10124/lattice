@@ -73,7 +73,7 @@ fn oversized_complete_replies_are_rejected_without_partial_records() {
                     .collect();
                 db.register_calls(&lock, input, &ids, now()).map(|_| ())
             } else {
-                db.close_step(&lock, CloseStep::Finish(input), now())
+                db.close_step(&lock, CloseStep::Finish(Box::new(input)), now())
                     .map(|_| ())
             };
             let expected = if registration && case == 5 {

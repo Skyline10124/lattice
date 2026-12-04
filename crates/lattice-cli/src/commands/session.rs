@@ -1695,6 +1695,58 @@ mod session_cli {
     }
 
     #[test]
+    fn turn_output_renders_some_and_null_completed_attempt_finish_reason() {
+        let steps = [serde_json::json!({"kind":"length","raw":"max_tokens"}), serde_json::Value::Null]
+            .into_iter().enumerate().map(|(ordinal, reason)| serde_json::json!({
+                "node": ordinal + 2,
+                "key": {"turn_id":"10000000-0000-4000-8000-000000000001","ordinal":ordinal},
+                "progress":{"progress":"closed","end":{"end":"finish"}},
+                "end":{"end":"finish"},
+                "attempts":[{
+                    "attempt":0,"origin":{"protocol":"chat-completions","provider_id":"openai"},
+                    "usage":null,"usage_kind":"partial","cost":null,
+                    "progress":{"progress":"ended","end":{"end":"completed","finish_reason":reason},"diagnostic":null},
+                    "end":{"end":"completed","step":{"session_id":"11111111111141118111111111111111","turn_id":"10000000-0000-4000-8000-000000000001","model_step_ordinal":ordinal},"finish_reason":reason},"retry_delay_ms":null
+                }],
+                "slots":[],"updated_at":"2026-09-27T00:00:01Z"
+            })).collect::<Vec<_>>();
+        let turn: lattice_local::TurnDetail = serde_json::from_value(serde_json::json!({
+            "session_id":"11111111111141118111111111111111",
+            "turn_id":"10000000-0000-4000-8000-000000000001",
+            "start_node":2,"input_nodes":[1],"agent_name":"alpha",
+            "accepted_at":"2026-09-27T00:00:00Z","ended_at":"2026-09-27T00:00:01Z",
+            "summary":{"outcome":"completed","notice":{"level":"warn","text":"模型达到输出上限，回复已截断"},"progress":{"progress":"closed","end":{"end":"finish"}}},
+            "usage":lattice_local::UsageSummary::from_attempts([]),"steps":steps
+        })).unwrap();
+        let text = render_turn(&turn);
+        let summary: serde_json::Value = serde_json::from_str(
+            text.lines()
+                .find_map(|line| line.strip_prefix("summary="))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary["outcome"], "completed");
+        assert_eq!(
+            summary["notice"],
+            serde_json::json!({"level":"warn","text":"模型达到输出上限，回复已截断"})
+        );
+        let attempts = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("  attempt 0: "))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(attempts.len(), 2);
+        for (attempt, expected) in attempts.iter().zip([
+            serde_json::json!({"kind":"length","raw":"max_tokens"}),
+            serde_json::Value::Null,
+        ]) {
+            assert_eq!(attempt["end"]["finish_reason"], expected);
+            assert!(attempt["end"].get("finish_reason").is_some());
+            assert_eq!(attempt["progress"]["end"]["finish_reason"], expected);
+        }
+    }
+
+    #[test]
     fn turn_slot_output_uses_slot_state_reason_and_tool_identity_without_evidence() {
         let slot_json = serde_json::json!({
             "invocation_id": "10000000-0000-4000-8000-000000000001",

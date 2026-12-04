@@ -70,6 +70,7 @@ fn origin() -> AttemptOrigin {
 }
 fn reply(turn_id: TurnId) -> CompleteReply {
     CompleteReply {
+        finish_reason: lattice_conversation::FinishReason::tool_calls(),
         usage_kind: lattice_conversation::UsageCompleteness::Partial,
         cost: None,
         key: ModelAttemptKey {
@@ -408,7 +409,7 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
             };
             let mut events = lattice_llm::testing::parts_events(parts);
             events.push(ScriptEvent::Done {
-                finish_reason: "stop".into(),
+                finish_reason: lattice_conversation::FinishReason::stop(),
                 usage: None,
             });
             Ok(lattice_llm::testing::script_stream(source, events, control))
@@ -596,7 +597,7 @@ async fn first_acceptance_reopens_with_frozen_facts_and_used_turn_conflicts() {
                     content: "answer".into(),
                 },
                 ScriptEvent::Done {
-                    finish_reason: "stop".into(),
+                    finish_reason: lattice_conversation::FinishReason::stop(),
                     usage: None,
                 },
             ])
@@ -733,7 +734,7 @@ async fn stop_at_execution_boundary(boundary: StopBoundary, cancelled: bool) {
                 lattice_llm::testing::parts_events(message.parts)
                     .into_iter()
                     .chain([ScriptEvent::Done {
-                        finish_reason: "tool_calls".into(),
+                        finish_reason: lattice_conversation::FinishReason::tool_calls(),
                         usage: None,
                     }])
                     .collect(),
@@ -975,7 +976,7 @@ fn tool_call_events(
     lattice_llm::testing::parts_events(parts)
         .into_iter()
         .chain([lattice_llm::testing::ScriptEvent::Done {
-            finish_reason: "tool_calls".into(),
+            finish_reason: lattice_conversation::FinishReason::tool_calls(),
             usage: None,
         }])
         .collect()

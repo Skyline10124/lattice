@@ -591,7 +591,7 @@ impl CompatiblePeerFixture {
                             "epoch": "epoch-diff-build",
                             "build_id": "000000000000",
                             "protocol_version": frontend_version,
-                            "store_format_version": 11,
+                            "store_format_version": 12,
                             "stopping": false,
                             "owners": 0,
                             "unconfirmed_operations": 0,
@@ -2358,4 +2358,156 @@ fn fast_daemon_store_preflight_newer() {
 #[test]
 fn fast_daemon_store_preflight_current() {
     check_daemon_store_preflight(StoreKind::Current);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v11_fixture() {
+    let spec = ScenarioSpec::direct_local("daemon-store-upgrade-v11");
+    let world = ScenarioWorld::new(&spec.name).unwrap();
+    let budget = world.budget(&spec);
+    let mut evidence =
+        ScenarioEvidence::new(&world, &spec.name, [FAKE_API_KEY.to_owned()]).unwrap();
+    let result = (|| -> Result<(), String> {
+        let rig = InstallRig::setup(&world, "store-upgrade-v11", true)?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lattice-session/tests/fixtures/store-format/v11.redb");
+        let bytes = fs::read(fixture).map_err(|e| e.to_string())?;
+        let directory = world.session_store_dir();
+        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let store = directory.join("lattice.redb");
+        let backup = directory.join("lattice.redb.v11.bak");
+        let old_backup = directory.join("lattice.redb.v10.bak");
+        for path in [&store, &old_backup] {
+            fs::write(path, &bytes).map_err(|e| e.to_string())?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        let before = support::snapshot_redb_meta(&store)?;
+        let version_row = |version: u32| {
+            let mut value = version.to_be_bytes().to_vec();
+            value.extend_from_slice(version.to_string().as_bytes());
+            ("store_format_version".to_owned(), value)
+        };
+        if !before.1.contains(&version_row(11)) {
+            return Err("升级前夹具必须为 v11".into());
+        }
+        world.start_daemon().map_err(|e| e.to_string())?;
+        let refused = rig.run_lattice(
+            &world,
+            &["daemon", "restart"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command("非交互重启未授权升级", &refused);
+        assert_exit_code(&refused, 1).map_err(|e| e.to_string())?;
+        assert_full_output(&refused.stdout, "已重启服务 lattice.service\n", "stdout")?;
+        assert_full_output(
+            &refused.stderr,
+            &format!(
+                "会话库需要从版本 11 升级到版本 12\n升级前的副本将保存到：{}\n升级成功后将删除以下旧副本：\n  {}\n命令不在终端中运行，会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\n",
+                backup.display(),
+                old_backup.display()
+            ),
+            "stderr",
+        )?;
+        if support::snapshot_redb_meta(&store)? != before
+            || backup.exists()
+            || !old_backup.is_file()
+        {
+            return Err("未确认时原库、旧副本应保持原样且不生成新副本".into());
+        }
+        let upgraded = rig.run_lattice(
+            &world,
+            &["daemon", "restart", "--upgrade-store"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command("显式升级 v11 到 v12", &upgraded);
+        assert_exit_code(&upgraded, 0).map_err(|e| e.to_string())?;
+        assert_full_output(
+            &upgraded.stdout,
+            &format!(
+                "已重启服务 lattice.service\n会话库已从版本 11 升级到版本 12\n升级前的副本已保存到：{}\n已删除以下旧副本：\n  {}\n",
+                backup.display(),
+                old_backup.display()
+            ),
+            "stdout",
+        )?;
+        assert_full_output(&upgraded.stderr, "", "stderr")?;
+        if fs::read(&backup).map_err(|e| e.to_string())? != bytes || old_backup.exists() {
+            return Err("升级必须保留逐字节相同的 v11 副本并删除 v10 副本".into());
+        }
+        if !support::snapshot_redb_meta(&store)?
+            .1
+            .contains(&version_row(12))
+        {
+            return Err("升级后元信息必须为 v12".into());
+        }
+        let listed = rig.run_lattice(
+            &world,
+            &["--json", "session", "list"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command("查询升级后的历史会话", &listed);
+        assert_exit_code(&listed, 0).map_err(|e| e.to_string())?;
+        let sessions: serde_json::Value =
+            serde_json::from_slice(&listed.stdout).map_err(|e| e.to_string())?;
+        let mut ids = sessions
+            .as_array()
+            .ok_or("会话列表必须是数组")?
+            .iter()
+            .map(|session| session["session_id"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        ids.sort();
+        if ids
+            != [
+                "00000000000000000000000000000001",
+                "00000000000000000000000000000002",
+            ]
+        {
+            return Err(format!("升级后应保留两个历史会话：{sessions}"));
+        }
+        for tid in [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+        ] {
+            let detail = rig.run_lattice(
+                &world,
+                &["--json", "session", "turn", tid],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command(format!("查询历史轮次 {tid}"), &detail);
+            assert_exit_code(&detail, 0).map_err(|e| e.to_string())?;
+            let turn: serde_json::Value =
+                serde_json::from_slice(&detail.stdout).map_err(|e| e.to_string())?;
+            if turn["summary"]["outcome"] != "completed" || !turn["summary"]["notice"].is_null() {
+                return Err(format!("旧轮次应保持完成且无 notice：{turn}"));
+            }
+            let attempts = turn["steps"]
+                .as_array()
+                .ok_or("历史轮次必须有步骤数组")?
+                .iter()
+                .flat_map(|step| step["attempts"].as_array().into_iter().flatten())
+                .collect::<Vec<_>>();
+            if attempts.is_empty() {
+                return Err("历史轮次必须有已完成尝试".into());
+            }
+            for attempt in attempts {
+                for end in [&attempt["end"], &attempt["progress"]["end"]] {
+                    if end["end"] != "completed"
+                        || end.get("finish_reason") != Some(&serde_json::Value::Null)
+                    {
+                        return Err(format!(
+                            "历史完成尝试应显式保留 finish_reason: null：{attempt}"
+                        ));
+                    }
+                }
+            }
+        }
+        world
+            .stop_daemon()
+            .map_err(|e| format!("停止隔离后台失败：{e:?}"))?;
+        Ok(())
+    })();
+    evidence.finish_report(result.err()).unwrap();
 }

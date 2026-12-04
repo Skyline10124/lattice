@@ -25,11 +25,12 @@ pub use lattice_context::{
     OperatedNode, PathNodeKind, ToolResultText,
 };
 pub use lattice_conversation::{
-    BoundToolCall, CostEstimate, CostSummary, Effort, ImageMediaType, ImageRef, InputModality,
-    InvocationId, MAX_IMAGE_BYTES, MessageRole, MessageSemantic, ModelAttemptKey, ModelId,
-    ModelIdError, ModelRef, ModelRefError, NativeMessage, ProviderId, ProviderIdError,
-    ResultPayload, SessionId, StepContent, StoredToolResult, SuccessContent, TokenSummary,
-    TokenUsage, ToolError, ToolResultOutcome, TurnId, UsageCompleteness,
+    BoundToolCall, CostEstimate, CostSummary, Effort, FinishReason, FinishReasonKind,
+    ImageMediaType, ImageRef, InputModality, InvocationId, MAX_FINISH_REASON_RAW_BYTES,
+    MAX_IMAGE_BYTES, MessageRole, MessageSemantic, ModelAttemptKey, ModelId, ModelIdError,
+    ModelRef, ModelRefError, NativeMessage, ProviderId, ProviderIdError, ResultPayload, SessionId,
+    StepContent, StoredToolResult, SuccessContent, TokenSummary, TokenUsage, ToolError,
+    ToolResultOutcome, TurnId, UsageCompleteness,
 };
 pub use lattice_ipc::ipc::{current_protocol_version, format_incompatible_peer};
 pub use lattice_ipc::{

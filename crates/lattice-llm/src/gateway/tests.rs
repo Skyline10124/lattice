@@ -3913,3 +3913,61 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
         );
     }
 }
+
+#[tokio::test]
+async fn finish_reason_logs_completion_absence_and_redaction() {
+    use serde_json::json;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (raw, interrupted) in [
+            (Some("stop"), false),
+            (None, false),
+            (None, true),
+            (Some("custom-current-key-end"), false),
+            (Some("custom-sk-unknown-provider-key-123456"), false),
+        ] {
+            let server = Server::start(false).await;
+            let directory = private_dir();
+            configure(directory.path(), &server.url, "chat-completions", "bearer");
+            crate::auth::AuthStore::new(directory.path().into()).set("test", "current-key").unwrap();
+            let frame = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":raw}]});
+            let mut body = format!("data: {frame}\n\n");
+            if interrupted {
+                body.push_str("data: {\"error\":{\"message\":\"失败\"}}\n\n");
+            } else if raw.is_some() {
+                body.push_str("data: [DONE]\n\n");
+            }
+            server.respond(format!("HTTP/1.1 200 OK\r\nx-request-id: req-current-key\r\nContent-Length: {}\r\n\r\n{body}", body.len()), false);
+            let gateway = RequestGateway::new(directory.path().into(), vec![]).unwrap();
+            let (events, logs) = capture_logs(async {
+                gateway.open_turn().stream_chat(request("test"), StreamControl::default()).await.unwrap().collect::<Vec<_>>().await
+            }).await;
+            let Some(LlmEvent::Finished { outcome, report }) = events.last() else { panic!("应交付终态") };
+            assert!(!logs.contains("current-key"), "日志不得泄露凭据");
+            assert!(
+                !logs.contains("sk-unknown-provider-key-123456"),
+                "日志不得泄露未知形状凭据"
+            );
+            assert!(logs.contains("request_id=\"req-[REDACTED]\""));
+            if let Some(raw) = raw {
+                assert!(matches!(outcome, ReplyOutcome::Complete { .. }));
+                let (kind, safe_raw) = match raw {
+                    "stop" => ("stop", "stop"),
+                    "custom-current-key-end" => ("other", "custom-[REDACTED]-end"),
+                    "custom-sk-unknown-provider-key-123456" => ("other", "custom-[REDACTED]"),
+                    other => panic!("未预期测试输入：{other}"),
+                };
+                assert_eq!(serde_json::to_value(&report.finish_reason).unwrap(), json!({"kind":kind,"raw":safe_raw}), "报告应保存脱敏后的结束原因");
+                assert!(logs.contains(&format!("finish_reason_kind=\"{kind}\"")), "日志缺少结束类别");
+                assert!(logs.contains(&format!("finish_reason_raw=\"{safe_raw}\"")), "日志缺少脱敏原值");
+                assert_eq!(logs.matches("provider stream completed").count(), 1);
+                assert!(!logs.contains("provider stream ended without finish_reason"));
+            } else {
+                assert!(matches!(outcome, ReplyOutcome::Interrupted { .. }));
+                assert_eq!(report.finish_reason, None);
+                assert_eq!(logs.matches("provider stream ended without finish_reason").count(), 1);
+                assert!(logs.contains("finish_reason=None"));
+                assert!(!logs.contains("provider stream completed"));
+            }
+        }
+    }).await.unwrap();
+}

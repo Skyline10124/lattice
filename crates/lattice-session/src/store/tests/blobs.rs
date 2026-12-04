@@ -26,7 +26,7 @@ fn assistant_replies_with_images_are_rejected_without_mutating_records() {
     let mut finish_reply = reply(key(tid(1), 0, 0), 0);
     finish_reply.message.parts.push(image_part.clone());
     let finish_err = db
-        .close_step(&lock, CloseStep::Finish(finish_reply), now())
+        .close_step(&lock, CloseStep::Finish(Box::new(finish_reply)), now())
         .expect_err("Finish 回复包含图片时必须拒绝");
     assert!(
         matches!(
@@ -581,14 +581,14 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
             err,
             StoreError::UnsupportedVersion {
                 found,
-                supported: 11,
+                supported: VERSION,
                 ..
             } if found == old_ver
         ));
     }
 
     // 2. blobs 值版本头不是 11 时，打开与 with_blob 均报 UnsupportedVersion。
-    for bad_ver in [10_u32, 12_u32] {
+    for bad_ver in [11_u32, 13_u32] {
         let (_dir, layout) = seed_store();
         {
             let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
@@ -609,7 +609,7 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
             StoreError::UnsupportedVersion {
                 ref table,
                 found,
-                supported: 11,
+                supported: VERSION,
                 ..
             } if table == "blobs" && found == bad_ver
         ));

@@ -80,6 +80,11 @@ Step、尝试和调用槽位最后到达的阶段，只前进。最后一个阶�
 见[预留、progress 与结论](../architecture/session/README.md#预留progress-与结论)。
 _Avoid_: ActiveStep, PendingTurn, completion marker
 
+**FinishReason**:
+模型停止生成的原因，由 `lattice-conversation` 持有的纯数据 `{ kind: FinishReasonKind, raw: String }` 表达，随已完成尝试 `AttemptEnd::Completed` 保存。`kind` 分为 8 类，`raw` 是不超过 64 字节的单行脱敏原值；与说明 LATTICE 为什么中断尝试或步骤的 `StopCause` 分开。
+归一规则见[适配器的职责](../architecture/llm/protocols.md#适配器的职责)，结局推导见[关闭 Step 与 Turn](../architecture/session/steps.md#关闭-step-与-turn)。
+_Avoid_: StopCause, TurnOutcome, provider error
+
 **TurnSummary**:
 一轮结局的公开读取投影 `{ outcome, notice, progress }`，每次读取从最后一个 Step 节点得出，不另存。
 见[关闭 Step 与 Turn](../architecture/session/steps.md#关闭-step-与-turn)。

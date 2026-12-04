@@ -32,7 +32,7 @@ pub enum ScriptEvent {
         index: usize,
     },
     Done {
-        finish_reason: String,
+        finish_reason: lattice_conversation::FinishReason,
         usage: Option<lattice_conversation::TokenUsage>,
     },
     Failure {

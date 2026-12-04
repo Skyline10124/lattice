@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use lattice_conversation::{Protocol, ReplayOrigin, canonical_json};
+use lattice_conversation::{
+    FinishReason, FinishReasonKind, Protocol, ReplayOrigin, canonical_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -581,12 +583,14 @@ impl InteractionsSseParser {
                 }
                 self.stopped = true;
                 events.push(ProtocolEvent::Done {
-                    finish_reason: match status.as_str() {
-                        "requires_action" => "tool_calls",
-                        "incomplete" => "incomplete",
-                        _ => "stop",
-                    }
-                    .into(),
+                    finish_reason: FinishReason::new(
+                        match status.as_str() {
+                            "requires_action" => FinishReasonKind::ToolCalls,
+                            "incomplete" => FinishReasonKind::Incomplete,
+                            _ => FinishReasonKind::Stop,
+                        },
+                        &status,
+                    ),
                 });
             }
             "failed" => return Err(api_errors(&interaction.errors)),

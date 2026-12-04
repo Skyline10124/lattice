@@ -18,7 +18,8 @@ use crate::reply_stream::{ProtocolStream, StreamControl, assemble_reply_stream};
 use crate::sse;
 use crate::stub::{LlmError, LlmStream};
 use crate::transport;
-use crate::types::ChatRequest;
+use crate::types::{ChatRequest, LlmEvent};
+use lattice_conversation::FinishReason;
 
 /// 兜底总时限，与 profile `timeout_secs` 的上限一致；流的实际时限由 Turn deadline 约束。
 const HTTP_REQUEST_BACKSTOP: Duration = Duration::from_secs(86_400);
@@ -942,7 +943,7 @@ pub(crate) async fn dispatch(
         headers_ms = started.elapsed().as_millis() as u64,
         "provider responded"
     );
-    // 提前构造 Redactor 后即可释放原始凭据快照，既用于非 2xx 信封字段脱敏，也用于 2xx 流内错误脱敏。
+    // 提前构造 Redactor 后即可释放原始凭据快照，用于非 2xx 信封字段、2xx 流内错误与结束原因原值脱敏。
     let stream_redactor = credentials.redactor(lattice_redact::ShapePolicy::Full);
     drop(credentials);
     if !status.is_success() {
@@ -963,6 +964,8 @@ pub(crate) async fn dispatch(
     }
     let body_stream = response.bytes_stream();
     let stream = stream_sse_response(Box::pin(body_stream), parser, endpoint.client.clone());
+    let log_provider = provider.clone();
+    let log_request_id = request_id.clone();
     let input = Box::pin(stream.map(move |event| match event {
         ProtocolEvent::ResponsesError { code, message } => {
             let failure = transport::responses_error(
@@ -1002,17 +1005,39 @@ pub(crate) async fn dispatch(
         ))),
         ProtocolEvent::Done { finish_reason } => {
             guard.finish();
-            tracing::debug!(
-                provider,
-                request_id = request_id.as_deref(),
-                total_ms = started.elapsed().as_millis() as u64,
-                "provider stream completed"
-            );
+            let redacted = stream_redactor.redact(finish_reason.raw());
+            let finish_reason = if redacted == finish_reason.raw() {
+                finish_reason
+            } else {
+                FinishReason::new(finish_reason.kind(), &redacted)
+            };
             ProtocolEvent::Done { finish_reason }
         }
         other => other,
     }));
-    Ok(assemble_reply_stream(Some(origin), input, control))
+    let output = assemble_reply_stream(Some(origin), input, control).inspect(move |event| {
+        if let LlmEvent::Finished { report, .. } = event {
+            if let Some(finish_reason) = &report.finish_reason {
+                tracing::debug!(
+                    provider = log_provider.as_str(),
+                    request_id = log_request_id.as_deref(),
+                    finish_reason_kind = finish_reason.kind().as_str(),
+                    finish_reason_raw = finish_reason.raw(),
+                    total_ms = started.elapsed().as_millis() as u64,
+                    "provider stream completed"
+                );
+            } else {
+                tracing::debug!(
+                    provider = log_provider.as_str(),
+                    request_id = log_request_id.as_deref(),
+                    finish_reason = ?report.finish_reason,
+                    total_ms = started.elapsed().as_millis() as u64,
+                    "provider stream ended without finish_reason"
+                );
+            }
+        }
+    });
+    Ok(Box::pin(output))
 }
 
 /// 发送请求前开始守护 client；发送失败或被中止、错误正文未读完，以及 SSE 未交付
@@ -2624,11 +2649,12 @@ mod tests {
 
     #[tokio::test]
     async fn interactions_named_frames_and_large_content_use_the_shared_assembler() {
+        use lattice_conversation::FinishReasonKind;
         let fixture =
             include_str!("../tests/fixtures/projection/interactions_stream.sse").to_owned();
         let mut streams = vec![(
             fixture,
-            "tool_calls",
+            FinishReason::new(FinishReasonKind::ToolCalls, "requires_action"),
             Some(lattice_conversation::TokenUsage {
                 input: Some(12),
                 cache_read: Some(4),
@@ -2660,13 +2686,19 @@ mod tests {
                 })
                 .collect();
             assert!(raw.len() > 2 * 1024 * 1024);
-            streams.push((raw, "stop", None, None, None));
+            streams.push((
+                raw,
+                FinishReason::new(FinishReasonKind::Stop, "completed"),
+                None,
+                None,
+                None,
+            ));
         }
         let summary = "**Calculating Arrival Time**\n\nI've got the core objective crystal clear: determine the train's arrival time, presenting the solution in a concise sentence. Currently, I'm focusing on extracting the necessary data points – the departure time, trip duration, and delay. I see the input clearly. I'm moving toward the calculation and output formatting step.\n\n\n";
         streams.extend([
             (
                 include_str!("../tests/fixtures/projection/interactions_function_call.sse").into(),
-                "tool_calls",
+                FinishReason::new(FinishReasonKind::ToolCalls, "requires_action"),
                 Some(lattice_conversation::TokenUsage {
                     input: Some(80),
                     cache_read: Some(0),
@@ -2682,7 +2714,7 @@ mod tests {
             ),
             (
                 include_str!("../tests/fixtures/projection/interactions_thought_and_text.sse").into(),
-                "stop",
+                FinishReason::new(FinishReasonKind::Stop, "completed"),
                 Some(lattice_conversation::TokenUsage {
                     input: Some(51),
                     cache_read: Some(0),
@@ -2698,7 +2730,7 @@ mod tests {
             ),
             (
                 include_str!("../tests/fixtures/projection/interactions_thought_summary.sse").into(),
-                "stop",
+                FinishReason::new(FinishReasonKind::Stop, "completed"),
                 Some(lattice_conversation::TokenUsage {
                     input: Some(43),
                     cache_read: Some(0),
@@ -2739,7 +2771,7 @@ mod tests {
             let Some(crate::LlmEvent::Finished { outcome, report }) = events.last() else {
                 panic!("missing terminal event: {:?}", events.last())
             };
-            assert_eq!(report.finish_reason.as_deref(), Some(finish_reason));
+            assert_eq!(report.finish_reason, Some(finish_reason));
             assert_eq!(report.usage, usage);
             let crate::ReplyOutcome::Complete { message } = outcome else {
                 panic!("complete: {outcome:?}")

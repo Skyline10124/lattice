@@ -261,7 +261,7 @@ pub(super) fn turn(r: &Records, s: SessionId, t: TurnId) -> Result<()> {
             if !matches!(
                 completed.progress,
                 AttemptProgress::Ended {
-                    end: AttemptEnd::Completed,
+                    end: AttemptEnd::Completed { .. },
                     ..
                 }
             ) {

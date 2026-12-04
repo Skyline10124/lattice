@@ -17,6 +17,6 @@ status: active
 
 ## 断言
 
-- 错误分别返回 `legacy_stores`（列出旧库路径）或 `unsupported_version`（附路径、`found = 10`、`supported = 11`）。
+- 错误分别返回 `legacy_stores`（列出旧库路径）或 `unsupported_version`（附路径、`found = 10`、`supported = 12`）。
 - 状态根中没有新建的 `lattice.redb`（已有 v10 `lattice.redb` 时领域表与元信息记录保持不变），旧库内容不变，provider 没有收到请求。
 - 记录错误输出、退出状态与状态根中的文件摘要。

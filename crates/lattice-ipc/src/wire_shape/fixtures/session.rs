@@ -15,10 +15,10 @@ use lattice_context::{
     NodeStatus, OperatedNode, PathNodeKind,
 };
 use lattice_conversation::{
-    BoundToolCall, CostEstimate, CostSummary, IndeterminateCause, MessagePart, MessageRole,
-    MessageSemantic, ModelMessageAddress, NativeMessage, ReplayOrigin, ResultPayload, SessionId,
-    StepContent, StoredToolResult, SuccessContent, TokenSummary, TokenUsage, ToolResultOutcome,
-    TurnId, UsageCompleteness, UsageSummary,
+    BoundToolCall, CostEstimate, CostSummary, FinishReason, FinishReasonKind, IndeterminateCause,
+    MessagePart, MessageRole, MessageSemantic, ModelMessageAddress, NativeMessage, ReplayOrigin,
+    ResultPayload, SessionId, StepContent, StoredToolResult, SuccessContent, TokenSummary,
+    TokenUsage, ToolResultOutcome, TurnId, UsageCompleteness, UsageSummary,
 };
 use lattice_session::store::{
     AttemptDetail, AttemptEnd, AttemptEndDetail, AttemptProgressDetail, BindingIdentity,
@@ -213,14 +213,20 @@ fn binding_identity_for_call(
     }
 }
 
-fn completed_attempt(usage: TokenUsage, cost: CostEstimate) -> AttemptFixture {
+fn completed_attempt(
+    finish_reason: FinishReason,
+    usage: TokenUsage,
+    cost: CostEstimate,
+) -> AttemptFixture {
     AttemptFixture {
         origin: replay_origin_openai(),
         usage: Some(usage),
         usage_kind: UsageCompleteness::Complete,
         cost: Some(cost),
         outcome: AttemptOutcomeFixture::Ended {
-            end: AttemptEnd::Completed,
+            end: AttemptEnd::Completed {
+                finish_reason: Some(finish_reason),
+            },
             provider_error: None,
         },
         retry_delay_ms: None,
@@ -388,7 +394,10 @@ fn hand_project_attempt(
                 diagnostic: provider_error.clone(),
             };
             let end_detail = match end {
-                AttemptEnd::Completed => AttemptEndDetail::Completed { step: step_address },
+                AttemptEnd::Completed { finish_reason } => AttemptEndDetail::Completed {
+                    step: step_address,
+                    finish_reason: finish_reason.clone(),
+                },
                 AttemptEnd::Stopped { cause } => AttemptEndDetail::Stopped {
                     cause: cause.clone(),
                     diagnostic: provider_error.clone(),
@@ -441,17 +450,115 @@ fn hand_effective_step_end(progress: &StepProgress, slots: &[SlotFixture]) -> St
 
 /// 按 `steps.md` 与 `recovery.md` 手写 Step/Turn 结论摘要。
 fn hand_turn_summary(
+    step_ordinal: u32,
+    reply: Option<&NativeMessage<BoundToolCall>>,
     progress: &StepProgress,
     attempts: &[AttemptFixture],
     slots: &[SlotFixture],
 ) -> TurnSummary {
     let end = hand_effective_step_end(progress, slots);
     match end {
-        StepEnd::Finish => TurnSummary {
-            outcome: PublicTurnOutcome::Completed,
-            notice: None,
-            progress: progress.clone(),
-        },
+        StepEnd::Finish => {
+            let reply = reply.expect("Finish 场景必须包含完整回复");
+            let has_text = reply.parts.iter().any(
+                |part| matches!(&part.semantic, MessageSemantic::Text { text } if !text.is_empty()),
+            );
+            let has_reasoning = reply
+                .parts
+                .iter()
+                .any(|part| matches!(&part.semantic, MessageSemantic::Reasoning { .. }));
+            let AttemptOutcomeFixture::Ended {
+                end: AttemptEnd::Completed { finish_reason },
+                ..
+            } = &attempts.last().expect("Finish 必须有尝试").outcome
+            else {
+                panic!("Finish 必须有 completed 尝试");
+            };
+            let kind = finish_reason.as_ref().map(FinishReason::kind);
+            let text = match kind {
+                Some(FinishReasonKind::ContentFilter) => {
+                    Some("模型回复已被内容过滤拦截".to_owned())
+                }
+                Some(FinishReasonKind::Refusal) => Some("模型已拒绝回答".to_owned()),
+                Some(FinishReasonKind::Length) => Some(
+                    if has_text {
+                        "模型达到输出上限，回复已截断"
+                    } else {
+                        "模型达到输出上限，未生成正文"
+                    }
+                    .to_owned(),
+                ),
+                Some(FinishReasonKind::ContextWindowExceeded) => Some(
+                    if has_text {
+                        "模型上下文窗口已满，回复已截断"
+                    } else {
+                        "模型上下文窗口已满，未生成正文"
+                    }
+                    .to_owned(),
+                ),
+                Some(FinishReasonKind::Incomplete) => Some(
+                    if has_text {
+                        "模型回复未完整结束"
+                    } else {
+                        "模型回复未完整结束，未生成正文"
+                    }
+                    .to_owned(),
+                ),
+                Some(FinishReasonKind::Other) => {
+                    let raw = finish_reason.as_ref().expect("Other 必有原因").raw();
+                    let suffix = if raw.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{raw}）")
+                    };
+                    Some(format!(
+                        "模型以未识别的原因停止{suffix}{}",
+                        if has_text { "" } else { "，未生成正文" }
+                    ))
+                }
+                Some(FinishReasonKind::ToolCalls) => Some(
+                    if has_text {
+                        "模型声明工具调用但未返回调用内容"
+                    } else {
+                        "模型声明工具调用但未返回调用内容，未生成正文"
+                    }
+                    .to_owned(),
+                ),
+                Some(FinishReasonKind::Stop) | None => {
+                    if has_text {
+                        None
+                    } else if has_reasoning {
+                        Some("模型仅输出推理内容，未生成正文".to_owned())
+                    } else if step_ordinal == 0 {
+                        Some("模型未返回任何内容".to_owned())
+                    } else {
+                        None
+                    }
+                }
+            };
+            let failed = text.is_some()
+                && (!has_text
+                    || matches!(
+                        kind,
+                        Some(FinishReasonKind::ContentFilter | FinishReasonKind::Refusal)
+                    ));
+            TurnSummary {
+                outcome: if failed {
+                    PublicTurnOutcome::Failed
+                } else {
+                    PublicTurnOutcome::Completed
+                },
+                notice: text.map(|text| Notice {
+                    level: if failed {
+                        NoticeLevel::Error
+                    } else {
+                        NoticeLevel::Warn
+                    },
+                    text,
+                }),
+                progress: progress.clone(),
+            }
+        }
         StepEnd::Continue => panic!("Continue 步骤不是轮次终态，不应生成 TurnSummary"),
         StepEnd::Stop { cause } => {
             if cause == StopCause::Cancelled {
@@ -692,6 +799,8 @@ fn build_scenario(spec: TurnSpec) -> BuiltScenario {
             None
         } else {
             Some(hand_turn_summary(
+                step_ordinal,
+                step_spec.reply.as_ref(),
                 &step_spec.progress,
                 &step_spec.attempts,
                 &step_spec.slots,
@@ -715,8 +824,13 @@ fn build_scenario(spec: TurnSpec) -> BuiltScenario {
     }
 
     let last_step = spec.steps.last().expect("至少存在一个 Step");
-    let turn_summary =
-        hand_turn_summary(&last_step.progress, &last_step.attempts, &last_step.slots);
+    let turn_summary = hand_turn_summary(
+        (total_steps - 1) as u32,
+        last_step.reply.as_ref(),
+        &last_step.progress,
+        &last_step.attempts,
+        &last_step.slots,
+    );
     let usage = hand_usage_summary(&all_attempts);
     let tip_node_id = NodeId(input_node_id.0 + total_steps as u64);
 
@@ -854,7 +968,11 @@ pub(super) fn scenario_success_tool_then_finish() -> BuiltScenario {
                 progress: StepProgress::Closed {
                     end: StepEnd::Continue,
                 },
-                attempts: vec![completed_attempt(token_usage_full(), cost_estimate_exact())],
+                attempts: vec![completed_attempt(
+                    FinishReason::tool_calls(),
+                    token_usage_full(),
+                    cost_estimate_exact(),
+                )],
                 reply: Some(step_0_reply),
                 slots: vec![slot],
                 updated_at: ts_step_0(),
@@ -864,6 +982,7 @@ pub(super) fn scenario_success_tool_then_finish() -> BuiltScenario {
                     end: StepEnd::Finish,
                 },
                 attempts: vec![completed_attempt(
+                    FinishReason::stop(),
                     TokenUsage {
                         input: Some(1550),
                         cache_read: Some(1200),
@@ -906,7 +1025,11 @@ pub(super) fn scenario_retry_then_success() -> BuiltScenario {
             },
             attempts: vec![
                 retryable_failed_attempt_full(),
-                completed_attempt(token_usage_full(), cost_estimate_exact()),
+                completed_attempt(
+                    FinishReason::stop(),
+                    token_usage_full(),
+                    cost_estimate_exact(),
+                ),
             ],
             reply: Some(final_reply),
             slots: Vec::new(),
@@ -957,7 +1080,11 @@ pub(super) fn scenario_tool_failed() -> BuiltScenario {
                 progress: StepProgress::Closed {
                     end: StepEnd::Continue,
                 },
-                attempts: vec![completed_attempt(token_usage_full(), cost_estimate_exact())],
+                attempts: vec![completed_attempt(
+                    FinishReason::tool_calls(),
+                    token_usage_full(),
+                    cost_estimate_exact(),
+                )],
                 reply: Some(step_0_reply),
                 slots: vec![failed_slot],
                 updated_at: ts_step_0(),
@@ -966,7 +1093,11 @@ pub(super) fn scenario_tool_failed() -> BuiltScenario {
                 progress: StepProgress::Closed {
                     end: StepEnd::Finish,
                 },
-                attempts: vec![completed_attempt(token_usage_full(), cost_estimate_exact())],
+                attempts: vec![completed_attempt(
+                    FinishReason::stop(),
+                    token_usage_full(),
+                    cost_estimate_exact(),
+                )],
                 reply: Some(step_1_reply),
                 slots: Vec::new(),
                 updated_at: ts_ended(),
@@ -1026,7 +1157,11 @@ pub(super) fn scenario_cancelled() -> BuiltScenario {
                     cause: StopCause::Cancelled,
                 },
             },
-            attempts: vec![completed_attempt(token_usage_full(), cost_estimate_exact())],
+            attempts: vec![completed_attempt(
+                FinishReason::tool_calls(),
+                token_usage_full(),
+                cost_estimate_exact(),
+            )],
             reply: Some(reply),
             slots: vec![slot_0, slot_1],
             updated_at: ts_ended(),
@@ -1113,7 +1248,11 @@ pub(super) fn scenario_orphan_executing() -> BuiltScenario {
         user_parts: user_text_parts("依次读取两个文件"),
         steps: vec![StepSpec {
             progress: StepProgress::Executing,
-            attempts: vec![completed_attempt(token_usage_full(), cost_estimate_exact())],
+            attempts: vec![completed_attempt(
+                FinishReason::tool_calls(),
+                token_usage_full(),
+                cost_estimate_exact(),
+            )],
             reply: Some(reply),
             slots: vec![slot_0, slot_1],
             updated_at: ts_step_0(),
@@ -1152,7 +1291,11 @@ pub(super) fn scenario_indeterminate_no_result() -> BuiltScenario {
                     cause: StopCause::Deadline,
                 },
             },
-            attempts: vec![completed_attempt(token_usage_full(), cost_estimate_exact())],
+            attempts: vec![completed_attempt(
+                FinishReason::tool_calls(),
+                token_usage_full(),
+                cost_estimate_exact(),
+            )],
             reply: Some(reply),
             slots: vec![started_slot],
             updated_at: ts_ended(),
@@ -1408,7 +1551,7 @@ pub(super) fn register(book: &mut CaseBook) {
         book,
         "attempt_end",
         AttemptEnd {
-            ("completed", AttemptEnd::Completed => AttemptEnd::Completed),
+            ("completed", AttemptEnd::Completed { .. } => AttemptEnd::Completed { finish_reason: Some(FinishReason::stop()) }),
             (
                 "stopped",
                 AttemptEnd::Stopped { .. } => AttemptEnd::Stopped {
@@ -1416,6 +1559,13 @@ pub(super) fn register(book: &mut CaseBook) {
                 }
             ),
         }
+    );
+
+    book.insert(
+        "fragment/attempt_end/completed_legacy",
+        &AttemptEnd::Completed {
+            finish_reason: None,
+        },
     );
 
     let step_address = ModelMessageAddress {
@@ -1449,6 +1599,7 @@ pub(super) fn register(book: &mut CaseBook) {
                 "completed",
                 AttemptEndDetail::Completed { .. } => AttemptEndDetail::Completed {
                     step: step_address,
+                    finish_reason: Some(FinishReason::stop()),
                 }
             ),
             (
@@ -1459,6 +1610,14 @@ pub(super) fn register(book: &mut CaseBook) {
                 }
             ),
         }
+    );
+
+    book.insert(
+        "fragment/attempt_end_detail/completed_legacy",
+        &AttemptEndDetail::Completed {
+            step: step_address,
+            finish_reason: None,
+        },
     );
 
     enum_fragments!(
@@ -1547,6 +1706,28 @@ pub(super) fn register(book: &mut CaseBook) {
     let turn_summary_full = indeterminate.turn_detail.summary.clone();
     let turn_summary_minimal = success.turn_detail.summary.clone();
     book.insert_struct_pair("turn_summary", &turn_summary_full, &turn_summary_minimal);
+    book.insert(
+        "fragment/turn_summary/completed_with_warn",
+        &hand_turn_summary(
+            0,
+            Some(&NativeMessage::new(
+                MessageRole::Assistant,
+                Some(replay_origin_openai()),
+                vec![MessagePart::semantic_only(MessageSemantic::Text {
+                    text: "截断正文".into(),
+                })],
+            )),
+            &StepProgress::Closed {
+                end: StepEnd::Finish,
+            },
+            &[completed_attempt(
+                FinishReason::new(FinishReasonKind::Length, "length"),
+                token_usage_full(),
+                cost_estimate_exact(),
+            )],
+            &[],
+        ),
+    );
 
     book.insert_struct_pair(
         "attempt_detail",

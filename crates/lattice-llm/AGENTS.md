@@ -10,11 +10,11 @@
 | `src/image_source.rs` | 请求编码阶段只读借用原始图片字节的 `ImageSource` / `ImageReader` 接缝及默认拒绝读取的 `NoImages` |
 | `src/gateway.rs`、`src/gateway/` | `RequestGateway`（筛选并缓存可用 TLS 根）、`GatewayTurn::prepare` 准入与档位选择、`GatewayTurn::resolve` 按次解析、`ResolvedRequest::check_request` 发送前能力与本地预算预检及 `cost.rs` 费用估算 |
 | `src/availability.rs` | 统一的 provider 与模型 `Availability`（`Ready` / `Unconfigured` / `Invalid`）判定与补救提示（作为 `ProviderAuthStatus.diagnostic` 的唯一诊断文案来源，由 `lattice-server` 在展示转换边界直接填充） |
-| `src/protocol/` | 五种协议适配器（`chat_completions.rs`、`responses.rs`、`anthropic_messages.rs`、`generate_content.rs`、`interactions.rs`）、同源流式请求编码器 `encoding.rs`（`RequestBody`、`MAX_MODEL_REQUEST_BYTES`、`SizingEncoder` 计长与 `StreamingBlobEncoder` 写出）、`features.rs`、`usage.rs`、`common.rs` 及唯一生产消息投影 `projection/`（含用户有序图文投影、工具结果与 `ToolError` 载荷编码） |
+| `src/protocol/` | 五种协议适配器及 `FinishReason` 原值归一映射（见[适配器的职责](../../docs/architecture/llm/protocols.md#适配器的职责)）（`chat_completions.rs`、`responses.rs`、`anthropic_messages.rs`、`generate_content.rs`、`interactions.rs`）、同源流式请求编码器 `encoding.rs`（`RequestBody`、`MAX_MODEL_REQUEST_BYTES`、`SizingEncoder` 计长与 `StreamingBlobEncoder` 写出）、`features.rs`、`usage.rs`、`common.rs` 及唯一生产消息投影 `projection/`（含用户有序图文投影、工具结果与 `ToolError` 载荷编码） |
 | `src/provider/` | 内置 provider 表（`builtins.rs`）、`providers.toml` 严格解析与合并（`config.rs`，含显式声明 `declared` 事实）及按 `ProviderId` 查找 |
 | `src/metadata/`、`src/models.rs`、`src/reasoning.rs` | 内置快照、`models.dev` 与 ChatGPT 账号目录单次拉取与缓存合并、`ModelCandidateQuery` 候选查询、不需要凭据且返回 `Result` 的 `model_supported_efforts` 档位能力查询，以及可用推理档位推导与映射 |
 | `src/auth/` | `auth.json` 格式校验与读写（底层私有目录核验与原子替换使用 `lattice-store::PrivateDirectory`）、已知凭据提取并委托 `lattice-redact` 构造脱敏器（自由文本 `ShapePolicy::Full`，标识字段 `ShapePolicy::ExplicitOnly`），以及 `siwc/` 下的 Sign in with ChatGPT 登录、单飞刷新、登出与分阶段收尾（`stop_logins` / `shutdown`） |
-| `src/tls.rs`、`src/client.rs`、`src/transport.rs`、`src/sse.rs`、`src/types.rs` | 平台根 DER 原始加载、单 Turn 地址固定与 HTTP 客户端复用、请求头与未处理请求重发策略、错误诊断与 Retry-After 解析、SSE 解析及请求/事件类型 |
+| `src/tls.rs`、`src/client.rs`、`src/transport.rs`、`src/sse.rs`、`src/types.rs` | 平台根 DER 原始加载、单 Turn 地址固定与 HTTP 客户端复用、请求头与未处理请求重发策略、错误诊断与 Retry-After 解析、发送层 `FinishReason.raw` 脱敏及流终态 `DEBUG` 日志、SSE 解析及请求/事件类型 |
 | `src/reply.rs`、`src/reply_stream.rs` | 同步回复累积器（有序片段、实时增量、字节限额）与惰性流包装器（取消、deadline、唯一终态交付） |
 | `src/stub.rs`、`src/testing.rs` | `StubLlm` 及 `test-utils` 流测试辅助 |
 

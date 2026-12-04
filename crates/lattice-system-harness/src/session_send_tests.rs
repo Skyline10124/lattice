@@ -347,6 +347,47 @@ fn exit_code_follows_the_latest_value_of_the_last_step() {
 }
 
 #[test]
+fn finish_summary_accepts_completed_warn_and_failed_error() {
+    for (outcome, level, text, body, exit_code) in [
+        (
+            "completed",
+            "warn",
+            "模型达到输出上限，回复已截断",
+            "半截回答",
+            0,
+        ),
+        ("failed", "error", "模型未返回任何内容", "", 1),
+        ("failed", "error", "模型回复已被内容过滤拦截", "半截正文", 1),
+    ] {
+        let summary =
+            json!({"outcome":outcome,"notice":{"level":level,"text":text},"progress":finish()});
+        let parsed = parse(&[
+            sending(),
+            accepted(),
+            head(true),
+            step(2, 0, finish(), Some(summary), body),
+        ]);
+        assert!(
+            parsed.malformed_lines.is_empty(),
+            "新结束规则应正常解析：{:?}",
+            parsed.malformed_lines
+        );
+        assert_eq!(parsed.closed_result(), Some(("s", "t", outcome)));
+        assert_eq!(derive_send_exit_code(&parsed.records).as_i32(), exit_code);
+        assert_eq!(parsed.reply_text(), body);
+    }
+    for notice in [
+        json!({"level":"error","text":"错误等级"}),
+        json!({"level":"info","text":"错误等级"}),
+        json!({"level":"warn","text":""}),
+    ] {
+        let mut summary = summary("completed", &finish());
+        summary["notice"] = notice;
+        assert!(parse_record(&step(2, 0, finish(), Some(summary), "正文")).is_err());
+    }
+}
+
+#[test]
 fn summaries_are_checked_and_only_the_last_step_carries_one() {
     let mut bad = Vec::new();
     for notice in [
@@ -358,7 +399,7 @@ fn summaries_are_checked_and_only_the_last_step_carries_one() {
         wrong["notice"] = notice;
         bad.push(step(2, 0, stop("provider_error"), Some(wrong), ""));
     }
-    for (progress, outcome) in [(finish(), "failed"), (stop("cancelled"), "failed")] {
+    for (progress, outcome) in [(finish(), "cancelled"), (stop("cancelled"), "failed")] {
         bad.push(step(
             2,
             0,

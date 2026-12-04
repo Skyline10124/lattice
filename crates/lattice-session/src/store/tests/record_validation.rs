@@ -419,8 +419,12 @@ fn ordinary_operations_load_only_referenced_turns() {
     assert!(read.turn_node(tid(1)).is_err());
     db.start_request(&lock, key(tid(2), 0, 0), origin(), now())
         .unwrap();
-    db.close_step(&lock, CloseStep::Finish(reply(key(tid(2), 0, 0), 0)), now())
-        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(2), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
     assert_eq!(
         db.begin_read()
             .unwrap()

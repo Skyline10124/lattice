@@ -74,7 +74,7 @@ pub enum LlmEvent {
 /// `Finished` 携带结束原因、规范化用量与可选费用估算。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttemptReport {
-    pub finish_reason: Option<String>,
+    pub finish_reason: Option<lattice_conversation::FinishReason>,
     pub usage: Option<TokenUsage>,
     pub usage_kind: lattice_conversation::UsageCompleteness,
     pub cost: Option<lattice_conversation::CostEstimate>,

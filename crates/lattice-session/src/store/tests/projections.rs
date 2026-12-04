@@ -73,8 +73,12 @@ fn usage_and_log_projections_skip_conversation_and_execution_material() {
         accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
         db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
             .unwrap();
-        db.close_step(&lock, CloseStep::Finish(reply(key(tid(1), 0, 0), 0)), now())
-            .unwrap();
+        db.close_step(
+            &lock,
+            CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+            now(),
+        )
+        .unwrap();
         db.apply_context_op(
             &lock,
             ApplyContextOp::new(
@@ -99,7 +103,9 @@ fn usage_and_log_projections_skip_conversation_and_execution_material() {
             (
                 NodeId(2),
                 &[
-                    "/reply",
+                    "/reply/role",
+                    "/reply/provider_origin",
+                    "/reply/parts/0/replay_state",
                     "/slots",
                     "/turn_start/config_digest",
                     "/turn_start/limits",
@@ -115,6 +121,7 @@ fn usage_and_log_projections_skip_conversation_and_execution_material() {
         }
         assert_eq!(db.begin_read().unwrap().log(sid(1)).unwrap(), expected_log);
         edit_projection_node(&db, NodeId(2), |wire| {
+            wire["reply"] = json!(false);
             wire["progress"] = json!(false);
             wire["attempts"][0]["progress"] = json!(false);
         });
@@ -215,5 +222,348 @@ fn observer_projections_reject_damaged_fields() {
                 .map(|_| ())
         };
         assert!(matches!(result, Err(StoreError::Corruption { .. })));
+    }
+}
+
+#[test]
+fn finish_reason_outcomes_agree_across_all_read_projections() {
+    use PublicTurnOutcome::{Completed, Failed};
+    use lattice_conversation::{FinishReason, FinishReasonKind::*};
+    // 期望值按批准的优先级表手写；正文包含换行和引号，覆盖 JSON 非借用字符串。
+    let cases = [
+        (
+            Some(ContentFilter),
+            "content_filter",
+            "正文",
+            false,
+            0,
+            Failed,
+            Some("模型回复已被内容过滤拦截"),
+        ),
+        (
+            Some(ContentFilter),
+            "content_filter",
+            "",
+            true,
+            1,
+            Failed,
+            Some("模型回复已被内容过滤拦截"),
+        ),
+        (
+            Some(Refusal),
+            "refusal",
+            "正文",
+            false,
+            0,
+            Failed,
+            Some("模型已拒绝回答"),
+        ),
+        (
+            Some(Refusal),
+            "refusal",
+            "",
+            false,
+            1,
+            Failed,
+            Some("模型已拒绝回答"),
+        ),
+        (
+            Some(Length),
+            "length",
+            "",
+            true,
+            1,
+            Failed,
+            Some("模型达到输出上限，未生成正文"),
+        ),
+        (
+            Some(Length),
+            "length",
+            "正文",
+            true,
+            0,
+            Completed,
+            Some("模型达到输出上限，回复已截断"),
+        ),
+        (
+            Some(ContextWindowExceeded),
+            "context_window_exceeded",
+            "",
+            true,
+            0,
+            Failed,
+            Some("模型上下文窗口已满，未生成正文"),
+        ),
+        (
+            Some(ContextWindowExceeded),
+            "context_window_exceeded",
+            "正文",
+            false,
+            0,
+            Completed,
+            Some("模型上下文窗口已满，回复已截断"),
+        ),
+        (
+            Some(Incomplete),
+            "incomplete",
+            "",
+            true,
+            0,
+            Failed,
+            Some("模型回复未完整结束，未生成正文"),
+        ),
+        (
+            Some(Incomplete),
+            "incomplete",
+            "正文",
+            false,
+            0,
+            Completed,
+            Some("模型回复未完整结束"),
+        ),
+        (
+            Some(Other),
+            "unknown",
+            "",
+            true,
+            0,
+            Failed,
+            Some("模型以未识别的原因停止（unknown），未生成正文"),
+        ),
+        (
+            Some(Other),
+            "",
+            "",
+            false,
+            0,
+            Failed,
+            Some("模型以未识别的原因停止，未生成正文"),
+        ),
+        (
+            Some(Other),
+            "unknown",
+            "正文",
+            false,
+            0,
+            Completed,
+            Some("模型以未识别的原因停止（unknown）"),
+        ),
+        (
+            Some(Other),
+            "",
+            "正文",
+            false,
+            0,
+            Completed,
+            Some("模型以未识别的原因停止"),
+        ),
+        (
+            Some(ToolCalls),
+            "tool_calls",
+            "",
+            true,
+            0,
+            Failed,
+            Some("模型声明工具调用但未返回调用内容，未生成正文"),
+        ),
+        (
+            Some(ToolCalls),
+            "tool_calls",
+            "正文",
+            false,
+            0,
+            Completed,
+            Some("模型声明工具调用但未返回调用内容"),
+        ),
+        (
+            Some(Stop),
+            "stop",
+            "",
+            true,
+            1,
+            Failed,
+            Some("模型仅输出推理内容，未生成正文"),
+        ),
+        (
+            Some(Stop),
+            "stop",
+            "",
+            false,
+            0,
+            Failed,
+            Some("模型未返回任何内容"),
+        ),
+        (Some(Stop), "stop", "", false, 1, Completed, None),
+        (
+            Some(Stop),
+            "stop",
+            "第一行\n\"第二行\"",
+            true,
+            0,
+            Completed,
+            None,
+        ),
+        (Some(Stop), "stop", "\n", false, 0, Completed, None),
+        (
+            None,
+            "",
+            "",
+            true,
+            1,
+            Failed,
+            Some("模型仅输出推理内容，未生成正文"),
+        ),
+        (None, "", "", false, 0, Failed, Some("模型未返回任何内容")),
+        (None, "", "", false, 1, Completed, None),
+        (None, "", "正文", false, 0, Completed, None),
+    ];
+    for (kind, raw, text, reasoning, ordinal, outcome, notice) in cases {
+        let (_d, _l, db) = store();
+        let lock = db.try_lock_session(sid(1)).unwrap();
+        accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+        if ordinal == 1 {
+            db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+                .unwrap();
+            let calls = db
+                .register_calls(&lock, reply(key(tid(1), 0, 0), 1), &[iid(1)], now())
+                .unwrap();
+            finish(&db, &lock, &calls.bindings[0], ok_reply());
+            db.close_step(
+                &lock,
+                CloseStep::Continue {
+                    key: step(tid(1), 0),
+                },
+                now(),
+            )
+            .unwrap();
+        }
+        let attempt_key = key(tid(1), ordinal, 0);
+        db.start_request(&lock, attempt_key, origin(), now())
+            .unwrap();
+        let mut response = reply(attempt_key, 0);
+        response.finish_reason = kind
+            .map(|kind| FinishReason::new(kind, raw))
+            .unwrap_or_else(FinishReason::stop);
+        // 空 Text 与空 Reasoning 均携带回放状态，分别模拟 thoughtSignature 与 redacted_thinking。
+        response.message.parts = vec![MessagePart {
+            semantic: MessageSemantic::Text { text: text.into() },
+            replay_state: Some(OpaqueProviderState::new("opaque").unwrap()),
+        }];
+        if reasoning {
+            response.message.parts.push(MessagePart {
+                semantic: MessageSemantic::Reasoning {
+                    text: String::new(),
+                },
+                replay_state: Some(OpaqueProviderState::new("redacted").unwrap()),
+            });
+        }
+        let closed = db
+            .close_step(&lock, CloseStep::Finish(Box::new(response)), now())
+            .unwrap();
+        let expected = TurnSummary {
+            notice: notice.map(|text| Notice {
+                level: if outcome == Failed {
+                    NoticeLevel::Error
+                } else {
+                    NoticeLevel::Warn
+                },
+                text: text.into(),
+            }),
+            outcome,
+            progress: StepProgress::Closed {
+                end: StepEnd::Finish,
+            },
+        };
+        assert_eq!(closed.summary, expected, "原因：{kind:?}，正文：{text:?}");
+        if kind.is_none() {
+            edit_projection_node(&db, closed.step.node, |wire| {
+                wire["attempts"][0]["progress"]["end"]["finish_reason"] = Value::Null;
+            });
+        }
+        let read = db.begin_read().unwrap();
+        let turn = read.turn_detail(sid(1), tid(1)).unwrap();
+        assert_eq!(turn.summary, expected);
+        assert_eq!(turn.steps.last().unwrap().end, StepEnd::Finish);
+        let AttemptEndDetail::Completed { finish_reason, .. } =
+            &turn.steps.last().unwrap().attempts[0].end
+        else {
+            panic!("完整回复必须保存 completed 尝试");
+        };
+        assert_eq!(
+            *finish_reason,
+            kind.map(|kind| FinishReason::new(kind, raw))
+        );
+        let log = read.log(sid(1)).unwrap();
+        assert_eq!(
+            log.nodes
+                .iter()
+                .find_map(|row| row.turn_start.as_ref())
+                .unwrap()
+                .summary,
+            expected
+        );
+        let view = read.view(sid(1), 1).unwrap();
+        let node = NodeRef {
+            session_id: sid(1),
+            node: closed.step.node,
+        };
+        for entry in [
+            view.entries.last().unwrap().clone(),
+            read.entry(node).unwrap(),
+        ] {
+            assert_eq!(entry_summary(&entry), &expected);
+        }
+        drop(read);
+        // 下一轮的 Input 是分页起点，历史读取必须覆盖上一轮的末端步骤。
+        accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
+        let read = db.begin_read().unwrap();
+        let (history, more) = read
+            .history(sid(1), NodeId(closed.step.node.0 + 1), 1)
+            .unwrap();
+        assert!(!more);
+        assert_eq!(entry_summary(history.last().unwrap()), &expected);
+    }
+}
+
+fn entry_summary(entry: &ConversationEntry) -> &TurnSummary {
+    let ConversationEntry::Step {
+        summary: Some(summary),
+        ..
+    } = entry
+    else {
+        panic!("末端条目必须提供轮次摘要");
+    };
+    summary
+}
+
+#[test]
+fn log_skips_entire_reply_for_non_finish_steps() {
+    for close_as_continue in [false, true] {
+        let (_d, _l, db) = store();
+        let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+        if close_as_continue {
+            finish(&db, &lock, &calls.bindings[0], ok_reply());
+            db.close_step(
+                &lock,
+                CloseStep::Continue {
+                    key: step(tid(1), 0),
+                },
+                now(),
+            )
+            .unwrap();
+        } else {
+            db.close_step(
+                &lock,
+                CloseStep::StopExecuting {
+                    key: step(tid(1), 0),
+                    stop: DispatchStop::Cancelled,
+                },
+                now(),
+            )
+            .unwrap();
+        }
+        let expected = db.begin_read().unwrap().log(sid(1)).unwrap();
+        edit_projection_node(&db, NodeId(2), |wire| wire["reply"] = json!(false));
+        assert_eq!(db.begin_read().unwrap().log(sid(1)).unwrap(), expected);
     }
 }

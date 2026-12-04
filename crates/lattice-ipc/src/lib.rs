@@ -23,12 +23,13 @@ pub use lattice_context::{
     OperatedNode, PathNodeKind, ToolResultText,
 };
 pub use lattice_conversation::{
-    BoundToolCall, CostEstimate, CostSummary, Effort, ImageMediaType, ImageRef, InputModality,
-    InvocationId, MAX_IMAGE_BYTES, MAX_USER_IMAGE_TOTAL_BYTES, MAX_USER_IMAGES_PER_TURN,
-    MAX_USER_TEXT_BYTES, MessageRole, MessageSemantic, ModelAttemptKey, ModelId, ModelIdError,
-    ModelRef, ModelRefError, NativeMessage, ProviderId, ProviderIdError, ResultPayload, SessionId,
-    StepContent, StoredToolResult, SuccessContent, TokenSummary, ToolError, ToolResultOutcome,
-    TurnId, UsageCompleteness,
+    BoundToolCall, CostEstimate, CostSummary, Effort, FinishReason, FinishReasonKind,
+    ImageMediaType, ImageRef, InputModality, InvocationId, MAX_FINISH_REASON_RAW_BYTES,
+    MAX_IMAGE_BYTES, MAX_USER_IMAGE_TOTAL_BYTES, MAX_USER_IMAGES_PER_TURN, MAX_USER_TEXT_BYTES,
+    MessageRole, MessageSemantic, ModelAttemptKey, ModelId, ModelIdError, ModelRef, ModelRefError,
+    NativeMessage, ProviderId, ProviderIdError, ResultPayload, SessionId, StepContent,
+    StoredToolResult, SuccessContent, TokenSummary, ToolError, ToolResultOutcome, TurnId,
+    UsageCompleteness,
 };
 pub use lattice_session::{
     AgentName, AgentNameError, ProjectPath, RetryPolicy, RetryPolicyError, TurnTimeout,

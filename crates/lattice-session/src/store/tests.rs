@@ -171,6 +171,11 @@ fn reply(k: ModelAttemptKey, count: usize) -> CompleteReply {
         }));
     }
     CompleteReply {
+        finish_reason: if count == 0 {
+            lattice_conversation::FinishReason::stop()
+        } else {
+            lattice_conversation::FinishReason::tool_calls()
+        },
         usage_kind: lattice_conversation::UsageCompleteness::Partial,
         cost: None,
         key: k,

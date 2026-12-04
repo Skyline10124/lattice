@@ -28,7 +28,7 @@ fn structured_result_wire() {
 }
 
 #[test]
-fn domain_types_v11_wire() {
+fn domain_types_v12_wire() {
     let settings_wire = json!({
         "profile": {
             "agent_name": "coder",
@@ -49,7 +49,7 @@ fn domain_types_v11_wire() {
     let settings: SessionSettings = serde_json::from_value(settings_wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(&settings).unwrap(), settings_wire);
     let encoded_settings = encode(&settings).unwrap();
-    assert_eq!(&encoded_settings[..4], &11_u32.to_be_bytes());
+    assert_eq!(&encoded_settings[..4], &VERSION.to_be_bytes());
     assert_eq!(
         decode_session_settings("s1", &encoded_settings).unwrap(),
         settings
@@ -76,7 +76,7 @@ fn domain_types_v11_wire() {
     let input_node: Node = serde_json::from_value(input_wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(&input_node).unwrap(), input_wire);
     let encoded_input = encode(&input_node).unwrap();
-    assert_eq!(&encoded_input[..4], &11_u32.to_be_bytes());
+    assert_eq!(&encoded_input[..4], &VERSION.to_be_bytes());
     assert!(decode::<Node>("nodes", "n1", &encoded_input).unwrap() == input_node);
 
     let step0_wire = json!({
@@ -108,7 +108,7 @@ fn domain_types_v11_wire() {
     let step0: Node = serde_json::from_value(step0_wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(&step0).unwrap(), step0_wire);
     let encoded_step0 = encode(&step0).unwrap();
-    assert_eq!(&encoded_step0[..4], &11_u32.to_be_bytes());
+    assert_eq!(&encoded_step0[..4], &VERSION.to_be_bytes());
     assert!(decode::<Node>("nodes", "n2", &encoded_step0).unwrap() == step0);
 }
 
@@ -181,7 +181,7 @@ fn keys_versions_and_encoding() {
         let meta = read.tx.open_table(META).unwrap();
         assert_eq!(
             meta.get("store_format_version").unwrap().unwrap().value(),
-            b"\x00\x00\x00\x0b11"
+            b"\x00\x00\x00\x0c12"
         );
     }
     let (_lock, _calls) = running(&db, sid(1), tid(1), 1, 1);
@@ -371,5 +371,52 @@ fn json_payload_field_names_are_not_store_records() {
     let content = node_at(&db, 2).step_content().unwrap();
     assert!(
         matches!(&content.results[0].payload, ResultPayload::Succeeded(SuccessContent::Json { value: actual, .. }) if *actual == value)
+    );
+}
+
+#[test]
+fn completed_reason_rejects_missing_or_noncanonical_values() {
+    let (_d, _l, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+    let original = serde_json::to_value(node_at(&db, 2)).unwrap();
+    for reason in [
+        None,
+        Some(json!({"kind":"stop", "raw":"x".repeat(65)})),
+        Some(json!({"kind":"stop", "raw":"stop\n"})),
+        Some(json!({"kind":"stop", "raw":"not  folded"})),
+    ] {
+        let mut wire = original.clone();
+        let end = wire["attempts"][0]["progress"]["end"]
+            .as_object_mut()
+            .unwrap();
+        if let Some(reason) = reason {
+            end.insert("finish_reason".into(), reason);
+        } else {
+            end.remove("finish_reason");
+        }
+        let mut bytes = VERSION.to_be_bytes().to_vec();
+        bytes.extend(canonical(&wire).unwrap());
+        assert!(
+            matches!(
+                decode::<Node>("nodes", "2", &bytes),
+                Err(StoreError::Corruption { .. })
+            ),
+            "完成原因必须显式存在且规范"
+        );
+    }
+    let mut wire = serde_json::to_value(detail(&db).steps[0].attempts[0].end.clone()).unwrap();
+    wire.as_object_mut().unwrap().remove("finish_reason");
+    assert!(
+        serde_json::from_value::<AttemptEndDetail>(wire).is_err(),
+        "详情同样拒绝缺少 finish_reason 键"
     );
 }
