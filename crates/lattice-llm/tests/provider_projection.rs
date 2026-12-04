@@ -1846,3 +1846,57 @@ fn assistant_and_invalid_image_placements_are_rejected_across_all_protocols() {
         );
     }
 }
+
+#[test]
+fn interrupted_step_projects_as_unsigned_text_in_all_protocols() {
+    use lattice_conversation::{
+        ConversationItem, MessagePart, MessageRole, ProviderId, StepContent,
+    };
+    use serde_json::json;
+    let text = "部分正文\n<lattice-interrupted cause=\"cancelled\">本条助手回复因用户取消而未完成，未完成的工具调用未执行。</lattice-interrupted>";
+    let history = [ConversationItem::Step(StepContent {
+        assistant: NativeMessage::new(
+            MessageRole::Assistant,
+            None,
+            vec![MessagePart::semantic_only(MessageSemantic::Text {
+                text: text.into(),
+            })],
+        ),
+        results: vec![],
+    })];
+    for (protocol, expected) in [
+        (
+            Protocol::ChatCompletions,
+            json!([{"role":"assistant","content":text}]),
+        ),
+        (
+            Protocol::Responses,
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}]),
+        ),
+        (
+            Protocol::Messages,
+            json!([{"role":"assistant","content":[{"type":"text","text":text}]}]),
+        ),
+        (
+            Protocol::GenerateContent,
+            json!([{"role":"model","parts":[{"text":text}]}]),
+        ),
+        (
+            Protocol::Interactions,
+            json!([{"type":"model_output","content":[{"type":"text","text":text}]}]),
+        ),
+    ] {
+        let origin = ReplayOrigin {
+            protocol,
+            provider_id: ProviderId::parse("test").unwrap(),
+        };
+        let projected =
+            lattice_llm::protocol::projection::request_messages_to_wire(&origin, &history).unwrap();
+        assert_eq!(projected.system, None);
+        assert_eq!(
+            json!(projected.messages),
+            expected,
+            "中断步骤应编码为纯文本：{protocol}"
+        );
+    }
+}

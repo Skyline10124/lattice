@@ -269,6 +269,7 @@ pub(crate) async fn run_coordinator_saga(
                     match worker {
                         Ok(worker) => live.join(worker, cancellation).await?,
                         Err(cause) => Ok(ModelStepAttempt::Stopped {
+                            partial_text: None,
                             cause: if cause == StopCause::Cancelled {
                                 ModelStopCause::Cancelled
                             } else {
@@ -314,6 +315,7 @@ pub(crate) async fn run_coordinator_saga(
                     };
                 }
                 Ok(ModelStepAttempt::Stopped {
+                    partial_text: _,
                     cause,
                     usage,
                     usage_kind,

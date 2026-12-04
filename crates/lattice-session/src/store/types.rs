@@ -139,18 +139,7 @@ pub struct SessionRecord {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StopCause {
-    ProviderError { retryable: bool },
-    Cancelled,
-    Deadline,
-    OutputLimit,
-    InvalidBatch,
-    ProcessExit,
-    InvocationIndeterminate { invocation_id: InvocationId },
-    ModelStepLimit,
-}
+pub use lattice_conversation::StopCause;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
