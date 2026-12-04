@@ -999,16 +999,14 @@ impl Backend {
                     crate::configure::SettingsBase::Current(current)
                 }
             };
-            let (settings, adjustment) =
-                crate::configure::resolve_settings(base, cmd_model, cmd_effort, |target| {
-                    lattice_llm::model_supported_efforts(&directory, target)
-                })
-                .map_err(|rejection| {
-                    ApiError::Configuration(ConfigRejection::new(
-                        &rejection.to_string(),
-                        Some(&auth),
-                    ))
-                })?;
+            let (settings, adjustment) = crate::configure::resolve_settings(
+                base,
+                cmd_model,
+                cmd_effort,
+                Some(&auth),
+                |target| lattice_llm::model_supported_efforts(&directory, target),
+            )
+            .map_err(ApiError::Configuration)?;
             settings.validate().map_err(ApiError::from)?;
             Ok((settings, adjustment))
         })

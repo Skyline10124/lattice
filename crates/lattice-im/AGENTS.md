@@ -14,7 +14,7 @@
 | `src/media.rs` | 单图与已闭合相册共用的零网络静态快筛（格式、张数、单张/总字节与说明文字上限）、监听停机信号的有界退避重试下载（最多重试 3 次，停机中断直接退出且不确认平台）、累计原始字节与 12 字节文件头魔数核验（`ImageMediaType::sniff`），以及有序 `[Image_1, ..., Image_k]` 加可选末尾 `Text` 组装 |
 | `src/command.rs` | 私聊与数值白名单过滤、内置斜杠命令识别（`/new`、`/cancel`、`/status`、`/usage`、`/help`、`/start`，含 `HELP_REPLY` 图文发送说明与独立不支持媒体提示 `UNSUPPORTED_MEDIA_REPLY`）、不写台账命令的执行，以及后台错误与图片模态/`32 MiB` 本地请求体预算/远端 `HTTP 413` 拒绝的统一 `/new`、`lattice session context-op` 与 `lattice session rewind` 引导格式化，以及会话库格式版本不符（`UnsupportedVersion`）时按版本高低区分的回复 |
 | `src/usage.rs` | `/usage` 四行会话用量与费用摘要格式化（直出会话库 `path_total` 与 `session_total`，复用状态栏缓存命中率与费用显示规则） |
-| `src/redact.rs` | 无长度门槛的平台凭据脱敏器 `ImRedactor`：`reqwest::Error` 先调用 `without_url()` 剥离请求路径，再替换任意长度已知凭据并折叠截断为单行诊断 |
+| `src/redact.rs` | 委托 `lattice-redact` 的平台凭据脱敏薄包装 `ImRedactor`：`reqwest::Error` 先调用 `without_url()` 剥离请求路径，再执行无长度门槛已知凭据替换、全量形状规则兜底与 512 字符单行截断 |
 | `src/telegram.rs` | Telegram 更新解析（纯文本 `text`、最高分辨率压缩图片 `photo`、受支持图片类 `document`、转码 `animation` 动图拦截、可选 `caption` 与 `media_group_id`）、`tg:` 身份键转换、支持批量确认 `acknowledge(&[InboundId])` 的连续前缀推进器 `OffsetTracker` 与本包唯一的抽象接口 `TelegramIo`（含 `download_file`） |
 | `src/telegram_http.rs` | 固定连接 `https://api.telegram.org` 的真实客户端：运行期在阻塞线程池执行 `net_guard` 校验与公网地址固定、仅信任后台启动期根证书、禁用代理与重定向，实现 `getFile` 相对路径校验与有界流式 `GET /file/bot<token>/<file_path>` 下载，并分类处理 `429`、`5xx` 与 `400`/`403`/`404` |
 | `src/reply.rs` | 活跃草稿登记表、单对话共享 1 秒草稿节流与 25 秒保活、末尾 4096 字符草稿截取、最终回复结局说明拼接（`Completed` 携带 `summary.notice` 时附脱敏单行尾注，规则见[IM 回复组装](../../docs/architecture/im.md#流程)；含实时 `diagnostic` 与持久恢复 `summary.notice` 下的图片/请求体大小拒绝引导）、段落/行/字符三级 4096 切分与可靠重试发送 |
@@ -32,10 +32,10 @@
 
 ## 约束
 
-- 内部直接依赖（`dependencies` 与 `build-dependencies`）仅限 `lattice-server`、`lattice-ipc`、`lattice-store` 与 `net-guard`（`dev-dependencies` 允许按需用于跨前端测试）；整个工作区中只有 `lattice-daemon` 允许依赖 `lattice-im`（含 `dev-dependencies`），由 `cargo xtask crate-boundary` 门禁强制检查。
+- 内部直接依赖（`dependencies` 与 `build-dependencies`）仅限 `lattice-server`、`lattice-ipc`、`lattice-store`、`lattice-redact` 与 `net-guard`（`dev-dependencies` 允许按需用于跨前端测试）；整个工作区中只有 `lattice-daemon` 允许依赖 `lattice-im`（含 `dev-dependencies`），由 `cargo xtask crate-boundary` 门禁强制检查。
 - 构造阶段 `prepare_im_gateway` 只读检查本地配置文件与凭据，严禁在构造阶段启动异步任务、解析 DNS、调用 `net_guard::validate_base_url`、发起网络请求或读写正在被上一代实例使用的台账。
 - 本包唯一的 trait 是测试替身 `TelegramIo`；不引入时钟、存储或后台服务抽象 trait，集成测试直接连接真实进程内 `Service` 与临时状态根。
-- Telegram 将机器人凭据放在请求 URL 路径（含 `/bot<token>/getFile` 与 `/file/bot<token>/<file_path>`）中，所有 `reqwest::Error` 必须先调用 `without_url()`，再经 `ImRedactor` 替换全部非空已知凭据后才允许进入日志、诊断或用户回复；台账严禁保存凭据、消息正文、图片字节、说明文字、回复正文、轮询游标或草稿编号。
+- Telegram 将机器人凭据放在请求 URL 路径（含 `/bot<token>/getFile` 与 `/file/bot<token>/<file_path>`）中，所有 `reqwest::Error` 必须先调用 `without_url()`，再经 `ImRedactor` 委托 `lattice-redact` 执行无长度门槛已知凭据替换与全量形状规则兜底后才允许进入日志、诊断或用户回复（规则见[文本脱敏与诊断规整](../../docs/architecture/sanitization.md)）；台账严禁保存凭据、消息正文、图片字节、说明文字、回复正文、轮询游标或草稿编号。
 
 ## 验证
 

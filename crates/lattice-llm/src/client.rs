@@ -856,7 +856,7 @@ pub(crate) async fn dispatch(
             credentials.api_key(endpoint.provider.as_str()),
         )?
     };
-    let provider = credentials.redact(endpoint.provider.as_str());
+    let provider = credentials.redact_identifier(endpoint.provider.as_str());
     let origin = lattice_conversation::ReplayOrigin {
         protocol: endpoint.protocol,
         provider_id: endpoint.provider.clone(),
@@ -934,8 +934,8 @@ pub(crate) async fn dispatch(
         }
     };
     let status = response.status();
-    let request_id =
-        transport::provider_request_id(response.headers()).map(|id| credentials.redact(&id));
+    let request_id = transport::provider_request_id(response.headers())
+        .map(|id| credentials.redact_identifier(&id));
     tracing::debug!(
         provider,
         status = status.as_u16(),
@@ -943,36 +943,37 @@ pub(crate) async fn dispatch(
         headers_ms = started.elapsed().as_millis() as u64,
         "provider responded"
     );
+    // 提前构造 Redactor 后即可释放原始凭据快照，用于非 2xx 信封字段、2xx 流内错误与结束原因原值脱敏。
+    let stream_redactor = credentials.redactor(lattice_redact::ShapePolicy::Full);
+    drop(credentials);
     if !status.is_success() {
         let response_headers = response.headers().clone();
         let (body, cut) = read_error_body_capped(response).await;
         if !cut {
             guard.finish();
         }
-        let body = credentials.redact(&body);
         let error = transport::status_error(
             status.as_u16(),
             &response_headers,
             &body,
             request_id.as_deref(),
+            |text| stream_redactor.redact(text),
         );
         tracing::warn!(provider, request_id = request_id.as_deref(), %error, "provider returned an error status");
         return Err(error);
     }
     let body_stream = response.bytes_stream();
     let stream = stream_sse_response(Box::pin(body_stream), parser, endpoint.client.clone());
-    // provider 的流内错误同样会进入公开诊断和 Turn 日志，必须在越过适配边界前脱敏。
     let log_provider = provider.clone();
     let log_request_id = request_id.clone();
     let input = Box::pin(stream.map(move |event| match event {
         ProtocolEvent::ResponsesError { code, message } => {
-            let code = code.map(|code| credentials.redact(&code));
-            let message = credentials.redact(&message);
             let failure = transport::responses_error(
                 code.as_deref(),
                 &message,
                 Some(status.as_u16()),
                 request_id.as_deref(),
+                |text| stream_redactor.redact(text),
             );
             tracing::warn!(
                 provider,
@@ -983,7 +984,8 @@ pub(crate) async fn dispatch(
             ProtocolEvent::Failed(StreamStop::Provider(failure))
         }
         ProtocolEvent::Failed(StreamStop::Provider(mut failure)) => {
-            failure.message = transport::bound_diagnostic(&credentials.redact(&failure.message));
+            failure.message = stream_redactor
+                .redact_diagnostic(&failure.message, transport::MAX_DIAGNOSTIC_CHARS);
             tracing::warn!(
                 provider,
                 request_id = request_id.as_deref(),
@@ -999,11 +1001,11 @@ pub(crate) async fn dispatch(
         } => ProtocolEvent::Failed(StreamStop::Protocol(ReplyProtocolError::unsupported(
             protocol,
             index,
-            &credentials.redact(&block_type),
+            &stream_redactor.redact(&block_type),
         ))),
         ProtocolEvent::Done { finish_reason } => {
             guard.finish();
-            let redacted = credentials.redact(finish_reason.raw());
+            let redacted = stream_redactor.redact(finish_reason.raw());
             let finish_reason = if redacted == finish_reason.raw() {
                 finish_reason
             } else {
@@ -2384,6 +2386,152 @@ mod tests {
             }] if protocol == "anthropic-messages" && block_type == "[REDACTED]"
         ));
         assert!(!format!("{events:?}").contains("private-payload"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolved_request_redacts_unknown_credential_shapes_and_preserves_long_request_id() {
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let unknown_jwt =
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV";
+        let unknown_sk = "sk-unknown-provider-key-123456";
+        let long_req_id = "req_01J9X7K2M4N5P6Q7R8S9T0U1V2W3X4Y5Z6A7B8C9D0";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let http_body = json!({
+                "error": {
+                    "type": "authentication_error",
+                    "message": format!(
+                        "proxy https://u:p@proxy.test/?api_key=leak123 rejected Bearer leaked.tok and {unknown_jwt}"
+                    )
+                }
+            })
+            .to_string();
+            let sse_body = format!(
+                "data: {}\n\n",
+                json!({
+                    "error": {
+                        "message": format!("upstream failed with {unknown_sk}")
+                    }
+                })
+            );
+            let usage_limit_body = json!({
+                "error": {
+                    "code": "subscription_sharing_usage_limit_exceeded",
+                    "message": "limit reached"
+                }
+            })
+            .to_string();
+
+            for (status, body) in [
+                ("401 Unauthorized", http_body),
+                ("200 OK", sse_body),
+                ("429 Too Many Requests", usage_limit_body),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nx-request-id: {long_req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let connection = resolved_request(
+            "chat-completions",
+            &format!("http://{address}"),
+            "configured-key-value",
+        )
+        .await;
+
+        // 1. JSON 错误信封中不在 auth.json 里的凭据形态必须脱敏，且不能破坏 JSON 解析。
+        let err = match tokio::time::timeout(
+            Duration::from_secs(3),
+            connection.stream_chat(
+                chat_request(),
+                Arc::new(crate::NoImages),
+                StreamControl::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(_) => panic!("应返回 HTTP 401 错误"),
+            Err(err) => err,
+        };
+        let http_diag = err.to_string();
+        assert!(
+            http_diag.contains("HTTP 401 authentication_error:"),
+            "JSON 信封解析应保留错误类型：{http_diag}"
+        );
+        for leaked in ["u:p@", "leak123", "leaked.tok", unknown_jwt] {
+            assert!(
+                !http_diag.contains(leaked),
+                "不应残留 {leaked}：{http_diag}"
+            );
+        }
+
+        // 2. SSE 流内错误中的未知前缀密钥同样受形状规则保护。
+        let events = tokio::time::timeout(Duration::from_secs(3), async {
+            connection
+                .stream_chat(
+                    chat_request(),
+                    Arc::new(crate::NoImages),
+                    StreamControl::default(),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [LlmEvent::Started, LlmEvent::Finished {
+                outcome: ReplyOutcome::Interrupted {
+                    reason: ReplyStop::Stream(StreamStop::Provider(failure))
+                }, ..
+            }] if failure.message == "API error: upstream failed with [REDACTED]"
+        ));
+
+        // 3. 长合法 x-request-id 走 ExplicitOnly 豁免第 7 条不透明串兜底，完整保留。
+        let limit_err = match tokio::time::timeout(
+            Duration::from_secs(3),
+            connection.stream_chat(
+                chat_request(),
+                Arc::new(crate::NoImages),
+                StreamControl::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(_) => panic!("应返回 HTTP 429 错误"),
+            Err(err) => err,
+        };
+        let limit_diag = limit_err.to_string();
+        assert!(
+            limit_diag.contains(long_req_id),
+            "合法长 request_id 不得被不透明串规则误杀：{limit_diag}"
+        );
+
         server.await.unwrap();
     }
 

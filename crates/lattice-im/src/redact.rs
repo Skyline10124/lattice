@@ -1,72 +1,47 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! IM 平台凭据脱敏与单行诊断规整：剥离 `reqwest::Error` 中的 URL，替换任意长度非空凭据并限制长度。
+//! IM 平台凭据脱敏与单行诊断规整：剥离 `reqwest::Error` 中的 URL，
+//! 经统一脱敏引擎 `lattice-redact` 执行无长度门槛已知凭据替换、形状规则兜底与单行截断。
 
+use lattice_redact::{KnownSecretPolicy, Redactor, ShapePolicy};
 use lattice_server::ImToken;
 
 /// 单条脱敏诊断的最大 Unicode 字符数。
 pub(crate) const MAX_DIAGNOSTIC_CHARS: usize = 512;
 
-/// 持有当前 IM 实例已知平台凭据的脱敏器。
+/// 持有当前 IM 实例脱敏器的薄包装。
 #[derive(Clone)]
 pub(crate) struct ImRedactor {
-    tokens: Vec<ImToken>,
+    inner: Redactor,
 }
 
 impl ImRedactor {
-    /// 按凭据字节长度从长到短排序构造脱敏器，避免短子串抢先破坏长凭据替换。
-    ///
-    /// 不设最小长度门槛，任何非空凭据都会被替换为 `[REDACTED]`。
+    /// 以当前已知平台凭据构造脱敏器（无最小长度门槛 + 全量形状规则兜底）。
     pub(crate) fn new(tokens: impl IntoIterator<Item = ImToken>) -> Self {
-        let mut unique: Vec<ImToken> = Vec::new();
-        for token in tokens {
-            if !token.as_str().is_empty() && !unique.contains(&token) {
-                unique.push(token);
-            }
-        }
-        unique.sort_by_key(|token| std::cmp::Reverse(token.as_str().len()));
-        Self { tokens: unique }
+        let collected: Vec<ImToken> = tokens.into_iter().collect();
+        let inner = Redactor::new(
+            collected.iter().map(ImToken::as_str),
+            KnownSecretPolicy::AnyNonEmpty,
+            ShapePolicy::Full,
+        );
+        Self { inner }
     }
 
-    /// 替换文本中出现的全部已知凭据，保留换行与其余文本形态。
+    /// 替换文本中出现的全部已知凭据与凭据形状，保留换行与其余文本形态。
+    #[cfg(test)]
     pub(crate) fn redact_str(&self, input: &str) -> String {
-        let mut output = input.to_owned();
-        for token in &self.tokens {
-            let needle = token.as_str();
-            if !needle.is_empty() && output.contains(needle) {
-                output = output.replace(needle, "[REDACTED]");
-            }
-        }
-        output
+        self.inner.redact(input)
     }
 
-    /// 替换全部已知凭据，并将换行、控制字符与连续空白折叠为单个空格（不做字符长度截断）。
+    /// 替换全部已知凭据与凭据形状，并将换行、控制字符与连续空白折叠为单个空格（不做字符长度截断）。
     pub(crate) fn redact_single_line_unbounded(&self, raw: &str) -> String {
-        let redacted = self.redact_str(raw);
-        let mut normalized = String::with_capacity(redacted.len());
-        let mut prev_space = false;
-        for ch in redacted.chars() {
-            if ch.is_control() || ch.is_whitespace() {
-                if !prev_space && !normalized.is_empty() {
-                    normalized.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                normalized.push(ch);
-                prev_space = false;
-            }
-        }
-        if normalized.ends_with(' ') {
-            normalized.pop();
-        }
-        normalized
+        self.inner.redact_single_line(raw)
     }
 
-    /// 替换全部已知凭据，将换行、控制字符与空白折叠为单个空格，并按字符边界截断到上限以内。
+    /// 替换全部已知凭据与凭据形状，将换行、控制字符与空白折叠为单个空格，并按字符边界截断到上限以内。
     pub(crate) fn sanitize_single_line(&self, input: &str) -> String {
-        let normalized = self.redact_single_line_unbounded(input);
-        truncate_diagnostic_chars(&normalized, MAX_DIAGNOSTIC_CHARS)
+        self.inner.redact_diagnostic(input, MAX_DIAGNOSTIC_CHARS)
     }
 
     /// 对 `reqwest::Error` 先剥离携带 `/bot<token>/<method>` 的请求 URL，再执行凭据替换与单行截断。
@@ -79,24 +54,14 @@ impl ImRedactor {
 impl std::fmt::Debug for ImRedactor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImRedactor")
-            .field("token_count", &self.tokens.len())
+            .field("inner", &self.inner)
             .finish()
     }
 }
 
 /// 按 Unicode 字符边界将文本截断到 `max_chars` 以内，超长时保留 `max_chars - 1` 个字符并附 `…`。
 pub(crate) fn truncate_diagnostic_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    let keep = max_chars - 1;
-    let mut out: String = text.chars().take(keep).collect();
-    out.push('…');
-    out
+    lattice_redact::truncate_chars(text, max_chars)
 }
 
 #[cfg(test)]
@@ -118,6 +83,35 @@ mod tests {
         );
         assert!(!cleaned.contains("short"));
         assert!(!cleaned.contains("ab"));
+        assert_eq!(
+            redactor.redact_str("line1 short\nline2 ab"),
+            "line1 [REDACTED]\nline2 [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_unknown_telegram_bot_paths_and_credential_shapes() {
+        let current = ImToken::parse("111111:CURRENT_KNOWN_TOKEN").expect("测试凭据应合法");
+        let redactor = ImRedactor::new([current]);
+
+        let old_token = "987654321:AAH_unknown_old_token_after_reload";
+        let raw = format!(
+            "proxy https://u:p@proxy.test failed on /bot{old_token}/getUpdates and /file/bot{old_token}/photos/a.jpg with Bearer leak.tok sk-unknown-key-1234567890"
+        );
+        let cleaned = redactor.sanitize_single_line(&raw);
+        for leaked in [old_token, "u:p@", "leak.tok", "sk-unknown-key-1234567890"] {
+            assert!(!cleaned.contains(leaked), "不应残留 {leaked}：{cleaned}");
+        }
+        assert!(cleaned.contains("/bot[REDACTED]/getUpdates"), "{cleaned}");
+        assert!(
+            cleaned.contains("/file/bot[REDACTED]/photos/a.jpg"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains("https://[REDACTED]@proxy.test"),
+            "{cleaned}"
+        );
+        assert!(cleaned.contains("Bearer [REDACTED]"), "{cleaned}");
     }
 
     #[test]

@@ -1,0 +1,14 @@
+[package]
+name = "lattice-redact"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "LATTICE 统一文本脱敏与单行诊断规整原语：已知凭据单遍重叠区间并集替换、确定性形状规则与有界单行截断"
+
+[dependencies]
+regex = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

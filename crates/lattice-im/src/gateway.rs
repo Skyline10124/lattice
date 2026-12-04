@@ -38,8 +38,8 @@ use crate::{
     media::{IncomingMediaItem, MediaBatchOutcome, prepare_media_turn},
     redact::ImRedactor,
     reply::{
-        ActiveDrafts, ChatDraftThrottleMap, DraftLease, compose_final_reply, drive_turn_drafts,
-        send_text_reliably, wait_stop_signal,
+        ActiveDrafts, ChatDraftThrottleMap, DraftLease, SendInterrupted, compose_final_reply,
+        drive_turn_drafts, send_text_reliably, wait_stop_signal,
     },
     telegram::{
         LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError, TelegramIo,
@@ -433,6 +433,11 @@ impl GatewayDebugProbe {
             .lock()
             .expect("对话准入队列锁不应中毒")
             .len()
+    }
+
+    pub(crate) async fn ledger_inbound_record(&self, id: &InboundId) -> Option<InboundRecord> {
+        let rt = self.runtime_weak.upgrade()?;
+        rt.ledger.inbound_record(id).await
     }
 
     pub(crate) fn enqueue_media_for_test(
@@ -1566,21 +1571,25 @@ impl GatewayRuntime {
 
             match lookup_res {
                 Ok(TurnLookup::Accepted { .. }) => {
-                    if let Err(err) = self.ledger.mark_accepted(&inbound_id).await {
-                        tracing::error!(
-                            inbound_id = %inbound_id,
-                            error = %err,
-                            "恢复 Registered 推进 Accepted 失败，退避后重试"
-                        );
-                    } else {
-                        // 已确认被后台接受，立即释放对话启动屏障并异步补发最终回复。
-                        let _ = startup_guard.take();
-                        let rt = Arc::clone(self);
-                        self.spawn_tracked(async move {
-                            rt.recover_accepted_turn(inbound_id, chat, session_id, turn_id)
-                                .await;
-                        });
-                        return;
+                    match self.ledger.mark_accepted(&inbound_id).await {
+                        Ok(()) => {
+                            // 已确认被后台接受，立即释放对话启动屏障并异步补发最终回复。
+                            let _ = startup_guard.take();
+                            let rt = Arc::clone(self);
+                            self.spawn_tracked(async move {
+                                rt.recover_accepted_turn(inbound_id, chat, session_id, turn_id)
+                                    .await;
+                            });
+                            return;
+                        }
+                        Err(LedgerError::PublicationClosed) => return,
+                        Err(err) => {
+                            tracing::error!(
+                                inbound_id = %inbound_id,
+                                error = %err,
+                                "恢复 Registered 推进 Accepted 失败，退避后重试"
+                            );
+                        }
                     }
                 }
                 Ok(TurnLookup::InFlight) => {}
@@ -1626,7 +1635,7 @@ impl GatewayRuntime {
         }
     }
 
-    /// 恢复 `Accepted` 相位条目：附着观察直至轮次结束（不重发流式草稿），发出最终回复后记 `Delivered`。
+    /// 恢复 `Accepted` 相位条目：先附着观察并发出最终回复（仅投递一次），发送确认后再退避推进台账为 `Delivered`。
     async fn recover_accepted_turn(
         self: &Arc<Self>,
         inbound_id: InboundId,
@@ -1634,50 +1643,56 @@ impl GatewayRuntime {
         session_id: SessionId,
         turn_id: TurnId,
     ) {
-        let mut backoff = INITIAL_RECOVERY_BACKOFF;
         let mut stop = self.shutdown_rx.clone();
+        let Some(delivered_at) = self
+            .observe_and_deliver_recovered_turn(&inbound_id, &chat, session_id, turn_id, &mut stop)
+            .await
+        else {
+            return;
+        };
+        self.persist_recovered_delivery(&inbound_id, delivered_at, &mut stop)
+            .await;
+    }
+
+    async fn observe_and_deliver_recovered_turn(
+        &self,
+        inbound_id: &InboundId,
+        chat: &ChatKey,
+        session_id: SessionId,
+        turn_id: TurnId,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Option<chrono::DateTime<Utc>> {
+        let mut backoff = INITIAL_RECOVERY_BACKOFF;
 
         loop {
             if self.is_stopping() {
-                return;
+                return None;
             }
             let observe_res = tokio::select! {
-                _ = wait_stop_signal(&mut stop) => return,
+                _ = wait_stop_signal(stop) => return None,
                 res = self.service.observe(session_id, turn_id) => res,
             };
 
             match observe_res {
                 Ok(mut turn) => {
                     let outcome_res = tokio::select! {
-                        _ = wait_stop_signal(&mut stop) => return,
+                        _ = wait_stop_signal(stop) => return None,
                         res = turn.outcome() => res,
                     };
                     match outcome_res {
                         Ok(outcome) => {
                             let final_text = compose_final_reply(&outcome, &self.redactor);
-                            if send_text_reliably(
+                            return match send_text_reliably(
                                 self.io.as_ref(),
-                                &chat,
+                                chat,
                                 &final_text,
                                 self.shutdown_rx.clone(),
                             )
                             .await
-                            .is_ok()
                             {
-                                if let Err(err) =
-                                    self.ledger.mark_delivered(&inbound_id, Utc::now()).await
-                                {
-                                    tracing::error!(
-                                        inbound_id = %inbound_id,
-                                        error = %err,
-                                        "补发 Accepted 回复后推进台账 Delivered 失败"
-                                    );
-                                } else {
-                                    return;
-                                }
-                            } else {
-                                return;
-                            }
+                                Ok(_) => Some(Utc::now()),
+                                Err(SendInterrupted) => None,
+                            };
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -1698,8 +1713,42 @@ impl GatewayRuntime {
             }
 
             tokio::select! {
-                _ = wait_stop_signal(&mut stop) => return,
+                _ = wait_stop_signal(stop) => return None,
                 _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = backoff.saturating_mul(2).min(MAX_RECOVERY_BACKOFF);
+        }
+    }
+
+    async fn persist_recovered_delivery(
+        &self,
+        inbound_id: &InboundId,
+        delivered_at: chrono::DateTime<Utc>,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        let mut backoff = INITIAL_RECOVERY_BACKOFF;
+
+        loop {
+            match self.ledger.mark_delivered(inbound_id, delivered_at).await {
+                Ok(()) | Err(LedgerError::PublicationClosed) => return,
+                Err(err) => {
+                    tracing::error!(
+                        inbound_id = %inbound_id,
+                        error = %err,
+                        "补发 Accepted 回复后推进台账 Delivered 失败，保留发送结果退避重试"
+                    );
+                }
+            }
+
+            if self.is_stopping() {
+                return;
+            }
+            tokio::select! {
+                _ = wait_stop_signal(stop) => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            if self.is_stopping() {
+                return;
             }
             backoff = backoff.saturating_mul(2).min(MAX_RECOVERY_BACKOFF);
         }

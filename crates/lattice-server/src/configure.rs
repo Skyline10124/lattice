@@ -1,7 +1,7 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 会话设置的纯函数计算，唯一执行 ADR 0012 第 2 节的档位选择与回退规则。
+//! 会话设置与档位选择计算，唯一执行 ADR 0012 第 2 节的档位选择与回退规则。
 
 use std::path::PathBuf;
 
@@ -44,11 +44,12 @@ pub(crate) enum SettingsBase<'a> {
     Current(&'a SessionSettings),
 }
 
-/// 纯函数计算新的会话设置与档位调整；不访问文件系统、会话库或网络。
+/// 计算新的会话设置与档位调整；拒绝时通过给定的凭据存储单次生成脱敏 `ConfigRejection`。
 pub(crate) fn resolve_settings(
     base: SettingsBase<'_>,
     cmd_model: Option<ModelRef>,
     cmd_effort: Option<Effort>,
+    auth: Option<&lattice_llm::auth::AuthStore>,
     supported_efforts: impl FnOnce(&ModelRef) -> Result<Vec<Effort>, lattice_llm::LlmError>,
 ) -> Result<(SessionSettings, Option<EffortAdjustment>), ConfigRejection> {
     let (profile, system_prompt, base_model, base_effort, default_effort, same_model_source) =
@@ -81,14 +82,14 @@ pub(crate) fn resolve_settings(
             if cmd_effort.is_some() {
                 return Err(ConfigRejection::new(
                     "cannot set effort without a model; choose one with /model or --model",
-                    None,
+                    auth,
                 ));
             }
             (base_effort, None)
         }
         Some(chosen_model) => {
             let supported = supported_efforts(chosen_model)
-                .map_err(|error| ConfigRejection::new(&error.to_string(), None))?;
+                .map_err(|error| ConfigRejection::new(&error.to_string(), auth))?;
             if let Some(explicit) = cmd_effort {
                 let selected =
                     lattice_llm::select_effort(&EffortPolicy::Strict(Some(explicit)), &supported)
@@ -99,7 +100,7 @@ pub(crate) fn resolve_settings(
                                 effort,
                             },
                         );
-                        ConfigRejection::new(&message, None)
+                        ConfigRejection::new(&message, auth)
                     })?;
                 (selected, None)
             } else if base_model.as_ref() == Some(chosen_model) {
@@ -112,7 +113,7 @@ pub(crate) fn resolve_settings(
                                     effort,
                                 },
                             );
-                            ConfigRejection::new(&message, None)
+                            ConfigRejection::new(&message, auth)
                         })?;
                 (selected, None)
             } else {
@@ -361,6 +362,7 @@ mod tests {
                 case.base,
                 case.model.map(model_ref),
                 case.effort,
+                None,
                 |target| {
                     queried = Some(target.to_string());
                     Ok(case.supported.to_vec())
@@ -470,9 +472,13 @@ mod tests {
         ];
 
         for case in error_cases {
-            let err = resolve_settings(case.base, case.model.map(model_ref), case.effort, |_| {
-                case.query_result
-            })
+            let err = resolve_settings(
+                case.base,
+                case.model.map(model_ref),
+                case.effort,
+                None,
+                |_| case.query_result,
+            )
             .expect_err(&format!("{} 应被拒绝", case.label));
             let text = err.to_string();
             assert!(

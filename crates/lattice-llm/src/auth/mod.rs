@@ -453,8 +453,19 @@ impl Credentials {
         }
     }
 
+    pub(crate) fn redactor(
+        &self,
+        shape_policy: lattice_redact::ShapePolicy,
+    ) -> lattice_redact::Redactor {
+        self.0.redactor(shape_policy)
+    }
+
     pub(crate) fn redact(&self, message: &str) -> String {
         self.0.redact(message)
+    }
+
+    pub(crate) fn redact_identifier(&self, identifier: &str) -> String {
+        self.0.redact_identifier(identifier)
     }
 }
 

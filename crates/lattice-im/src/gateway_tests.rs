@@ -7449,3 +7449,696 @@ async fn replays_im_persisted_blobs_when_local_client_continues_same_session() {
     bounded(gw_task).await.unwrap().unwrap();
     harness.shutdown().await;
 }
+
+#[derive(Clone, Default)]
+struct CapturedTracingLogs {
+    buffer: Arc<StdMutex<String>>,
+    notify: Arc<Notify>,
+}
+
+impl CapturedTracingLogs {
+    fn install_thread_default(&self) -> tracing::subscriber::DefaultGuard {
+        let make_writer = CapturedLogMakeWriter(self.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(make_writer)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn snapshot(&self) -> String {
+        self.buffer.lock().unwrap().clone()
+    }
+
+    async fn wait_contains(&self, needle: &str) {
+        bounded(async {
+            loop {
+                let notified = self.notify.notified();
+                if self.buffer.lock().unwrap().contains(needle) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+#[derive(Clone)]
+struct CapturedLogMakeWriter(CapturedTracingLogs);
+
+struct CapturedLogWriter(CapturedTracingLogs);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogMakeWriter {
+    type Writer = CapturedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedLogWriter(self.0.clone())
+    }
+}
+
+impl std::io::Write for CapturedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        self.0.buffer.lock().unwrap().push_str(&text);
+        self.0.notify.notify_waiters();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn complete_seed_turn(
+    service: &Service,
+    listener: &TcpListener,
+    workspace: &std::path::Path,
+    session_id: lattice_ipc::SessionId,
+    turn_id: lattice_ipc::TurnId,
+    user_text: &str,
+    assistant_reply: &str,
+) {
+    service
+        .configure(ConfigureRequest {
+            session: ConfigureSession::New(session_id),
+            workspace: workspace.to_path_buf(),
+            agent: Some("local-test".parse().unwrap()),
+            model: None,
+            effort: None,
+        })
+        .await
+        .expect("预置会话配置应成功");
+
+    let submit_fut = service.submit(TurnRequest::single(
+        turn_id,
+        session_id,
+        workspace.to_path_buf(),
+        Channel::parse("im").expect("测试通道名应合法"),
+        vec![UserInputPart::Text {
+            text: user_text.to_owned(),
+        }],
+        None,
+        None,
+    ));
+    let model_fut = async {
+        let (mut sock, _) = bounded(listener.accept()).await.unwrap();
+        let _ = read_http_request(&mut sock).await;
+        write_sse_complete(&mut sock, None, assistant_reply, None).await;
+    };
+    let (turn_res, ()) = tokio::join!(submit_fut, model_fut);
+    let mut handle = turn_res.expect("预置轮次提交应成功");
+    let _ = bounded(handle.outcome())
+        .await
+        .expect("预置轮次应完成并落库");
+}
+
+// 回归验证 #468：Accepted 恢复补发确认全部发送成功后，即使本地 mark_delivered 失败 1 次、2 次或持续失败，
+// 整条最终回复（含多切片）成功投递次数始终保持为 1，台账仅在真实写入成功后推进为 DeliveredTurn，
+// 持续失败时保留 Accepted 与可诊断日志，并响应停止信号完成退出。
+#[tokio::test]
+async fn recovered_accepted_turn_never_resends_when_mark_delivered_fails_once_twice_or_continuously()
+ {
+    let logs = CapturedTracingLogs::default();
+    let _log_guard = logs.install_thread_default();
+
+    let harness = ImTestHarness::start(&[ALLOWED_UID, OTHER_UID]).await;
+    let chat_once = chat_key_from_id(PRIVATE_CHAT_ID);
+    let chat_twice = chat_key_from_id(8102);
+    let chat_forever = chat_key_from_id(8103);
+
+    let reply_once = format!("{}\n\n{}", "甲".repeat(3000), "乙".repeat(2500));
+    let reply_twice = "落账失败两次后恢复的最终回复".to_owned();
+    let reply_forever = format!("{}\n\n{}", "丙".repeat(3000), "丁".repeat(2500));
+    assert_eq!(
+        crate::reply::split_message_chunks(&reply_once).len(),
+        2,
+        "测试前置条件：单次落账失败用例应为双切片回复"
+    );
+    assert_eq!(
+        crate::reply::split_message_chunks(&reply_forever).len(),
+        2,
+        "测试前置条件：持续落账失败用例应为双切片回复"
+    );
+
+    let session_once = new_session_id();
+    let session_twice = new_session_id();
+    let session_forever = new_session_id();
+    let turn_once = new_turn_id();
+    let turn_twice = new_turn_id();
+    let turn_forever = new_turn_id();
+
+    complete_seed_turn(
+        &harness.service,
+        &harness.listener,
+        &harness.workspace,
+        session_once,
+        turn_once,
+        "单次落账失败恢复输入",
+        &reply_once,
+    )
+    .await;
+    complete_seed_turn(
+        &harness.service,
+        &harness.listener,
+        &harness.workspace,
+        session_twice,
+        turn_twice,
+        "两次落账失败恢复输入",
+        &reply_twice,
+    )
+    .await;
+    complete_seed_turn(
+        &harness.service,
+        &harness.listener,
+        &harness.workspace,
+        session_forever,
+        turn_forever,
+        "持续落账失败恢复输入",
+        &reply_forever,
+    )
+    .await;
+
+    let id_once = InboundId::from_platform_id("tg", "46801");
+    let id_twice = InboundId::from_platform_id("tg", "46802");
+    let id_forever = InboundId::from_platform_id("tg", "46803");
+    {
+        let ledger = Ledger::open_and_prune(
+            harness.layout.clone(),
+            Utc::now(),
+            TELEGRAM_REDELIVERY_WINDOW,
+        )
+        .await
+        .expect("预置台账打开应成功");
+        for (id, chat, sid, tid) in [
+            (&id_once, &chat_once, session_once, turn_once),
+            (&id_twice, &chat_twice, session_twice, turn_twice),
+            (&id_forever, &chat_forever, session_forever, turn_forever),
+        ] {
+            ledger
+                .register_turn(
+                    id.clone(),
+                    Vec::new(),
+                    chat.clone(),
+                    sid,
+                    tid,
+                    true,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            ledger.mark_accepted(id).await.unwrap();
+        }
+    }
+
+    let root = harness.layout.lattice_root().to_path_buf();
+    let (mut hit_once_rx, _guard_once) =
+        crate::ledger::arm_delivered_write_fault_for_test(root.clone(), id_once.clone(), Some(1));
+    let (mut hit_twice_rx, _guard_twice) =
+        crate::ledger::arm_delivered_write_fault_for_test(root.clone(), id_twice.clone(), Some(2));
+    let (mut hit_forever_rx, _guard_forever) =
+        crate::ledger::arm_delivered_write_fault_for_test(root, id_forever.clone(), None);
+
+    let io = Arc::new(FakeTelegramIo::default());
+    let (gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+    let probe = bounded(probe_rx).await.expect("应获取网关调试探针");
+
+    // 等待三次故障场景全部经历预期次数的 mark_delivered 落盘失败
+    bounded(hit_once_rx.recv())
+        .await
+        .expect("id_once 应命中第 1 次落账失败");
+    for attempt in 1..=2 {
+        bounded(hit_twice_rx.recv())
+            .await
+            .unwrap_or_else(|| panic!("id_twice 应命中第 {attempt} 次落账失败"));
+    }
+    for attempt in 1..=3 {
+        bounded(hit_forever_rx.recv())
+            .await
+            .unwrap_or_else(|| panic!("id_forever 应命中第 {attempt} 次持续落账失败"));
+    }
+
+    // 等待 id_once 与 id_twice 在后续重试中完成真实落盘且内存快照同步推进为 DeliveredTurn
+    bounded(async {
+        loop {
+            let mem_once_done = matches!(
+                probe.ledger_inbound_record(&id_once).await,
+                Some(InboundRecord::DeliveredTurn { .. })
+            );
+            let mem_twice_done = matches!(
+                probe.ledger_inbound_record(&id_twice).await,
+                Some(InboundRecord::DeliveredTurn { .. })
+            );
+            if mem_once_done && mem_twice_done {
+                let disk = Ledger::open_and_prune(
+                    harness.layout.clone(),
+                    Utc::now(),
+                    TELEGRAM_REDELIVERY_WINDOW,
+                )
+                .await
+                .unwrap();
+                let disk_once_done = matches!(
+                    disk.inbound_record(&id_once).await,
+                    Some(InboundRecord::DeliveredTurn { .. })
+                );
+                let disk_twice_done = matches!(
+                    disk.inbound_record(&id_twice).await,
+                    Some(InboundRecord::DeliveredTurn { .. })
+                );
+                if disk_once_done && disk_twice_done {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // 核对三条恢复任务的实际发送次数与内容（多切片各自只投递 1 轮，共 2 + 1 + 2 = 5 条消息）
+    let sent_snapshot = io.sent_messages.lock().unwrap().clone();
+    let sent_for = |target: &ChatKey| -> Vec<String> {
+        sent_snapshot
+            .iter()
+            .filter(|(c, _)| c == target)
+            .map(|(_, text)| text.clone())
+            .collect()
+    };
+    let once_chunks = sent_for(&chat_once);
+    assert_eq!(
+        once_chunks.len(),
+        2,
+        "落账失败 1 次的多切片恢复回复只能发送 1 轮（2 个切片），实际发送 {} 条",
+        once_chunks.len()
+    );
+    assert_eq!(
+        once_chunks.concat(),
+        reply_once,
+        "单次落账失败场景的双切片拼接应完整还原最终回复"
+    );
+
+    let twice_msgs = sent_for(&chat_twice);
+    assert_eq!(
+        twice_msgs,
+        vec![reply_twice.clone()],
+        "落账失败 2 次的恢复回复只能发送 1 次"
+    );
+
+    let forever_chunks = sent_for(&chat_forever);
+    assert_eq!(
+        forever_chunks.len(),
+        2,
+        "持续落账失败（已重试 3+ 次）的多切片恢复回复只能发送 1 轮（2 个切片），实际发送 {} 条",
+        forever_chunks.len()
+    );
+    assert_eq!(
+        forever_chunks.concat(),
+        reply_forever,
+        "持续落账失败场景的双切片拼接应完整还原最终回复"
+    );
+
+    // 核对内存快照与磁盘台账相位：仅成功写入者推进为 DeliveredTurn，持续失败者保持 Accepted
+    assert!(
+        matches!(
+            probe.ledger_inbound_record(&id_once).await,
+            Some(InboundRecord::DeliveredTurn { .. })
+        ),
+        "id_once 真实落盘后内存快照应推进为 DeliveredTurn"
+    );
+    assert!(
+        matches!(
+            probe.ledger_inbound_record(&id_twice).await,
+            Some(InboundRecord::DeliveredTurn { .. })
+        ),
+        "id_twice 真实落盘后内存快照应推进为 DeliveredTurn"
+    );
+    assert!(
+        matches!(
+            probe.ledger_inbound_record(&id_forever).await,
+            Some(InboundRecord::Accepted { .. })
+        ),
+        "持续落账失败时内存快照必须保持 Accepted，严禁提前改写为 DeliveredTurn"
+    );
+    {
+        let disk = Ledger::open_and_prune(
+            harness.layout.clone(),
+            Utc::now(),
+            TELEGRAM_REDELIVERY_WINDOW,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                disk.inbound_record(&id_once).await,
+                Some(InboundRecord::DeliveredTurn { .. })
+            ),
+            "id_once 真实落盘后磁盘台账应推进为 DeliveredTurn"
+        );
+        assert!(
+            matches!(
+                disk.inbound_record(&id_twice).await,
+                Some(InboundRecord::DeliveredTurn { .. })
+            ),
+            "id_twice 真实落盘后磁盘台账应推进为 DeliveredTurn"
+        );
+        assert!(
+            matches!(
+                disk.inbound_record(&id_forever).await,
+                Some(InboundRecord::Accepted { .. })
+            ),
+            "持续落账失败时磁盘台账必须保持 Accepted"
+        );
+    }
+
+    // 核对可诊断错误日志包含各条目编号与真实台账写入错误原因
+    let captured = logs.snapshot();
+    for id in [&id_once, &id_twice, &id_forever] {
+        assert!(
+            captured.contains(&id.to_string()),
+            "可诊断错误日志应包含落账失败的入站编号 {id}，实际日志:\n{captured}"
+        );
+    }
+    assert!(
+        captured.contains("注入的台账 Delivered 落盘写入故障"),
+        "可诊断错误日志应包含底层台账写入失败原因，实际日志:\n{captured}"
+    );
+
+    // 持续落账失败时恢复任务仍在运行，收到停止信号后应及时退出且不产生额外发送
+    assert!(
+        !gw_task.is_finished(),
+        "持续落账失败期间恢复任务与网关应保持运行直至收到停止信号"
+    );
+    let _ = gw_stop.send(());
+    bounded(gw_task)
+        .await
+        .expect("收到停止信号后网关任务不应崩溃")
+        .expect("收到停止信号后网关应正常退出");
+
+    assert_eq!(
+        io.sent_messages.lock().unwrap().len(),
+        5,
+        "停机退出前后三路恢复回复总切片数必须严格保持为 5（各投递 1 轮）"
+    );
+    let disk_after_stop = Ledger::open_and_prune(
+        harness.layout.clone(),
+        Utc::now(),
+        TELEGRAM_REDELIVERY_WINDOW,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            disk_after_stop.inbound_record(&id_forever).await,
+            Some(InboundRecord::Accepted { .. })
+        ),
+        "持续落账失败退出后磁盘台账仍应保留准确的 Accepted 相位"
+    );
+
+    harness.shutdown().await;
+}
+
+// 回归验证 #468 验收标准 4：observe 暂时失败与 outcome 等待终态暂时失败后的恢复（含随后单次落账失败）
+// 继续按 IM 合同退避重试并只投递 1 次最终回复、准确推进台账与响应停机退出。
+#[tokio::test]
+async fn recovers_accepted_turn_after_transient_observe_and_outcome_failures_without_duplicate_send()
+ {
+    let logs = CapturedTracingLogs::default();
+    let _log_guard = logs.install_thread_default();
+
+    let dir = tempfile::tempdir().expect("创建临时目录应成功");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定本地假模型端口应成功");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let home_dir = dir.path().to_path_buf();
+    let config_dir = home_dir.join(".lattice");
+    let agent_path = config_dir.join("agents/local-test/agent.toml");
+    std::fs::create_dir_all(agent_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agent_path,
+        "schema_version = 1\n[agent]\nname = 'local-test'\nmodel = 'local/local-test'\n[prompt]\nsystem = 'test'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg_priv = PrivateDirectory::open_or_create(&config_dir).unwrap();
+    cfg_priv
+        .replace(
+            OsStr::new("providers.toml"),
+            format!(
+                "[providers.local]\nprotocol='chat-completions'\nbase_url='{endpoint}'\nauth='none'\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    let workspace_raw = home_dir.join("workspace");
+    std::fs::create_dir_all(&workspace_raw).unwrap();
+    let workspace = LocalWorkspaceRoot::from_path(&workspace_raw)
+        .unwrap()
+        .canonical_path()
+        .to_path_buf();
+
+    let im_dir = cfg_priv.child(OsStr::new("im"), true).unwrap().unwrap();
+    im_dir
+        .replace(
+            OsStr::new("config.toml"),
+            format!(
+                "[telegram]\nallowed_senders = [{ALLOWED_UID}]\nworkspace = '{}'\nagent = 'local-test'\n",
+                workspace.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    ImAuthStore::new(config_dir.clone())
+        .set(TELEGRAM_PLATFORM, "999888:RECOVER_RETRY_SECRET")
+        .unwrap();
+
+    let layout = StateLayout::in_state_root(&home_dir);
+    let session_obs = new_session_id();
+    let session_out = new_session_id();
+    let turn_obs = new_turn_id();
+    let turn_out = new_turn_id();
+    let reply_obs = "observe 暂时失败后补发的最终回复";
+    let reply_out = "outcome 与落账暂时失败后补发的最终回复";
+
+    // 1. 先在首个后台实例中落库两轮已完成对话并正常关闭后台，释放会话库句柄
+    {
+        let (stop_tx1, stop_rx1) = mpsc::channel(2);
+        let (svc_tx1, svc_rx1) = oneshot::channel();
+        let layout1 = layout.clone();
+        let home1 = home_dir.clone();
+        let daemon1 = tokio::spawn(async move {
+            serve_for_test_with_service(
+                layout1,
+                Some(home1),
+                Duration::from_secs(10),
+                stop_rx1,
+                svc_tx1,
+            )
+            .await
+        });
+        let svc1 = bounded(svc_rx1).await.expect("首个后台应启动成功");
+
+        complete_seed_turn(
+            &svc1,
+            &listener,
+            &workspace,
+            session_obs,
+            turn_obs,
+            "触发 observe 暂时失败恢复",
+            reply_obs,
+        )
+        .await;
+        complete_seed_turn(
+            &svc1,
+            &listener,
+            &workspace,
+            session_out,
+            turn_out,
+            "触发 outcome 暂时失败恢复",
+            reply_out,
+        )
+        .await;
+
+        let _ = stop_tx1.send(()).await;
+        let exit1 = bounded(daemon1).await.unwrap().unwrap();
+        assert_eq!(exit1.drain, DrainOutcome::Completed);
+        drop(exit1.instance);
+    }
+
+    let chat_obs = chat_key_from_id(8201);
+    let chat_out = chat_key_from_id(8202);
+    let id_obs = InboundId::from_platform_id("tg", "46811");
+    let id_out = InboundId::from_platform_id("tg", "46812");
+    {
+        let ledger = Ledger::open_and_prune(layout.clone(), Utc::now(), TELEGRAM_REDELIVERY_WINDOW)
+            .await
+            .unwrap();
+        for (id, chat, sid, tid) in [
+            (&id_obs, &chat_obs, session_obs, turn_obs),
+            (&id_out, &chat_out, session_out, turn_out),
+        ] {
+            ledger
+                .register_turn(
+                    id.clone(),
+                    Vec::new(),
+                    chat.clone(),
+                    sid,
+                    tid,
+                    true,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            ledger.mark_accepted(id).await.unwrap();
+        }
+    }
+
+    // 2. 临时以目录占位 lattice.redb，令新后台首次 Service::observe 返回 StoreUnavailable
+    let db_path = layout.lattice_root().join("lattice.redb");
+    let db_backup = layout.lattice_root().join("lattice.redb.bak");
+    std::fs::rename(&db_path, &db_backup).expect("备份会话库文件应成功");
+    std::fs::create_dir(&db_path).expect("创建占位目录制造 observe 暂时失败应成功");
+
+    let (stop_tx2, stop_rx2) = mpsc::channel(2);
+    let (svc_tx2, svc_rx2) = oneshot::channel();
+    let layout2 = layout.clone();
+    let home2 = home_dir.clone();
+    let daemon2 = tokio::spawn(async move {
+        serve_for_test_with_service(
+            layout2,
+            Some(home2),
+            Duration::from_secs(10),
+            stop_rx2,
+            svc_tx2,
+        )
+        .await
+    });
+    let svc2 = bounded(svc_rx2).await.expect("第二个后台应启动成功");
+
+    let (outcome_entered_rx, outcome_release_tx) =
+        svc2.arm_outcome_read_failure_for_test(session_out);
+    let (mut hit_out_delivered_rx, _delivered_guard) =
+        crate::ledger::arm_delivered_write_fault_for_test(
+            layout.lattice_root().to_path_buf(),
+            id_out.clone(),
+            Some(1),
+        );
+
+    let io = Arc::new(FakeTelegramIo::default());
+    let prepared = match prepare_im_gateway(&config_dir, layout.clone(), svc2.clone()) {
+        ImBuildOutcome::Prepared(gw) => gw,
+        other => panic!("应构造 Prepared 网关，实际: {other:?}"),
+    };
+    let (gw_stop_tx, gw_stop_rx) = oneshot::channel::<()>();
+    let io_clone = Arc::clone(&io);
+    let gw_task = tokio::spawn(async move {
+        prepared
+            .run_with_io(io_clone, async move {
+                let _ = gw_stop_rx.await;
+            })
+            .await
+    });
+
+    // 3. 核对 observe 暂时失败：产生告警、发送数为 0、两条台账均保持 Accepted
+    logs.wait_contains("附着观察遗留 Accepted 轮次暂时失败，保留相位退避重试")
+        .await;
+    assert!(
+        io.sent_messages.lock().unwrap().is_empty(),
+        "observe 暂时失败期间不得发送任何回复"
+    );
+    {
+        let disk = Ledger::open_and_prune(layout.clone(), Utc::now(), TELEGRAM_REDELIVERY_WINDOW)
+            .await
+            .unwrap();
+        assert!(matches!(
+            disk.inbound_record(&id_obs).await,
+            Some(InboundRecord::Accepted { .. })
+        ));
+        assert!(matches!(
+            disk.inbound_record(&id_out).await,
+            Some(InboundRecord::Accepted { .. })
+        ));
+    }
+
+    // 4. 恢复真实会话库：id_obs 走正常恢复成功路径；id_out 先遇 outcome 暂时失败，再遇单次落账失败后恢复
+    std::fs::remove_dir(&db_path).expect("移除占位目录应成功");
+    std::fs::rename(&db_backup, &db_path).expect("恢复真实会话库文件应成功");
+
+    bounded(outcome_entered_rx)
+        .await
+        .expect("id_out 在 observe 恢复后应进入 outcome 读回失败注入点");
+    assert!(
+        io.sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(chat, _)| chat != &chat_out),
+        "outcome 尚未取得终态前不得向 chat_out 发送回复"
+    );
+    outcome_release_tx.send(()).unwrap();
+    logs.wait_contains("等待遗留 Accepted 轮次终态暂时失败，保留相位退避重试")
+        .await;
+
+    bounded(hit_out_delivered_rx.recv())
+        .await
+        .expect("id_out 补发成功后应命中单次 mark_delivered 落盘失败");
+
+    // 等待两条恢复记录全部在磁盘推进为 DeliveredTurn
+    bounded(async {
+        loop {
+            let disk =
+                Ledger::open_and_prune(layout.clone(), Utc::now(), TELEGRAM_REDELIVERY_WINDOW)
+                    .await
+                    .unwrap();
+            let obs_done = matches!(
+                disk.inbound_record(&id_obs).await,
+                Some(InboundRecord::DeliveredTurn { .. })
+            );
+            let out_done = matches!(
+                disk.inbound_record(&id_out).await,
+                Some(InboundRecord::DeliveredTurn { .. })
+            );
+            if obs_done && out_done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let sent_snapshot = io.sent_messages.lock().unwrap().clone();
+    let obs_msgs: Vec<&str> = sent_snapshot
+        .iter()
+        .filter(|(c, _)| c == &chat_obs)
+        .map(|(_, t)| t.as_str())
+        .collect();
+    let out_msgs: Vec<&str> = sent_snapshot
+        .iter()
+        .filter(|(c, _)| c == &chat_out)
+        .map(|(_, t)| t.as_str())
+        .collect();
+    assert_eq!(
+        obs_msgs,
+        vec![reply_obs],
+        "observe 暂时失败恢复后应只向 chat_obs 投递 1 次最终回复"
+    );
+    assert_eq!(
+        out_msgs,
+        vec![reply_out],
+        "outcome 暂时失败叠加单次落账失败后应只向 chat_out 投递 1 次最终回复"
+    );
+
+    let _ = gw_stop_tx.send(());
+    bounded(gw_task)
+        .await
+        .expect("网关停止后不应崩溃")
+        .expect("网关应正常退出");
+
+    let _ = stop_tx2.send(()).await;
+    let exit2 = bounded(daemon2).await.unwrap().unwrap();
+    assert_eq!(exit2.drain, DrainOutcome::Completed);
+    drop(exit2.instance);
+}

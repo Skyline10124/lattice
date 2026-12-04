@@ -9,7 +9,7 @@
 | `src/lib.rs`、`src/root.rs` | 根模块生产公开面导出 `current_store_format_version`（转交 `lattice-session` 的格式号）并重导出（后台宿主入口、组件托管组装与 panic 脱敏作用域接口、进程内 `Service` 接口与 `im_auth` 凭据存储接口）与 `test` / `test-utils` 专用重导出（内部子模块全部私有）；`LocalWorkspaceRoot::from_path` 工作区规范路径解析与项目绑定路径提取 |
 | `src/im_auth.rs` | 配置目录下私有文件 `im/auth.json` 的严格权限核验与原子读写（`ImAuthStore`）、零化秘密包装 `ImToken`（不实现 `Debug` 或 `Display`）、平台状态查询 `ImPlatformCredentialState` 及零秘密回显的 `ImAuthError` |
 | `src/session.rs` | 内部会话库异步门面 `SessionApi`（`spawn_blocking` 封装、写异常上报、`SessionId` 精确/前缀解析与 `usage` 查询；类型本身与 `from_store` 仅在 `test` 或 `test-utils` 下对外导出） |
-| `src/configure.rs`、`src/profile.rs`、`src/config_rejection.rs`、`src/redact.rs` | 会话设置与档位选择纯函数 `resolve_settings`，委托 `lattice-profile` 加载配置并转换为有效 profile，经单一构造入口生成脱敏单行 `ConfigRejection` |
+| `src/configure.rs`、`src/profile.rs`、`src/config_rejection.rs` | 会话设置与档位选择计算 `resolve_settings`，委托 `lattice-profile` 加载配置并转换为有效 profile，经单一构造入口委托 `lattice-redact`（`MinChars(8)` + `ShapePolicy::Full` + `1024` 字符上限）生成脱敏单行 `ConfigRejection` |
 | `src/stores.rs` | 共享 `SessionStore` 句柄、首次打开失败保持 `Unopened`（避免缓存旧库版本或残留旧路径错误）、提交或创建同步异常后的库级停写与关闭重开，库格式查询与独占升级（`Upgrading`、`UpgradeLease`，阻塞 worker 持有租约至完成，提交结果不确定时真实重开核对），以及排空超时停写终态（`disable_writes`） |
 | `src/local/mod.rs`、`src/local/types.rs`、`src/local/ipc.rs` | 本地后台宿主入口与不透明 `InstanceLock` 重导出、模块内部类型别名，以及基于 `rustix::fs::flock` 的实例锁持有与 socket 绑定/残留核验/清理（分帧、目录权限与对端 UID 核验委托 `lattice-ipc`） |
 | `src/local/components.rs`、`src/local/components_tests.rs` | 进程内受托管组件的就绪后非阻塞初始挂载、单槽合并重新挂载（10 秒停旧等待、超时 `abort` 强拆后启新、热重载保留运行中旧配置）、组件作用域 panic 载荷抑制与异常退出故障隔离、`DaemonStatus.components` 按字典序投影，以及停机第 1 步取消信号广播与第 3 步严格 10 秒上限并行收尾 |
@@ -30,7 +30,7 @@
 | --- | --- |
 | 任何改动 | [Crate 职责与依赖边界](../../docs/architecture/crates.md)、[会话与 Turn](../../docs/architecture/session/README.md)、[实现模块与公开操作](../../docs/architecture/session/operations.md)、[工程规范](../../docs/development/engineering.md) |
 | IM 凭据存储、组件托管或进程内 `Service` 接口 | [IM 网关](../../docs/architecture/im.md)、[私有存储与持久化](../../docs/architecture/storage.md) |
-| 提交准入、配置冻结、脱敏与重试预算 | [Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md)、[会话设置](../../docs/architecture/session/settings.md) |
+| 提交准入、配置冻结、脱敏与重试预算 | [Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md)、[文本脱敏与诊断规整](../../docs/architecture/sanitization.md)、[会话设置](../../docs/architecture/session/settings.md) |
 | Step 事务、调用槽位、锁与故障停写 | [Step 执行与结果保存](../../docs/architecture/session/steps.md)、[会话存储与并发](../../docs/architecture/session/concurrency.md)、[私有存储与持久化](../../docs/architecture/storage.md#锁与并发语义) |
 | 找回、视图观察、取消与后台 `stop` | [重开、取消与未完成状态](../../docs/architecture/session/recovery.md) |
 | 模型候选、展示转换、元数据调度与凭据交换 | [Crate 职责与依赖边界](../../docs/architecture/crates.md#类型归属与门面传递)、[模型接入](../../docs/architecture/llm/README.md)、[模型引用与元数据](../../docs/architecture/llm/models.md#元数据的来源与合并)、[凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md) |
@@ -49,7 +49,7 @@
 - 调用分发前先检查取消与本轮 deadline，提交 `start_invocation` 后调用 `TurnTools::execute` 并传入同一取消标志与 deadline：`ToolOutcome::Deadline` 不调用 `finish_invocation`，直接以 `DispatchStop::Deadline` 关闭 Step（槽位保持 `Started`，读出 `Indeterminate(NoResult)`）；其余四种结果映射为 `ToolReply` 写入终态。写事务提交失败时经 `stores.rs` 停写并排空重开，排空超时停机时经 `StoreManager::disable_writes` 停写并保留库句柄至最终释放，见[调用槽位](../../docs/architecture/session/steps.md#调用槽位)、[事务与一致性](../../docs/architecture/session/concurrency.md#事务与一致性)与[停止后台](../../docs/architecture/session/recovery.md#停止后台)。
 - 执行者消失后的 Turn 保留原持久状态，`rewind` 只将当前节点指针移到目标 `NodeId` 并保留原分叉、工作区文件与会话设置，见[执行者消失后的 Turn](../../docs/architecture/session/recovery.md#执行者消失后的-turn)与[会话设置](../../docs/architecture/session/settings.md#设置与一轮的配置)。
 - `session.rs` 解析 `SessionId` 时先精确匹配再按已存前缀匹配，歧义时最多列出 5 个候选并拒绝空白输入，内部与持久层始终使用 32 位十六进制规范 `SessionId`。
-- 本 crate 之外：客户端句柄、观察流、登录客户端与日志初始化由 `lattice-local` 负责；IPC 协议定义、模型与凭据展示类型、版本魔数、单帧编解码、目录权限与对端 UID 核验及线上形状快照由 `lattice-ipc` 负责；IM 协议轮询、台账与回复切分由 `lattice-im` 负责；profile 字段与目录权限校验由 `lattice-profile` 负责；会话库表与事务原语由 `lattice-session` 负责；provider wire 协议与认证生命周期由 `lattice-llm` 负责；终端与命令行呈现由 `lattice-tui` 和 `lattice-cli` 负责。
+- 本 crate 之外：客户端句柄、观察流、登录客户端与日志初始化由 `lattice-local` 负责；IPC 协议定义、模型与凭据展示类型、版本魔数、单帧编解码、目录权限与对端 UID 核验及线上形状快照由 `lattice-ipc` 负责；IM 协议轮询、台账与回复切分由 `lattice-im` 负责；统一文本脱敏与单行诊断规整原语由 `lattice-redact` 负责；profile 字段与目录权限校验由 `lattice-profile` 负责；会话库表与事务原语由 `lattice-session` 负责；provider wire 协议与认证生命周期由 `lattice-llm` 负责；终端与命令行呈现由 `lattice-tui` 和 `lattice-cli` 负责。
 
 ## 验证
 

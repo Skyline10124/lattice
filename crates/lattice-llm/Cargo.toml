@@ -8,6 +8,7 @@ description = "LATTICE LLM vocabulary and function-call facade"
 
 [dependencies]
 net-guard = { workspace = true }
+lattice-redact = { workspace = true }
 lattice-conversation = { workspace = true }
 lattice-store = { workspace = true }
 serde = { workspace = true }

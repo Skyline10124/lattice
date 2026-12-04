@@ -3918,7 +3918,13 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
 async fn finish_reason_logs_completion_absence_and_redaction() {
     use serde_json::json;
     tokio::time::timeout(Duration::from_secs(10), async {
-        for (raw, interrupted) in [(Some("stop"), false), (None, false), (None, true), (Some("custom-current-key-end"), false)] {
+        for (raw, interrupted) in [
+            (Some("stop"), false),
+            (None, false),
+            (None, true),
+            (Some("custom-current-key-end"), false),
+            (Some("custom-sk-unknown-provider-key-123456"), false),
+        ] {
             let server = Server::start(false).await;
             let directory = private_dir();
             configure(directory.path(), &server.url, "chat-completions", "bearer");
@@ -3937,10 +3943,19 @@ async fn finish_reason_logs_completion_absence_and_redaction() {
             }).await;
             let Some(LlmEvent::Finished { outcome, report }) = events.last() else { panic!("应交付终态") };
             assert!(!logs.contains("current-key"), "日志不得泄露凭据");
+            assert!(
+                !logs.contains("sk-unknown-provider-key-123456"),
+                "日志不得泄露未知形状凭据"
+            );
             assert!(logs.contains("request_id=\"req-[REDACTED]\""));
             if let Some(raw) = raw {
                 assert!(matches!(outcome, ReplyOutcome::Complete { .. }));
-                let (kind, safe_raw) = if raw == "stop" { ("stop", "stop") } else { ("other", "custom-[REDACTED]-end") };
+                let (kind, safe_raw) = match raw {
+                    "stop" => ("stop", "stop"),
+                    "custom-current-key-end" => ("other", "custom-[REDACTED]-end"),
+                    "custom-sk-unknown-provider-key-123456" => ("other", "custom-[REDACTED]"),
+                    other => panic!("未预期测试输入：{other}"),
+                };
                 assert_eq!(serde_json::to_value(&report.finish_reason).unwrap(), json!({"kind":kind,"raw":safe_raw}), "报告应保存脱敏后的结束原因");
                 assert!(logs.contains(&format!("finish_reason_kind=\"{kind}\"")), "日志缺少结束类别");
                 assert!(logs.contains(&format!("finish_reason_raw=\"{safe_raw}\"")), "日志缺少脱敏原值");

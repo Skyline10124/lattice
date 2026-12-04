@@ -13,18 +13,9 @@ use crate::types::ProviderFailure;
 /// 生成诊断的字符上限。146 条真实 provider 错误消息加上前缀后，整行 P90 为 252 字符（#265）。
 pub const MAX_DIAGNOSTIC_CHARS: usize = 256;
 
-/// 压成一行（见 [`one_line`]）后截到 [`MAX_DIAGNOSTIC_CHARS`]；被截断时以 `…` 结尾。
+/// 压成一行并截到 [`MAX_DIAGNOSTIC_CHARS`]；被截断时以 `…` 结尾。
 pub fn bound_diagnostic(text: &str) -> String {
-    truncate_chars(&one_line(text), MAX_DIAGNOSTIC_CHARS)
-}
-
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
-    cut.push('…');
-    cut
+    lattice_redact::bound_single_line(text, MAX_DIAGNOSTIC_CHARS)
 }
 
 /// provider 建议的重试等待。`retry-after-ms` 优先于 `retry-after`（秒数或 HTTP 日期）。
@@ -54,18 +45,20 @@ fn seconds(value: &str, unit: f64) -> Option<Duration> {
 const PAYLOAD_TOO_LARGE_SUFFIX: &str = "；目标服务拒绝了本次请求大小（HTTP 413），请减少图片，或执行 lattice session context-op 精简历史内容与图片、lattice session rewind 退回较早节点或新建会话";
 
 /// 非 2xx 响应的类型化错误：一行诊断、是否可重试、建议等待。
-/// 正文与请求标识由 client 在调用前按凭据脱敏。
+/// 先解析原始 JSON 错误信封再对展示字段执行 `redact`，避免脱敏破坏 JSON 导致错误分类改变。
 pub(crate) fn status_error(
     status: u16,
     headers: &HeaderMap,
     body: &str,
     request_id: Option<&str>,
+    redact: impl Fn(&str) -> String,
 ) -> LlmError {
     let ErrorBody {
         code,
+        raw_label,
         label,
         message,
-    } = error_body(body);
+    } = error_body(body, redact);
     let mut head = format!("HTTP {status}");
     if let Some(label) = &label {
         head.push(' ');
@@ -77,7 +70,7 @@ pub(crate) fn status_error(
     }
     if status == 413 {
         // 先为固定说明预留字符再截断远端摘要，保证单行不超过 256 字符且说明完整。
-        let mut line = truncate_chars(
+        let mut line = lattice_redact::truncate_chars(
             &head,
             MAX_DIAGNOSTIC_CHARS - PAYLOAD_TOO_LARGE_SUFFIX.chars().count(),
         );
@@ -96,7 +89,8 @@ pub(crate) fn status_error(
     } else {
         let suffix = retry_after.map(|wait| format!(" (retry after {})", wait_text(wait)));
         let suffix = suffix.unwrap_or_default();
-        let mut line = truncate_chars(&head, MAX_DIAGNOSTIC_CHARS - suffix.chars().count());
+        let mut line =
+            lattice_redact::truncate_chars(&head, MAX_DIAGNOSTIC_CHARS - suffix.chars().count());
         line.push_str(&suffix);
         line
     };
@@ -105,7 +99,7 @@ pub(crate) fn status_error(
         .and_then(|value| value.to_str().ok());
     let retryable = if usage_limit
         || matches!(
-            label.as_deref(),
+            raw_label.as_deref(),
             Some("insufficient_quota" | "quota_exceeded")
         ) {
         false
@@ -133,11 +127,14 @@ pub(crate) fn responses_error(
     message: &str,
     status: Option<u16>,
     request_id: Option<&str>,
+    redact: impl Fn(&str) -> String,
 ) -> ProviderFailure {
+    let display_code = code.map(&redact);
+    let display_message = redact(message);
     let head = format!(
         "Responses {}: {}",
-        one_line(code.unwrap_or("error")),
-        one_line(message),
+        lattice_redact::collapse_single_line(display_code.as_deref().unwrap_or("error")),
+        lattice_redact::collapse_single_line(&display_message),
     );
     let message = if subscription_usage_limit(code) {
         let head = if let Some(status) = status {
@@ -158,11 +155,12 @@ pub(crate) fn responses_error(
 fn usage_limit_diagnostic(head: &str, request_id: Option<&str>) -> String {
     let mut suffix = "; 请到 ChatGPT 设置查看用量".to_owned();
     if let Some(id) = request_id {
-        let id = truncate_chars(id, 128);
+        let id = lattice_redact::truncate_chars(id, 128);
         suffix.push_str(&format!(" (request ID: {id})"));
     }
     // 为恢复提示与请求标识预留空间，长正文不会把它们截掉。
-    let mut line = truncate_chars(head, MAX_DIAGNOSTIC_CHARS - suffix.chars().count());
+    let mut line =
+        lattice_redact::truncate_chars(head, MAX_DIAGNOSTIC_CHARS - suffix.chars().count());
     line.push_str(&suffix);
     line
 }
@@ -177,14 +175,15 @@ fn wait_text(wait: Duration) -> String {
 
 /// 三家 provider 的错误信封：OpenAI `{"error":{"code","type","message"}}`、
 /// Anthropic `{"type":"error","error":{"type","message"}}`、Gemini `[{"error":{"status","message"}}]`。
-/// 取类型或代码与消息；不是这些形状时取正文开头。两者都来自 provider，统一压成一行，见 [`one_line`]。
+/// 取类型或代码与消息；不是这些形状时取正文开头。两者都来自 provider，统一经 `lattice_redact::collapse_single_line` 压成一行。
 struct ErrorBody {
     code: Option<String>,
+    raw_label: Option<String>,
     label: Option<String>,
     message: String,
 }
 
-fn error_body(body: &str) -> ErrorBody {
+fn error_body(body: &str, redact: impl Fn(&str) -> String) -> ErrorBody {
     let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
     let error = parsed.as_ref().and_then(|value| {
         let root = value
@@ -193,7 +192,7 @@ fn error_body(body: &str) -> ErrorBody {
             .unwrap_or(value);
         root.get("error")
     });
-    let (code, label, message) = match error {
+    let (raw_code, raw_label, raw_message) = match error {
         Some(serde_json::Value::String(message)) => (None, None, message.as_str()),
         Some(error) if error.is_object() => {
             let text = |key: &str| error.get(key).and_then(|value| value.as_str());
@@ -205,20 +204,11 @@ fn error_body(body: &str) -> ErrorBody {
         _ => (None, None, body),
     };
     ErrorBody {
-        code: code.map(str::to_owned),
-        label: label.map(one_line),
-        message: one_line(message),
+        code: raw_code.map(str::to_owned),
+        raw_label: raw_label.map(str::to_owned),
+        label: raw_label.map(|text| lattice_redact::collapse_single_line(&redact(text))),
+        message: lattice_redact::collapse_single_line(&redact(raw_message)),
     }
-}
-
-/// 诊断要进日志、notice 和终端：控制字符（含 ESC、NUL）换成空格，空白折成单个空格。
-/// 先折叠再由调用方截断：先截断会让连串空白吃掉后面的消息，也会漏掉 `…`。正文最多 64 KiB。
-fn one_line(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `lattice/<版本> (linux <内核版本>; <架构>)`；内核版本只保留头值安全的字符，空时省略。
@@ -334,7 +324,7 @@ mod tests {
             " ".repeat(600)
         );
         assert_eq!(
-            status_error(400, &HeaderMap::new(), &padded, None).to_string(),
+            status_error(400, &HeaderMap::new(), &padded, None, str::to_owned).to_string(),
             "HTTP 400: quota exhausted"
         );
         for (name, status, pairs, body, line, retryable, wait) in [
@@ -488,23 +478,49 @@ mod tests {
         ] {
             let headers = headers(&pairs);
             let request_id = provider_request_id(&headers);
-            let error = status_error(status, &headers, &body, request_id.as_deref());
+            let error = status_error(status, &headers, &body, request_id.as_deref(), str::to_owned);
             assert_eq!(error.to_string(), line, "{name}");
             assert_eq!(error.retryable(), retryable, "{name}");
             assert_eq!(error.retry_after(), wait, "{name}");
             assert_eq!(error.status_code(), Some(status), "{name}");
         }
 
-        let gateway = status_error(502, &HeaderMap::new(), &html, None).to_string();
+        let gateway = status_error(502, &HeaderMap::new(), &html, None, str::to_owned).to_string();
         assert!(
             gateway.starts_with("HTTP 502: <html> <head><title>502 Bad Gateway</title></head>")
         );
         assert_eq!(gateway.chars().count(), MAX_DIAGNOSTIC_CHARS);
         assert!(gateway.ends_with('…'));
 
-        let bounded = status_error(429, &headers(&[("retry-after", "7")]), &long, None).to_string();
+        let bounded = status_error(
+            429,
+            &headers(&[("retry-after", "7")]),
+            &long,
+            None,
+            str::to_owned,
+        )
+        .to_string();
         assert_eq!(bounded.chars().count(), MAX_DIAGNOSTIC_CHARS);
         assert!(bounded.ends_with("… (retry after 7s)"), "{bounded}");
+
+        // JSON 信封中的 `\n` + 40+ 字符标识在 Full 脱敏下不得破坏 JSON 解析或改变 insufficient_quota 的 retryable 分类。
+        let redactor = lattice_redact::Redactor::new(
+            Vec::<&str>::new(),
+            lattice_redact::KnownSecretPolicy::AnyNonEmpty,
+            lattice_redact::ShapePolicy::Full,
+        );
+        let escaped_quota = r#"{"error":{"code":"insufficient_quota","message":"trace:\nreq_01J9X7K2M4N5P6Q7R8S9T0U1V2W3X4Y5Z6A7B8C9D0"}}"#;
+        let quota_err = status_error(429, &HeaderMap::new(), escaped_quota, None, |text| {
+            redactor.redact(text)
+        });
+        assert!(
+            !quota_err.retryable(),
+            "insufficient_quota 必须保持不可重试"
+        );
+        assert_eq!(
+            quota_err.to_string(),
+            "HTTP 429 insufficient_quota: trace: [REDACTED]"
+        );
     }
 
     #[test]
@@ -528,7 +544,7 @@ mod tests {
                 ],
             ),
         ] {
-            let error = status_error(413, &headers(&pairs), body, Some("req-413"));
+            let error = status_error(413, &headers(&pairs), body, Some("req-413"), str::to_owned);
             assert_eq!(error.status_code(), Some(413), "状态码应为 413（{name}）");
             assert!(
                 !error.retryable(),
@@ -551,7 +567,7 @@ mod tests {
         }
 
         // 空正文 413 同样附加完整后缀。
-        let empty = status_error(413, &HeaderMap::new(), "", None);
+        let empty = status_error(413, &HeaderMap::new(), "", None, str::to_owned);
         assert!(!empty.retryable(), "空正文 HTTP 413 必须不可重试");
         assert_eq!(empty.retry_after(), None, "空正文 HTTP 413 无 retry_after");
         assert_eq!(empty.to_string(), format!("HTTP 413{suffix}"));
@@ -566,6 +582,7 @@ mod tests {
             &headers(&[("x-should-retry", "true"), ("retry-after", "9")]),
             &noisy_long,
             None,
+            str::to_owned,
         );
         assert!(!truncated.retryable(), "超长正文 HTTP 413 必须不可重试");
         assert_eq!(

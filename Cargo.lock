@@ -2312,6 +2312,7 @@ dependencies = [
  "chrono",
  "lattice-ipc",
  "lattice-local",
+ "lattice-redact",
  "lattice-server",
  "lattice-store",
  "net-guard",
@@ -2361,6 +2362,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "lattice-conversation",
+ "lattice-redact",
  "lattice-store",
  "net-guard",
  "reqwest",
@@ -2414,6 +2416,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-redact"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "lattice-server"
 version = "0.1.0"
 dependencies = [
@@ -2427,11 +2437,11 @@ dependencies = [
  "lattice-llm",
  "lattice-local",
  "lattice-profile",
+ "lattice-redact",
  "lattice-server",
  "lattice-session",
  "lattice-store",
  "libc",
- "regex",
  "rustix",
  "serde",
  "serde_json",

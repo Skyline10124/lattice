@@ -146,7 +146,7 @@ fn toml_locations_keep_parser_message_without_source_excerpt() {
         let ProfileError::Toml { source: parser, .. } = &error else {
             panic!("expected TOML error");
         };
-        let diagnostic = crate::redact::redact(parser.message(), &[]);
+        let diagnostic = ConfigRejection::new(parser.message(), None).to_string();
         let result = profile_local(error);
         assert!(result.message.contains("TOML parse error"));
         assert!(result.message.ends_with(&diagnostic));
@@ -308,9 +308,17 @@ fn configuration_wrapper_preserves_processed_message() {
     .unwrap();
     let auth = lattice_llm::auth::AuthStore::new(directory.path().into());
     auth.set("openai", "known-secret-value").unwrap();
-    let reason = ConfigRejection::new("ordinary sonet key=known-secret-value\nnext", Some(&auth));
+    auth.set("anthropic", "known-secret-value-extended")
+        .unwrap();
+    let reason = ConfigRejection::new(
+        "ordinary sonet key=known-secret-value-extended fallback=known-secret-value\nnext",
+        Some(&auth),
+    );
     let expected = reason.to_string();
-    assert_eq!(expected, "ordinary sonet key=[REDACTED] next");
+    assert_eq!(
+        expected,
+        "ordinary sonet key=[REDACTED] fallback=[REDACTED] next"
+    );
     let error = local(reason);
     assert_eq!(error.kind, LocalErrorKind::BadRequest);
     assert_eq!(error.message, expected);
@@ -375,5 +383,91 @@ fn llm_display_is_preserved_after_redaction() {
         assert_eq!(result.kind, LocalErrorKind::BadRequest);
         assert_eq!(result.message, expected);
         assert!(!result.message.contains(SENTINEL));
+    }
+}
+
+#[test]
+fn configure_resolve_settings_redacts_query_secrets_with_quotes_backslashes_and_semicolons() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        directory.path(),
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
+    let auth = lattice_llm::auth::AuthStore::new(directory.path().into());
+    let base_profile = lattice_session::store::EffectiveProfile {
+        agent_name: lattice_session::AgentName::parse("coder").unwrap(),
+        description: None,
+        default_model: None,
+        default_effort: None,
+        timeout_secs: lattice_session::store::TurnTimeout::default(),
+        retry: lattice_session::store::RetryPolicy::default(),
+    };
+
+    for secret in ["alpha\"omega", r"alpha\omega", "alpha;omega"] {
+        auth.set("openai", secret).unwrap();
+        let model =
+            lattice_conversation::ModelRef::parse(&format!("openai/example?password={secret}"))
+                .expect("测试模型引用应合法");
+
+        // 1. 显式 --effort 不受支持时，首次脱敏即带 AuthStore，避免先按形状破坏引号/反斜杠密钥导致后缀泄露。
+        let current = lattice_session::store::SessionSettings {
+            profile: base_profile.clone(),
+            system_prompt: None,
+            model: None,
+            effort: None,
+        };
+        let explicit_reason = crate::configure::resolve_settings(
+            crate::configure::SettingsBase::Current(&current),
+            Some(model.clone()),
+            Some(lattice_conversation::Effort::High),
+            Some(&auth),
+            |_| Ok(vec![lattice_conversation::Effort::Low]),
+        )
+        .expect_err("显式不支持的档位应被拒绝")
+        .to_string();
+
+        // 2. 同模型沿用会话设置档位失效。
+        let same_model = lattice_session::store::SessionSettings {
+            profile: base_profile.clone(),
+            system_prompt: None,
+            model: Some(model.clone()),
+            effort: Some(lattice_conversation::Effort::High),
+        };
+        let session_reason = crate::configure::resolve_settings(
+            crate::configure::SettingsBase::Current(&same_model),
+            None,
+            None,
+            Some(&auth),
+            |_| Ok(vec![lattice_conversation::Effort::Low]),
+        )
+        .expect_err("同模型失效档位应被拒绝")
+        .to_string();
+
+        // 3. supported_efforts 查询报错携带模型字符串。
+        let query_reason = crate::configure::resolve_settings(
+            crate::configure::SettingsBase::Current(&current),
+            Some(model.clone()),
+            None,
+            Some(&auth),
+            |target| {
+                Err(lattice_llm::LlmError::Config {
+                    message: format!("invalid model target {target}"),
+                })
+            },
+        )
+        .expect_err("档位能力查询失败应被拒绝")
+        .to_string();
+
+        for reason in [explicit_reason, session_reason, query_reason] {
+            assert!(
+                reason.contains("openai/example?password=[REDACTED]"),
+                "含特殊字符的已知凭据应被完整替换（secret={secret:?}）：{reason}"
+            );
+            assert!(
+                !reason.contains("alpha") && !reason.contains("omega"),
+                "脱敏后不得泄露凭据前后缀（secret={secret:?}）：{reason}"
+            );
+        }
     }
 }

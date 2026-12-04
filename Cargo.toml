@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/net-guard",
+    "crates/lattice-redact",
     "crates/lattice-store",
     "crates/lattice-ipc",
     "crates/lattice-local",
@@ -30,6 +31,7 @@ authors = ["Ast Rin"]
 [workspace.dependencies]
 # Internal crates
 net-guard       = { path = "crates/net-guard" }
+lattice-redact  = { path = "crates/lattice-redact" }
 lattice-store    = { path = "crates/lattice-store" }
 lattice-ipc      = { path = "crates/lattice-ipc" }
 lattice-local    = { path = "crates/lattice-local" }
