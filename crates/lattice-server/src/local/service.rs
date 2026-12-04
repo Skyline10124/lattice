@@ -189,11 +189,35 @@ impl InProcessTurn {
                 }
             }
         }
+        #[cfg(any(test, feature = "test-utils"))]
+        let fail_outcome_read = {
+            let gate = self
+                .observer
+                .outcome_read_failure
+                .lock()
+                .expect("测试终态读回闸门锁不应中毒")
+                .take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+                true
+            } else {
+                false
+            }
+        };
         let api = self.backend.optional_store().await?.ok_or_else(not_found)?;
         let session_id = self.session_id;
         let turn_id = self.turn_id;
         let (detail, assistant_text) = api
             .read(move |read| {
+                #[cfg(any(test, feature = "test-utils"))]
+                if fail_outcome_read {
+                    return Err(lattice_session::store::StoreError::Corruption {
+                        table: "test".into(),
+                        key: turn_id.to_string(),
+                        detail: "注入终态读取失败".into(),
+                    });
+                }
                 let detail = read.turn_detail(session_id, turn_id)?;
                 let assistant_text = match detail.steps.last() {
                     Some(last_step) => {
@@ -512,6 +536,32 @@ impl Service {
             .accepted_read_failure
             .lock()
             .expect("测试接受后读回闸门锁不应中毒") = Some((raw_entered_tx, release_rx));
+        tokio::spawn(async move {
+            let _keep_lease = lease;
+            if raw_entered_rx.await.is_ok() {
+                let _ = entered_tx.send(());
+            }
+        });
+        (entered_rx, release_tx)
+    }
+
+    /// 供集成测试在指定会话下一次 `InProcessTurn::outcome` 读取持久终态时注入单次失败。
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn arm_outcome_read_failure_for_test(
+        &self,
+        session_id: SessionId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let lease = self.backend.observer(session_id);
+        let (raw_entered_tx, raw_entered_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *lease
+            .outcome_read_failure
+            .lock()
+            .expect("测试终态读回闸门锁不应中毒") = Some((raw_entered_tx, release_rx));
         tokio::spawn(async move {
             let _keep_lease = lease;
             if raw_entered_rx.await.is_ok() {
