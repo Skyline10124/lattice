@@ -15,6 +15,7 @@ lattice-server = { workspace = true }
 lattice-store = { workspace = true }
 net-guard = { workspace = true }
 reqwest = { workspace = true }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -1,12 +1,12 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 重启与安装共用的会话库格式查询、确认、升级与结果报告。
+//! 重启、安装与 IM 重载共用的会话库及 IM 台账格式查询、确认、升级与结果报告。
 
 use lattice_local::{
-    LocalClient, LocalError, LocalErrorKind, StateLayout, StoreDiagnostic, StoreFormatStatus,
-    StoreHardCutInfo, StoreNoMigrationPathInfo, StoreNoMigrationReason, StoreUpgradeFailureStage,
-    StoreUpgradePlan, StoreUpgradeResult,
+    ImMountResult, LocalClient, LocalError, LocalErrorKind, StateLayout, StoreDiagnostic,
+    StoreFormatStatus, StoreHardCutInfo, StoreNoMigrationPathInfo, StoreNoMigrationReason,
+    StoreUpgradeFailureStage, StoreUpgradePlan, StoreUpgradeResult,
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
@@ -14,10 +14,107 @@ use std::{
     process::ExitCode,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpgradeTarget {
+    SessionStore,
+    ImLedger {
+        retry_flag: &'static str,
+        check_cmd: &'static str,
+    },
+}
+
+impl UpgradeTarget {
+    const fn daemon_im_ledger() -> Self {
+        Self::ImLedger {
+            retry_flag: "--upgrade-store",
+            check_cmd: "lattice daemon restart",
+        }
+    }
+
+    const fn reload_im_ledger() -> Self {
+        Self::ImLedger {
+            retry_flag: "--upgrade-ledger",
+            check_cmd: "lattice im reload --upgrade-ledger",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SessionStore => "会话库",
+            Self::ImLedger { .. } => "IM 台账",
+        }
+    }
+
+    const fn after_zh(self) -> &'static str {
+        match self {
+            Self::SessionStore => "会话库",
+            Self::ImLedger { .. } => " IM 台账",
+        }
+    }
+
+    const fn cannot_use_clause(self) -> &'static str {
+        match self {
+            Self::SessionStore => "会话库未升级，升级前无法使用会话",
+            Self::ImLedger { .. } => "IM 台账未升级，升级前无法使用 IM",
+        }
+    }
+
+    const fn existing_data_noun(self) -> &'static str {
+        match self {
+            Self::SessionStore => "已有会话",
+            Self::ImLedger { .. } => "已有 IM 台账",
+        }
+    }
+
+    const fn next_create_line(self) -> &'static str {
+        match self {
+            Self::SessionStore => "下次新建会话时，LATTICE 会自动创建新的会话库",
+            Self::ImLedger { .. } => "下次记录 IM 消息时，LATTICE 会自动创建新的 IM 台账",
+        }
+    }
+
+    const fn retry_flag(self) -> &'static str {
+        match self {
+            Self::SessionStore => "--upgrade-store",
+            Self::ImLedger { retry_flag, .. } => retry_flag,
+        }
+    }
+
+    const fn check_cmd(self) -> &'static str {
+        match self {
+            Self::SessionStore => "lattice daemon restart",
+            Self::ImLedger { check_cmd, .. } => check_cmd,
+        }
+    }
+
+    const fn transform_stage_label(self) -> &'static str {
+        match self {
+            Self::SessionStore => "转换会话数据",
+            Self::ImLedger { .. } => "转换台账数据",
+        }
+    }
+
+    const fn not_found_abnormal(self) -> &'static str {
+        match self {
+            Self::SessionStore => "找不到会话库",
+            Self::ImLedger { .. } => "找不到 IM 台账",
+        }
+    }
+
+    fn data_path(self, state_root: &Path) -> PathBuf {
+        let layout = StateLayout::in_state_root(state_root);
+        let root = layout.lattice_root();
+        match self {
+            Self::SessionStore => root.join("lattice.redb"),
+            Self::ImLedger { .. } => root.join("im").join("ledger"),
+        }
+    }
+}
+
 pub(super) async fn check_and_upgrade_store(state_root: &Path, upgrade_store: bool) -> ExitCode {
     let client = LocalClient::new(StateLayout::in_state_root(state_root));
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
-    run_store_upgrade_flow(
+    run_daemon_upgrade_flows(
         &client,
         state_root,
         upgrade_store,
@@ -29,7 +126,94 @@ pub(super) async fn check_and_upgrade_store(state_root: &Path, upgrade_store: bo
     .await
 }
 
-// 测试注入终端状态与输入输出流，生产入口与测试共用完整流程。
+/// 在 `lattice daemon restart` / `lattice daemon install` 中按独立顺序检查并升级会话库与 IM 台账；
+/// 任一存储受阻或失败不阻断另一存储的检查、确认与升级，最终仅在两者均成功时返回 `0`。
+async fn run_daemon_upgrade_flows<R: BufRead, WOut: Write, WErr: Write>(
+    client: &LocalClient,
+    state_root: &Path,
+    upgrade_store: bool,
+    interactive: bool,
+    input: &mut R,
+    out: &mut WOut,
+    err: &mut WErr,
+) -> ExitCode {
+    let store_code = run_target_upgrade_flow(
+        UpgradeTarget::SessionStore,
+        client,
+        state_root,
+        upgrade_store,
+        interactive,
+        input,
+        out,
+        err,
+    )
+    .await
+    .map(|_| ExitCode::SUCCESS)
+    .unwrap_or_else(|code| code);
+
+    let im_code = run_target_upgrade_flow(
+        UpgradeTarget::daemon_im_ledger(),
+        client,
+        state_root,
+        upgrade_store,
+        interactive,
+        input,
+        out,
+        err,
+    )
+    .await
+    .map(|_| ExitCode::SUCCESS)
+    .unwrap_or_else(|code| code);
+
+    if store_code == ExitCode::SUCCESS && im_code == ExitCode::SUCCESS {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// 供 `lattice im reload --upgrade-ledger` 调用的非交互 IM 台账升级入口。
+///
+/// 返回 `Ok(Some(mount))` 表示后台已在升级成功时顺带完成重挂；
+/// 返回 `Ok(None)` 表示无需升级或重查确认已升级，需要调用方继续执行 `im_reload`；
+/// 返回 `Err(ExitCode::FAILURE)` 表示已向 `stderr` 输出诊断并应直接失败退出。
+pub(crate) async fn upgrade_im_ledger_for_reload(
+    client: &LocalClient,
+    state_root: &Path,
+) -> Result<Option<ImMountResult>, ExitCode> {
+    let mut empty = io::empty();
+    run_im_ledger_reload_upgrade(
+        client,
+        state_root,
+        &mut empty,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
+    .await
+}
+
+async fn run_im_ledger_reload_upgrade<R: BufRead, WOut: Write, WErr: Write>(
+    client: &LocalClient,
+    state_root: &Path,
+    input: &mut R,
+    out: &mut WOut,
+    err: &mut WErr,
+) -> Result<Option<ImMountResult>, ExitCode> {
+    run_target_upgrade_flow(
+        UpgradeTarget::reload_im_ledger(),
+        client,
+        state_root,
+        true,
+        false,
+        input,
+        out,
+        err,
+    )
+    .await
+}
+
+// 供既有单存储单元测试直接复用会话库升级流程。
+#[cfg(test)]
 async fn run_store_upgrade_flow<R: BufRead, WOut: Write, WErr: Write>(
     client: &LocalClient,
     state_root: &Path,
@@ -39,63 +223,98 @@ async fn run_store_upgrade_flow<R: BufRead, WOut: Write, WErr: Write>(
     out: &mut WOut,
     err: &mut WErr,
 ) -> ExitCode {
-    let status = match client.store_format().await {
+    run_target_upgrade_flow(
+        UpgradeTarget::SessionStore,
+        client,
+        state_root,
+        upgrade_store,
+        interactive,
+        input,
+        out,
+        err,
+    )
+    .await
+    .map(|_| ExitCode::SUCCESS)
+    .unwrap_or_else(|code| code)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_target_upgrade_flow<R: BufRead, WOut: Write, WErr: Write>(
+    target: UpgradeTarget,
+    client: &LocalClient,
+    state_root: &Path,
+    skip_confirm: bool,
+    interactive: bool,
+    input: &mut R,
+    out: &mut WOut,
+    err: &mut WErr,
+) -> Result<Option<ImMountResult>, ExitCode> {
+    let status = match query_format(target, client).await {
         Ok(status) => status,
         Err(error) => {
-            report_query_error(&error, err);
-            return ExitCode::FAILURE;
+            report_query_error(target, &error, err);
+            return Err(ExitCode::FAILURE);
         }
     };
-    let store_path = StateLayout::in_state_root(state_root)
-        .lattice_root()
-        .join("lattice.redb");
+    let data_path = target.data_path(state_root);
     let plan = match status {
         StoreFormatStatus::NotInitialized | StoreFormatStatus::Current { .. } => {
-            return ExitCode::SUCCESS;
+            return Ok(None);
         }
         StoreFormatStatus::HardCut { info } => {
-            report_hard_cut(&store_path, &info, err);
-            return ExitCode::FAILURE;
+            report_hard_cut(target, &data_path, &info, err);
+            return Err(ExitCode::FAILURE);
         }
         StoreFormatStatus::NoMigrationPath { info } => {
-            report_no_migration_path(&store_path, &info, err);
-            return ExitCode::FAILURE;
+            report_no_migration_path(target, &data_path, &info, err);
+            return Err(ExitCode::FAILURE);
         }
         StoreFormatStatus::BackupExists { plan } => {
             let _ = writeln!(err, "错误：已存在同名文件，无法保存升级前的副本");
-            let _ = writeln!(err, "会话库未升级，升级前无法使用会话");
+            let _ = writeln!(err, "{}", target.cannot_use_clause());
             let _ = writeln!(
                 err,
-                "若要升级，请将 {} 移到其他目录，然后加上 `--upgrade-store` 重新执行命令",
-                plan.backup_path.display()
+                "若要升级，请将 {} 移到其他目录，然后加上 `{}` 重新执行命令",
+                plan.backup_path.display(),
+                target.retry_flag()
             );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         StoreFormatStatus::UpgradeAvailable { plan } => plan,
     };
-    if !upgrade_store {
+    if !skip_confirm {
         if !interactive {
-            write_upgrade_plan(&plan, false, err);
-            let _ = writeln!(err, "命令不在终端中运行，会话库未升级，升级前无法使用会话");
-            write_retry_guidance("升级", err);
-            return ExitCode::FAILURE;
+            write_upgrade_plan(target, &plan, false, err);
+            let _ = writeln!(err, "命令不在终端中运行，{}", target.cannot_use_clause());
+            write_retry_guidance(target, "升级", err);
+            return Err(ExitCode::FAILURE);
         }
-        match confirm_upgrade_in_terminal(&plan, input, err) {
+        match confirm_upgrade_in_terminal(target, &plan, input, err) {
             Ok(true) => {}
             Ok(false) => {
-                let _ = writeln!(err, "会话库未升级，升级前无法使用会话");
-                write_retry_guidance("升级", err);
-                return ExitCode::FAILURE;
+                let _ = writeln!(err, "{}", target.cannot_use_clause());
+                write_retry_guidance(target, "升级", err);
+                return Err(ExitCode::FAILURE);
             }
             Err(error) => {
-                let _ = writeln!(err, "错误：无法读取回答，会话库未升级，升级前无法使用会话");
-                write_retry_guidance("升级", err);
+                let _ = writeln!(err, "错误：无法读取回答，{}", target.cannot_use_clause());
+                write_retry_guidance(target, "升级", err);
                 let _ = writeln!(err, "详细信息：{error}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     }
-    execute_upgrade(client, &store_path, &plan, out, err).await
+    execute_upgrade(target, client, &data_path, &plan, out, err).await
+}
+
+async fn query_format(
+    target: UpgradeTarget,
+    client: &LocalClient,
+) -> lattice_local::Result<StoreFormatStatus> {
+    match target {
+        UpgradeTarget::SessionStore => client.store_format().await,
+        UpgradeTarget::ImLedger { .. } => client.im_ledger_format().await,
+    }
 }
 
 fn write_paths(label: &str, paths: &[PathBuf], out: &mut impl Write) {
@@ -107,30 +326,45 @@ fn write_paths(label: &str, paths: &[PathBuf], out: &mut impl Write) {
     }
 }
 
-fn write_upgrade_plan(plan: &StoreUpgradePlan, terminal: bool, err: &mut impl Write) {
+fn write_upgrade_plan(
+    target: UpgradeTarget,
+    plan: &StoreUpgradePlan,
+    terminal: bool,
+    err: &mut impl Write,
+) {
+    let name = target.name();
     let _ = writeln!(
         err,
-        "会话库需要从版本 {} 升级到版本 {}",
+        "{name}需要从版本 {} 升级到版本 {}",
         plan.from_version, plan.to_version
     );
     if terminal {
-        let _ = writeln!(err, "升级后，旧版本的 LATTICE 将无法读取会话库");
+        let _ = writeln!(
+            err,
+            "升级后，旧版本的 LATTICE 将无法读取{}",
+            target.after_zh()
+        );
     }
     let _ = writeln!(err, "升级前的副本将保存到：{}", plan.backup_path.display());
     write_paths("升级成功后将删除以下旧副本", &plan.old_backups, err);
 }
 
-fn write_retry_guidance(action: &str, err: &mut impl Write) {
-    let _ = writeln!(err, "若要{action}，请加上 `--upgrade-store` 重新执行命令");
+fn write_retry_guidance(target: UpgradeTarget, action: &str, err: &mut impl Write) {
+    let _ = writeln!(
+        err,
+        "若要{action}，请加上 `{}` 重新执行命令",
+        target.retry_flag()
+    );
 }
 
 fn confirm_upgrade_in_terminal(
+    target: UpgradeTarget,
     plan: &StoreUpgradePlan,
     input: &mut impl BufRead,
     err: &mut impl Write,
 ) -> io::Result<bool> {
-    write_upgrade_plan(plan, true, err);
-    let _ = write!(err, "要现在升级会话库吗？[y/N] ");
+    write_upgrade_plan(target, plan, true, err);
+    let _ = write!(err, "要现在升级{}吗？[y/N] ", target.after_zh());
     let _ = err.flush();
     let mut buf = Vec::new();
     match input.take(256).read_until(b'\n', &mut buf) {
@@ -153,65 +387,92 @@ fn parse_upgrade_confirmation(raw: &str) -> bool {
 }
 
 async fn execute_upgrade(
+    target: UpgradeTarget,
     client: &LocalClient,
-    store_path: &Path,
+    data_path: &Path,
     plan: &StoreUpgradePlan,
     out: &mut impl Write,
     err: &mut impl Write,
-) -> ExitCode {
-    match client.upgrade_store().await {
-        Ok(result) => report_upgrade_result(store_path, &result, out, err),
+) -> Result<Option<ImMountResult>, ExitCode> {
+    let outcome = match target {
+        UpgradeTarget::SessionStore => client.upgrade_store().await.map(|result| (result, None)),
+        UpgradeTarget::ImLedger { .. } => client
+            .upgrade_im_ledger()
+            .await
+            .map(|reply| (reply.result, reply.mount)),
+    };
+    match outcome {
+        Ok((result, mount)) => {
+            if report_upgrade_result(target, data_path, &result, out, err) == ExitCode::SUCCESS {
+                Ok(mount)
+            } else {
+                Err(ExitCode::FAILURE)
+            }
+        }
         Err(error) if error.kind == LocalErrorKind::Transport => {
-            requery_after_lost_receipt(client, store_path, plan, &error, out, err).await
+            requery_after_lost_receipt(target, client, data_path, plan, &error, out, err).await
         }
         Err(error) => {
-            report_upgrade_error(plan, &error, err);
-            ExitCode::FAILURE
+            report_upgrade_error(target, plan, &error, err);
+            Err(ExitCode::FAILURE)
         }
     }
 }
 
-fn write_archive_guidance(store_path: &Path, err: &mut impl Write) {
-    let _ = writeln!(err, "会话库保持原样，但当前版本的 LATTICE 无法读取已有会话");
+fn write_archive_guidance(target: UpgradeTarget, data_path: &Path, err: &mut impl Write) {
+    let name = target.name();
     let _ = writeln!(
         err,
-        "若要开始使用新的会话库，请将 {} 重命名或移到其他位置",
-        store_path.display()
+        "{name}保持原样，但当前版本的 LATTICE 无法读取{}",
+        target.existing_data_noun()
+    );
+    let _ = writeln!(
+        err,
+        "若要开始使用新的{}，请将 {} 重命名或移到其他位置",
+        target.after_zh(),
+        data_path.display()
     );
     let _ = writeln!(
         err,
         "新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除"
     );
-    let _ = writeln!(err, "下次新建会话时，LATTICE 会自动创建新的会话库");
+    let _ = writeln!(err, "{}", target.next_create_line());
 }
 
-fn report_hard_cut(store_path: &Path, info: &StoreHardCutInfo, err: &mut impl Write) {
-    let _ = writeln!(err, "错误：无法升级会话库：{}", info.reason);
-    write_archive_guidance(store_path, err);
+fn report_hard_cut(
+    target: UpgradeTarget,
+    data_path: &Path,
+    info: &StoreHardCutInfo,
+    err: &mut impl Write,
+) {
+    let _ = writeln!(err, "错误：无法升级{}：{}", target.after_zh(), info.reason);
+    write_archive_guidance(target, data_path, err);
 }
 
 fn report_no_migration_path(
-    store_path: &Path,
+    target: UpgradeTarget,
+    data_path: &Path,
     info: &StoreNoMigrationPathInfo,
     err: &mut impl Write,
 ) {
+    let name = target.name();
     match info.reason {
         StoreNoMigrationReason::BelowRetentionFloor { .. } => {
-            let _ = writeln!(err, "错误：会话库格式过旧，无法升级");
-            write_archive_guidance(store_path, err);
+            let _ = writeln!(err, "错误：{name}格式过旧，无法升级");
+            write_archive_guidance(target, data_path, err);
         }
         StoreNoMigrationReason::NewerThanSupported => {
-            let _ = writeln!(err, "错误：会话库来自较新版本的 LATTICE，无法使用");
+            let _ = writeln!(err, "错误：{name}来自较新版本的 LATTICE，无法使用");
             let _ = writeln!(err, "请安装最新版本的 LATTICE");
         }
     }
 }
 
-fn stage_label(stage: StoreUpgradeFailureStage) -> &'static str {
+fn stage_label(target: UpgradeTarget, stage: StoreUpgradeFailureStage) -> &'static str {
     match stage {
         StoreUpgradeFailureStage::Backup => "保存副本",
         StoreUpgradeFailureStage::PrepareTransaction => "准备升级",
-        StoreUpgradeFailureStage::Transform => "转换会话数据",
+        StoreUpgradeFailureStage::Transform => target.transform_stage_label(),
         StoreUpgradeFailureStage::Validate => "检查升级结果",
     }
 }
@@ -226,16 +487,18 @@ fn write_store_diagnostic(store: Option<&StoreDiagnostic>, err: &mut impl Write)
 }
 
 fn report_upgrade_result(
-    store_path: &Path,
+    target: UpgradeTarget,
+    data_path: &Path,
     result: &StoreUpgradeResult,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
+    let name = target.name();
     match result {
         StoreUpgradeResult::Upgraded { report } => {
             let _ = writeln!(
                 out,
-                "会话库已从版本 {} 升级到版本 {}",
+                "{name}已从版本 {} 升级到版本 {}",
                 report.from_version, report.to_version
             );
             let _ = writeln!(
@@ -253,15 +516,15 @@ fn report_upgrade_result(
             ExitCode::SUCCESS
         }
         StoreUpgradeResult::AlreadyCurrent { .. } => {
-            let _ = writeln!(out, "会话库已是最新格式");
+            let _ = writeln!(out, "{name}已是最新格式");
             ExitCode::SUCCESS
         }
         StoreUpgradeResult::HardCut { info } => {
-            report_hard_cut(store_path, info, err);
+            report_hard_cut(target, data_path, info, err);
             ExitCode::FAILURE
         }
         StoreUpgradeResult::NoMigrationPath { info } => {
-            report_no_migration_path(store_path, info, err);
+            report_no_migration_path(target, data_path, info, err);
             ExitCode::FAILURE
         }
         StoreUpgradeResult::BeforeCommitFailed {
@@ -272,14 +535,14 @@ fn report_upgrade_result(
             store,
             ..
         } => {
-            let _ = writeln!(err, "错误：升级失败，会话库和已有的副本保持原样");
+            let _ = writeln!(err, "错误：升级失败，{name}和已有的副本保持原样");
             if let Some(path) = backup_path {
                 let _ = writeln!(err, "升级前的副本已保存到：{}", path.display());
             }
             let _ = writeln!(
                 err,
                 "详细信息：{}出错（版本 {failed_version}）：{reason}",
-                stage_label(*stage)
+                stage_label(target, *stage)
             );
             write_store_diagnostic(store.as_deref(), err);
             ExitCode::FAILURE
@@ -289,16 +552,17 @@ fn report_upgrade_result(
             to_version,
             backup_path,
         } => {
-            let _ = writeln!(out, "会话库已从版本 {from_version} 升级到版本 {to_version}");
+            let _ = writeln!(out, "{name}已从版本 {from_version} 升级到版本 {to_version}");
             let _ = writeln!(out, "升级前的副本已保存到：{}", backup_path.display());
             ExitCode::SUCCESS
         }
         StoreUpgradeResult::CommitVerifiedNotUpgraded { backup_path, .. } => {
-            let _ = writeln!(err, "错误：升级失败，会话库和已有的副本保持原样");
+            let _ = writeln!(err, "错误：升级失败，{name}和已有的副本保持原样");
             let _ = writeln!(err, "升级前的副本已保存到：{}", backup_path.display());
             let _ = writeln!(
                 err,
-                "若要重试，请将升级前的副本移到其他目录，然后加上 `--upgrade-store` 重新执行命令"
+                "若要重试，请将升级前的副本移到其他目录，然后加上 `{}` 重新执行命令",
+                target.retry_flag()
             );
             ExitCode::FAILURE
         }
@@ -308,9 +572,10 @@ fn report_upgrade_result(
             store,
             ..
         } => {
-            let _ = writeln!(err, "错误：无法确认会话库是否已升级，所有副本都已保留");
+            let after_zh = target.after_zh();
+            let _ = writeln!(err, "错误：无法确认{after_zh}是否已升级，所有副本都已保留");
             let _ = writeln!(err, "升级前的副本已保存到：{}", backup_path.display());
-            let _ = writeln!(err, "请执行 `lattice daemon restart` 检查会话库");
+            let _ = writeln!(err, "请执行 `{}` 检查{after_zh}", target.check_cmd());
             let _ = writeln!(err, "详细信息：{reason}");
             write_store_diagnostic(store.as_deref(), err);
             ExitCode::FAILURE
@@ -319,37 +584,43 @@ fn report_upgrade_result(
 }
 
 async fn requery_after_lost_receipt(
+    target: UpgradeTarget,
     client: &LocalClient,
-    store_path: &Path,
+    data_path: &Path,
     plan: &StoreUpgradePlan,
     upgrade_error: &LocalError,
     out: &mut impl Write,
     err: &mut impl Write,
-) -> ExitCode {
-    match client.store_format().await {
+) -> Result<Option<ImMountResult>, ExitCode> {
+    let name = target.name();
+    match query_format(target, client).await {
         Ok(StoreFormatStatus::Current { version }) => {
             let _ = writeln!(
                 out,
-                "会话库已从版本 {} 升级到版本 {version}",
+                "{name}已从版本 {} 升级到版本 {version}",
                 plan.from_version
             );
             let _ = writeln!(out, "升级前的副本已保存到：{}", plan.backup_path.display());
-            return ExitCode::SUCCESS;
+            if target == UpgradeTarget::daemon_im_ledger() {
+                let _ = client.im_reload().await;
+            }
+            return Ok(None);
         }
         Ok(StoreFormatStatus::UpgradeAvailable { .. }) => {
-            let _ = writeln!(err, "错误：与后台的连接已中断，会话库未升级");
-            write_retry_guidance("重试", err);
+            let _ = writeln!(err, "错误：与后台的连接已中断，{name}未升级");
+            write_retry_guidance(target, "重试", err);
         }
         Ok(StoreFormatStatus::BackupExists { plan: requeried }) => {
-            let _ = writeln!(err, "错误：与后台的连接已中断，会话库未升级");
+            let _ = writeln!(err, "错误：与后台的连接已中断，{name}未升级");
             let _ = writeln!(
                 err,
-                "若要重试，请将 {} 移到其他目录，然后加上 `--upgrade-store` 重新执行命令",
-                requeried.backup_path.display()
+                "若要重试，请将 {} 移到其他目录，然后加上 `{}` 重新执行命令",
+                requeried.backup_path.display(),
+                target.retry_flag()
             );
         }
         Ok(StoreFormatStatus::HardCut { info }) => {
-            report_hard_cut(store_path, &info, err);
+            report_hard_cut(target, data_path, &info, err);
         }
         Ok(StoreFormatStatus::NoMigrationPath {
             info:
@@ -358,22 +629,38 @@ async fn requery_after_lost_receipt(
                     ..
                 },
         }) => {
-            report_no_migration_path(store_path, &info, err);
+            report_no_migration_path(target, data_path, &info, err);
         }
         Ok(StoreFormatStatus::NotInitialized) => {
-            report_abnormal_requery("找不到会话库", plan, upgrade_error, err);
+            report_abnormal_requery(
+                target,
+                target.not_found_abnormal(),
+                plan,
+                upgrade_error,
+                err,
+            );
         }
         Ok(StoreFormatStatus::NoMigrationPath { .. }) => {
-            report_abnormal_requery("会话库来自较新版本的 LATTICE", plan, upgrade_error, err);
+            report_abnormal_requery(
+                target,
+                &format!("{name}来自较新版本的 LATTICE"),
+                plan,
+                upgrade_error,
+                err,
+            );
         }
         Err(error) => {
-            let _ = writeln!(err, "错误：与后台的连接已中断，无法确认会话库是否已升级");
+            let after_zh = target.after_zh();
+            let _ = writeln!(
+                err,
+                "错误：与后台的连接已中断，无法确认{after_zh}是否已升级"
+            );
             let _ = writeln!(
                 err,
                 "升级前的副本可能已保存到：{}",
                 plan.backup_path.display()
             );
-            let _ = writeln!(err, "请执行 `lattice daemon restart` 检查会话库");
+            let _ = writeln!(err, "请执行 `{}` 检查{after_zh}", target.check_cmd());
             let _ = writeln!(
                 err,
                 "详细信息：{}；{}",
@@ -382,42 +669,53 @@ async fn requery_after_lost_receipt(
             write_store_diagnostic(error.store.as_deref(), err);
         }
     }
-    ExitCode::FAILURE
+    Err(ExitCode::FAILURE)
 }
 
 fn report_abnormal_requery(
+    target: UpgradeTarget,
     abnormal: &str,
     plan: &StoreUpgradePlan,
     upgrade_error: &LocalError,
     err: &mut impl Write,
 ) {
-    let _ = writeln!(err, "错误：与后台的连接已中断，无法确认会话库是否已升级");
+    let after_zh = target.after_zh();
+    let _ = writeln!(
+        err,
+        "错误：与后台的连接已中断，无法确认{after_zh}是否已升级"
+    );
     let _ = writeln!(
         err,
         "升级前的副本可能已保存到：{}",
         plan.backup_path.display()
     );
-    let _ = writeln!(err, "请执行 `lattice daemon restart` 检查会话库");
+    let _ = writeln!(err, "请执行 `{}` 检查{after_zh}", target.check_cmd());
     let _ = writeln!(err, "详细信息：{abnormal}；{}", upgrade_error.message);
 }
 
-fn report_query_error(error: &LocalError, err: &mut impl Write) {
-    let _ = writeln!(err, "错误：无法检查会话库格式");
+fn report_query_error(target: UpgradeTarget, error: &LocalError, err: &mut impl Write) {
+    let _ = writeln!(err, "错误：无法检查{}格式", target.after_zh());
     let _ = writeln!(err, "详细信息：{}", error.message);
     write_store_diagnostic(error.store.as_deref(), err);
 }
 
-fn report_upgrade_error(plan: &StoreUpgradePlan, error: &LocalError, err: &mut impl Write) {
+fn report_upgrade_error(
+    target: UpgradeTarget,
+    plan: &StoreUpgradePlan,
+    error: &LocalError,
+    err: &mut impl Write,
+) {
+    let after_zh = target.after_zh();
     if error.recovery.is_some() {
-        let _ = writeln!(err, "错误：无法确认会话库是否已升级");
+        let _ = writeln!(err, "错误：无法确认{after_zh}是否已升级");
         let _ = writeln!(
             err,
             "升级前的副本可能已保存到：{}",
             plan.backup_path.display()
         );
-        let _ = writeln!(err, "请执行 `lattice daemon restart` 检查会话库");
+        let _ = writeln!(err, "请执行 `{}` 检查{after_zh}", target.check_cmd());
     } else {
-        let _ = writeln!(err, "错误：无法升级会话库");
+        let _ = writeln!(err, "错误：无法升级{after_zh}");
     }
     let _ = writeln!(err, "详细信息：{}", error.message);
     write_store_diagnostic(error.store.as_deref(), err);
@@ -786,7 +1084,13 @@ mod tests {
         let mut input = reply.as_bytes();
         let mut err = Vec::new();
         assert!(
-            !confirm_upgrade_in_terminal(&plan(), &mut input, &mut err).unwrap(),
+            !confirm_upgrade_in_terminal(
+                UpgradeTarget::SessionStore,
+                &plan(),
+                &mut input,
+                &mut err
+            )
+            .unwrap(),
             "被截断的肯定前缀不得视为用户确认"
         );
     }
@@ -1198,6 +1502,412 @@ mod tests {
                 &[&expected],
             ))
             .await;
+        }
+    }
+
+    const IM_BACKUP: &str = "/tmp/im-ledger/ledger.v1.bak";
+
+    fn im_plan() -> StoreUpgradePlan {
+        StoreUpgradePlan {
+            from_version: 1,
+            to_version: 2,
+            backup_path: IM_BACKUP.into(),
+            old_backups: vec![],
+        }
+    }
+
+    fn im_format_reply(status: StoreFormatStatus) -> Option<Value> {
+        Some(json!({"response": "im_ledger_format", "value": status}))
+    }
+
+    fn im_upgrade_reply(result: StoreUpgradeResult, mount: Option<ImMountResult>) -> Option<Value> {
+        Some(json!({
+            "response": "upgrade_im_ledger",
+            "value": lattice_local::ImLedgerUpgradeReply { result, mount }
+        }))
+    }
+
+    async fn spawn_dual_mock_server(
+        replies: Vec<Option<Value>>,
+    ) -> (
+        tempfile::TempDir,
+        StateLayout,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Vec<String>>,
+    ) {
+        let temp = tempfile::Builder::new()
+            .prefix("ltc-im-upg-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = StateLayout::in_state_root(temp.path());
+        let local = layout.lattice_root().join("local");
+        fs::create_dir_all(&local).unwrap();
+        for path in [temp.path(), layout.lattice_root(), local.as_path()] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = local.join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let (done, mut done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            let mut operations = Vec::new();
+            loop {
+                let (mut stream, _) = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap(),
+                    _ = &mut done_rx => break,
+                };
+                let mut magic = [0; 8];
+                stream.read_exact(&mut magic).await.unwrap();
+                let length = stream.read_u32().await.unwrap();
+                let mut body = vec![0; length as usize];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                operations.push(request["operation"].as_str().unwrap().to_owned());
+                if let Some(reply) = replies.next().expect("收到计划外请求") {
+                    let frame = serde_json::to_vec(&json!({
+                        "message_id": 0,
+                        "offset": 0,
+                        "json_fragment": reply.to_string(),
+                        "complete": true
+                    }))
+                    .unwrap();
+                    stream.write_all(&magic).await.unwrap();
+                    stream.write_u32(frame.len() as u32).await.unwrap();
+                    stream.write_all(&frame).await.unwrap();
+                }
+            }
+            assert_eq!(replies.len(), 0, "应消费全部预期响应");
+            operations
+        });
+        (temp, layout, done, server)
+    }
+
+    #[tokio::test]
+    async fn daemon_dual_store_progression_is_independent_and_combines_exit_codes() {
+        // 1. 会话库受阻（低于起点 v10）时不阻断 IM 台账升级，最终退出 1
+        {
+            let (temp, layout, done, server) = spawn_dual_mock_server(vec![
+                format_reply(StoreFormatStatus::NoMigrationPath { info: below() }),
+                im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                im_upgrade_reply(
+                    StoreUpgradeResult::Upgraded {
+                        report: StoreUpgradeReport {
+                            from_version: 1,
+                            to_version: 2,
+                            backup_path: IM_BACKUP.into(),
+                            removed_old_backups: vec![],
+                            cleanup_warnings: vec![],
+                        },
+                    },
+                    Some(ImMountResult::Mounted),
+                ),
+            ])
+            .await;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Input::Forbidden;
+            let code = run_daemon_upgrade_flows(
+                &LocalClient::new(layout.clone()),
+                temp.path(),
+                true,
+                false,
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            let ops = server.await.unwrap();
+            assert_eq!(
+                ops,
+                vec!["store_format", "im_ledger_format", "upgrade_im_ledger"]
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{IM_BACKUP}\n")
+            );
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!(
+                    "错误：会话库格式过旧，无法升级\n会话库保持原样，但当前版本的 LATTICE 无法读取已有会话\n若要开始使用新的会话库，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次新建会话时，LATTICE 会自动创建新的会话库\n",
+                    layout.lattice_root().join("lattice.redb").display()
+                )
+            );
+        }
+
+        // 2. 终端交互：拒绝会话库（n），确认 IM 台账（y）-> 仍独立完成 IM 台账升级，最终退出 1
+        {
+            let (temp, layout, done, server) = spawn_dual_mock_server(vec![
+                available(),
+                im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                im_upgrade_reply(
+                    StoreUpgradeResult::Upgraded {
+                        report: StoreUpgradeReport {
+                            from_version: 1,
+                            to_version: 2,
+                            backup_path: IM_BACKUP.into(),
+                            removed_old_backups: vec![],
+                            cleanup_warnings: vec![],
+                        },
+                    },
+                    Some(ImMountResult::Mounted),
+                ),
+            ])
+            .await;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Input::Bytes(b"n\ny\n");
+            let code = run_daemon_upgrade_flows(
+                &LocalClient::new(layout),
+                temp.path(),
+                false,
+                true,
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            let ops = server.await.unwrap();
+            assert_eq!(
+                ops,
+                vec!["store_format", "im_ledger_format", "upgrade_im_ledger"]
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{IM_BACKUP}\n")
+            );
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!(
+                    "会话库需要从版本 11 升级到版本 12\n升级后，旧版本的 LATTICE 将无法读取会话库\n升级前的副本将保存到：{BACKUP}\n要现在升级会话库吗？[y/N] 会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\nIM 台账需要从版本 1 升级到版本 2\n升级后，旧版本的 LATTICE 将无法读取 IM 台账\n升级前的副本将保存到：{IM_BACKUP}\n要现在升级 IM 台账吗？[y/N] "
+                )
+            );
+        }
+
+        // 3. IM 台账回执丢失且重查确认已是当前格式：触发一次尽力 im_reload 并返回退出码 0
+        {
+            let (temp, layout, done, server) = spawn_dual_mock_server(vec![
+                format_reply(StoreFormatStatus::Current { version: 11 }),
+                im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                None,
+                im_format_reply(StoreFormatStatus::Current { version: 2 }),
+                Some(json!({"response": "im_reload", "value": ImMountResult::Mounted})),
+            ])
+            .await;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Input::Forbidden;
+            let code = run_daemon_upgrade_flows(
+                &LocalClient::new(layout),
+                temp.path(),
+                true,
+                false,
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            let ops = server.await.unwrap();
+            assert_eq!(
+                ops,
+                vec![
+                    "store_format",
+                    "im_ledger_format",
+                    "upgrade_im_ledger",
+                    "im_ledger_format",
+                    "im_reload",
+                ]
+            );
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{IM_BACKUP}\n")
+            );
+            assert!(err.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn im_reload_upgrade_ledger_flow_covers_success_and_all_failure_messages() {
+        // 1. NotInitialized / Current -> 静默返回 Ok(None)
+        for status in [
+            StoreFormatStatus::NotInitialized,
+            StoreFormatStatus::Current { version: 2 },
+        ] {
+            let (temp, layout, done, server) =
+                spawn_dual_mock_server(vec![im_format_reply(status)]).await;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Input::Forbidden;
+            let res = run_im_ledger_reload_upgrade(
+                &LocalClient::new(layout),
+                temp.path(),
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            assert_eq!(server.await.unwrap(), vec!["im_ledger_format"]);
+            assert_eq!(res, Ok(None));
+            assert!(out.is_empty());
+            assert!(err.is_empty());
+        }
+
+        // 2. UpgradeAvailable -> 非交互直接升级并返回附带的 mount 结果
+        {
+            let (temp, layout, done, server) = spawn_dual_mock_server(vec![
+                im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                im_upgrade_reply(
+                    StoreUpgradeResult::Upgraded {
+                        report: StoreUpgradeReport {
+                            from_version: 1,
+                            to_version: 2,
+                            backup_path: IM_BACKUP.into(),
+                            removed_old_backups: vec![],
+                            cleanup_warnings: vec![],
+                        },
+                    },
+                    Some(ImMountResult::Mounted),
+                ),
+            ])
+            .await;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Input::Forbidden;
+            let res = run_im_ledger_reload_upgrade(
+                &LocalClient::new(layout),
+                temp.path(),
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            assert_eq!(
+                server.await.unwrap(),
+                vec!["im_ledger_format", "upgrade_im_ledger"]
+            );
+            assert_eq!(res, Ok(Some(ImMountResult::Mounted)));
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{IM_BACKUP}\n")
+            );
+            assert!(err.is_empty());
+        }
+
+        // 3. BackupExists / Transform 失败 / CommitOutcomeUnknown / BelowRetentionFloor / NewerThanSupported 均输出准确文案
+        type ReloadFailureCase = (&'static str, Vec<Option<Value>>, fn(&Path) -> String);
+        let cases: Vec<ReloadFailureCase> = vec![
+            (
+                "同名副本已存在",
+                vec![im_format_reply(StoreFormatStatus::BackupExists {
+                    plan: im_plan(),
+                })],
+                |_| {
+                    format!(
+                        "错误：已存在同名文件，无法保存升级前的副本\nIM 台账未升级，升级前无法使用 IM\n若要升级，请将 {IM_BACKUP} 移到其他目录，然后加上 `--upgrade-ledger` 重新执行命令\n"
+                    )
+                },
+            ),
+            (
+                "转换台账数据失败",
+                vec![
+                    im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                    im_upgrade_reply(
+                        StoreUpgradeResult::BeforeCommitFailed {
+                            from_version: 1,
+                            to_version: 2,
+                            failed_version: 2,
+                            stage: StoreUpgradeFailureStage::Transform,
+                            backup_path: Some(IM_BACKUP.into()),
+                            reason: "版本 1 台账不应包含 merged 相位".into(),
+                            store: None,
+                        },
+                        None,
+                    ),
+                ],
+                |_| {
+                    format!(
+                        "错误：升级失败，IM 台账和已有的副本保持原样\n升级前的副本已保存到：{IM_BACKUP}\n详细信息：转换台账数据出错（版本 2）：版本 1 台账不应包含 merged 相位\n"
+                    )
+                },
+            ),
+            (
+                "提交结果未知",
+                vec![
+                    im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                    im_upgrade_reply(
+                        StoreUpgradeResult::CommitOutcomeUnknown {
+                            from_version: 1,
+                            to_version: 2,
+                            backup_path: IM_BACKUP.into(),
+                            reason: "重同步失败".into(),
+                            store: None,
+                        },
+                        None,
+                    ),
+                ],
+                |_| {
+                    format!(
+                        "错误：无法确认 IM 台账是否已升级，所有副本都已保留\n升级前的副本已保存到：{IM_BACKUP}\n请执行 `lattice im reload --upgrade-ledger` 检查 IM 台账\n详细信息：重同步失败\n"
+                    )
+                },
+            ),
+            (
+                "低于保留起点",
+                vec![im_format_reply(StoreFormatStatus::NoMigrationPath {
+                    info: StoreNoMigrationPathInfo {
+                        found_version: 0,
+                        supported_version: 2,
+                        reason: StoreNoMigrationReason::BelowRetentionFloor { min_version: 1 },
+                    },
+                })],
+                |ledger_path| {
+                    format!(
+                        "错误：IM 台账格式过旧，无法升级\nIM 台账保持原样，但当前版本的 LATTICE 无法读取已有 IM 台账\n若要开始使用新的 IM 台账，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次记录 IM 消息时，LATTICE 会自动创建新的 IM 台账\n",
+                        ledger_path.display()
+                    )
+                },
+            ),
+            (
+                "高于支持版本",
+                vec![im_format_reply(StoreFormatStatus::NoMigrationPath {
+                    info: StoreNoMigrationPathInfo {
+                        found_version: 9,
+                        supported_version: 2,
+                        reason: StoreNoMigrationReason::NewerThanSupported,
+                    },
+                })],
+                |_| {
+                    "错误：IM 台账来自较新版本的 LATTICE，无法使用\n请安装最新版本的 LATTICE\n"
+                        .to_owned()
+                },
+            ),
+        ];
+
+        for (label, replies, expected_err) in cases {
+            let (temp, layout, done, server) = spawn_dual_mock_server(replies).await;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = Input::Forbidden;
+            let res = run_im_ledger_reload_upgrade(
+                &LocalClient::new(layout.clone()),
+                temp.path(),
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            let _ = server.await.unwrap();
+            assert_eq!(res, Err(ExitCode::FAILURE), "{label} 应返回失败退出码");
+            assert!(out.is_empty(), "{label} 不应写 stdout");
+            let ledger_path = layout.lattice_root().join("im/ledger");
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                expected_err(&ledger_path),
+                "{label} stderr 完整输出不符"
+            );
         }
     }
 }

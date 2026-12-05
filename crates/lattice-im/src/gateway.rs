@@ -88,6 +88,25 @@ impl std::fmt::Debug for PreparedImGateway {
     }
 }
 
+/// 已完成本地台账初始化（不含任何网络请求）、可直接启动运行循环的 IM 网关实例。
+///
+/// 持有单代实例的 [`LedgerPublicationGuard`]：即使在启动运行循环前因后台停机被丢弃，
+/// 也会立即封闭台账发布门闩。
+pub struct InitializedImGateway {
+    config: TelegramGatewayConfig,
+    service: Service,
+    ledger: Ledger,
+    _publication_guard: LedgerPublicationGuard,
+}
+
+impl std::fmt::Debug for InitializedImGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitializedImGateway")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedImGateway {
     pub(crate) fn new(
         config: TelegramGatewayConfig,
@@ -101,6 +120,59 @@ impl PreparedImGateway {
         }
     }
 
+    /// 执行纯本地启动初始化：绑定发布门闩、打开并严格校验 `<state-root>/lattice/im/ledger`，
+    /// 并清理超过重投窗口的终态条目（不解析 DNS、不发起网络请求）。
+    pub async fn initialize(self) -> Result<InitializedImGateway, ImGatewayError> {
+        lattice_server::scoped_component_future(async move {
+            let publication_latch = LedgerPublicationLatch::new();
+            let publication_guard = LedgerPublicationGuard::new(publication_latch.clone());
+            let ledger = Ledger::open_and_prune_with_latch(
+                self.layout,
+                Utc::now(),
+                TELEGRAM_REDELIVERY_WINDOW,
+                publication_latch,
+            )
+            .await?;
+            Ok(InitializedImGateway {
+                config: self.config,
+                service: self.service,
+                ledger,
+                _publication_guard: publication_guard,
+            })
+        })
+        .await
+    }
+
+    /// 启动真实 Telegram HTTPS 轮询与消息处理循环，直至 `stop` 完成或后台进入停机阶段，
+    /// 并等待本实例派生的全部子任务（含台账写入与阻塞地址解析）完整收尾后返回。
+    pub async fn run(self, stop: impl Future<Output = ()> + Send) -> Result<(), ImGatewayError> {
+        self.initialize().await?.run(stop).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_with_io(
+        self,
+        io: Arc<dyn TelegramIo>,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<(), ImGatewayError> {
+        self.initialize().await?.run_with_io(io, stop).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_with_io_and_probe(
+        self,
+        io: Arc<dyn TelegramIo>,
+        stop: impl Future<Output = ()> + Send,
+        probe_out: tokio::sync::oneshot::Sender<GatewayDebugProbe>,
+    ) -> Result<(), ImGatewayError> {
+        self.initialize()
+            .await?
+            .run_with_io_and_probe(io, stop, probe_out)
+            .await
+    }
+}
+
+impl InitializedImGateway {
     /// 启动真实 Telegram HTTPS 轮询与消息处理循环，直至 `stop` 完成或后台进入停机阶段，
     /// 并等待本实例派生的全部子任务（含台账写入与阻塞地址解析）完整收尾后返回。
     pub async fn run(self, stop: impl Future<Output = ()> + Send) -> Result<(), ImGatewayError> {
@@ -140,18 +212,8 @@ impl PreparedImGateway {
             tokio::sync::oneshot::Sender<GatewayDebugProbe>,
         >,
     ) -> Result<(), ImGatewayError> {
-        // 0. 绑定当前实例生命周期的台账发布门闩：即使本 future 被宿主强制 abort 丢弃，也会立即封闭滞留的阻塞写入。
-        let publication_latch = LedgerPublicationLatch::new();
-        let _publication_guard = LedgerPublicationGuard::new(publication_latch.clone());
-
-        // 1. 打开台账并执行滑动窗口清理（仅删除早于 24h+5m 的 Delivered 条目）。
-        let ledger = Ledger::open_and_prune_with_latch(
-            self.layout.clone(),
-            Utc::now(),
-            TELEGRAM_REDELIVERY_WINDOW,
-            publication_latch,
-        )
-        .await?;
+        let _publication_guard = self._publication_guard;
+        let ledger = self.ledger;
 
         let redactor = ImRedactor::new([self.config.token.clone()]);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

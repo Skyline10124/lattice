@@ -43,8 +43,14 @@ impl ImHost {
     pub(crate) fn registration(&self) -> ComponentRegistration {
         let prepare_host = self.clone();
         let build_host = self.clone();
+        let query_layout = self.layout.clone();
+        let upgrade_layout = self.layout.clone();
         ComponentRegistration::new("im", move |service| build_host.build(service))
             .with_prepare(move |handle| prepare_host.prepare(handle))
+            .with_storage(
+                move || lattice_im::query_ledger_format(&query_layout),
+                move || lattice_im::upgrade_ledger(&upgrade_layout),
+            )
     }
 
     fn resolve_config_dir(&self) -> Result<PathBuf, String> {
@@ -110,8 +116,11 @@ impl ImHost {
 
         match prepare_im_gateway(&config_dir, self.layout.clone(), service) {
             ImBuildOutcome::Prepared(gateway) => {
-                ComponentBuildOutcome::Component(PreparedComponent::new(move |stop| async move {
-                    gateway.run(stop).await.map_err(|err| err.to_string())
+                ComponentBuildOutcome::Component(PreparedComponent::with_init(move || async move {
+                    let initialized = gateway.initialize().await.map_err(|err| err.to_string())?;
+                    Ok(move |stop| async move {
+                        initialized.run(stop).await.map_err(|err| err.to_string())
+                    })
                 }))
             }
             ImBuildOutcome::Disabled => ComponentBuildOutcome::Disabled,

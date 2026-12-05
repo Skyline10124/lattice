@@ -152,6 +152,8 @@ v12 在已完成尝试中保存 [FinishReason](../reference/glossary.md)，并�
 
 递增格式版本时，须在 `lattice-session` 的转换登记表中登记转换或经维护者批准的硬切，并为新版本生成夹具与预期结果，由门禁检查，见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md) 第 2、6 节。
 
+`<state-root>/lattice/im/ledger`（IM 私有台账，JSON 文件）采用同源的只读格式查询与显式备份升级规则：打开时不迁移、不覆盖原文件；升级前通过 `renameat2(RENAME_NOREPLACE)` 保存同目录 `0600` 副本 `ledger.v<原版本>.bak`，按 `lattice-im` 转换登记表（保留起点 `1`，已登记 `1 -> 2`）转换并通过完整校验后经 `PrivateDirectory::replace_guarded` 原子替换，成功后清理更早的 `ledger.v<N>.bak` 副本。`lattice daemon restart` 与 `install` 独立检查并升级会话库与 IM 台账（任一受阻不阻断另一存储，两者均成功才退出 `0`）；IM 台账也可通过 `lattice im reload --upgrade-ledger` 在不重启后台的前提下原地升级并重新挂载，详情见[IM 网关](im.md#im-台账格式升级与迁移)。
+
 ### 首次创建
 
 会话库只在 `configure(New)` 创建新会话的路径上首次创建，创建后再执行新会话写入事务。其他操作遇到库文件不存在时返回未初始化，不创建。

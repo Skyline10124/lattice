@@ -407,7 +407,7 @@ pub struct StoreHardCutInfo {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StoreNoMigrationReason {
-    /// 低于保留起点（`11`），按 ADR 0015 不补转换。
+    /// 低于保留起点（如会话库 `11`、IM 台账 `1`），不补转换。
     BelowRetentionFloor { min_version: u32 },
     /// 高于当前二进制支持的格式版本（如回退旧二进制）。
     NewerThanSupported,
@@ -481,7 +481,7 @@ pub enum StoreUpgradeResult {
     Upgraded { report: StoreUpgradeReport },
     /// 转换链上存在硬切，未写副本，库保持原样。
     HardCut { info: StoreHardCutInfo },
-    /// 没有可用转换链（低于保留起点 11 或高于当前支持版本），未写副本。
+    /// 没有可用转换链（低于保留起点或高于当前支持版本），未写副本。
     NoMigrationPath { info: StoreNoMigrationPathInfo },
     /// 提交前失败：事务确定未提交，库与既有副本保持原样。
     BeforeCommitFailed {
@@ -903,6 +903,14 @@ pub struct ImAuthRemoveReply {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ImLedgerUpgradeReply {
+    pub result: StoreUpgradeResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<ImMountResult>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ImCredentialStatus {
     Present,
@@ -959,6 +967,8 @@ pub struct DaemonStatus {
 pub enum Request {
     StoreFormat {},
     UpgradeStore {},
+    ImLedgerFormat {},
+    UpgradeImLedger {},
     Status,
     Stop,
     AuthSet {
@@ -1074,6 +1084,8 @@ pub(crate) enum PlannedContextOp<'a> {
 pub enum Response {
     StoreFormat(StoreFormatStatus),
     UpgradeStore(StoreUpgradeResult),
+    ImLedgerFormat(StoreFormatStatus),
+    UpgradeImLedger(ImLedgerUpgradeReply),
     Status(DaemonStatus),
     AuthUpdated,
     AuthRemoved(AuthRemoval),
@@ -1132,7 +1144,12 @@ mod tests {
             let wire = serde_json::to_value(&value).unwrap();
             assert_eq!(serde_json::from_value::<Paths>(wire).unwrap(), value);
         }
-        for operation in ["store_format", "upgrade_store"] {
+        for operation in [
+            "store_format",
+            "upgrade_store",
+            "im_ledger_format",
+            "upgrade_im_ledger",
+        ] {
             assert!(
                 serde_json::from_value::<Request>(serde_json::json!({"operation": operation}))
                     .is_ok(),
@@ -1560,6 +1577,12 @@ mod tests {
         assert!(
             serde_json::from_value::<ImAuthRemoveReply>(
                 serde_json::json!({"removed":true,"mount":{"status":"disabled"},"extra":1})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ImLedgerUpgradeReply>(
+                serde_json::json!({"result":{"outcome":"already_current","version":2},"mount":{"status":"mounted"},"extra":1})
             )
             .is_err()
         );

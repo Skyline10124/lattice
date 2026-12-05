@@ -199,6 +199,7 @@ pub(super) struct Admission {
     owners: Vec<Arc<Owner>>,
     cleanups: Vec<Arc<OperationRecord>>,
     store_upgrade: Option<Arc<OperationRecord>>,
+    im_ledger_upgrade: Option<Arc<OperationRecord>>,
     pub(super) diagnostics: HashMap<TurnId, LocalError>,
     unconfirmed_operations: usize,
 }
@@ -212,6 +213,7 @@ impl Default for Admission {
             owners: Vec::new(),
             cleanups: Vec::new(),
             store_upgrade: None,
+            im_ledger_upgrade: None,
             diagnostics: HashMap::new(),
             unconfirmed_operations: 0,
         }
@@ -307,6 +309,30 @@ impl Drop for UpgradeGuard {
         let mut state = lock(&self.backend.admission);
         // 提交结果未知或升级 worker panic 时结果不明；与排空超时共用同一记录，只计一次。
         if let Some(operation) = state.store_upgrade.take()
+            && (self.unknown || std::thread::panicking())
+        {
+            state.count_unconfirmed(&operation);
+        }
+        self.backend.changed.send_modify(|v| *v += 1);
+    }
+}
+
+struct ImLedgerUpgradeGuard {
+    backend: Arc<Backend>,
+    unknown: bool,
+}
+
+impl crate::stores::UpgradeRegistration for ImLedgerUpgradeGuard {
+    fn outcome_unknown(&mut self) {
+        self.unknown = true;
+    }
+}
+
+impl Drop for ImLedgerUpgradeGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.backend.admission);
+        // 提交结果未知或升级 worker panic 时结果不明；与排空超时共用同一记录，只计一次。
+        if let Some(operation) = state.im_ledger_upgrade.take()
             && (self.unknown || std::thread::panicking())
         {
             state.count_unconfirmed(&operation);
@@ -411,7 +437,11 @@ impl Backend {
         let StopPhase::Draining { deadline } = state.stop else {
             return DrainDecision::Running;
         };
-        if state.owners.is_empty() && state.cleanups.is_empty() && state.store_upgrade.is_none() {
+        if state.owners.is_empty()
+            && state.cleanups.is_empty()
+            && state.store_upgrade.is_none()
+            && state.im_ledger_upgrade.is_none()
+        {
             let status = self.status_locked(&state);
             state.stop = StopPhase::Finished { status };
             self.changed.send_modify(|v| *v += 1);
@@ -425,6 +455,7 @@ impl Backend {
                 .map(|owner| owner.operation.clone())
                 .chain(state.cleanups.iter().cloned())
                 .chain(state.store_upgrade.iter().cloned())
+                .chain(state.im_ledger_upgrade.iter().cloned())
                 .collect();
             for op in &active_ops {
                 state.count_unconfirmed(op);
@@ -1473,10 +1504,47 @@ impl Backend {
             .map_err(LocalError::from)
     }
 
+    async fn im_ledger_format(self: &Arc<Self>) -> Result<StoreFormatStatus> {
+        self.components.bind_backend(self);
+        self.components.query_storage("im").await
+    }
+
+    async fn upgrade_im_ledger(self: &Arc<Self>) -> Result<ImLedgerUpgradeReply> {
+        let guard = {
+            let mut state = lock(&self.admission);
+            if state.is_stopping() {
+                return Err(LocalError::new(
+                    LocalErrorKind::Stopping,
+                    "后台正在停止，拒绝升级 IM 台账",
+                ));
+            }
+            if state.im_ledger_upgrade.is_some() {
+                return Err(LocalError::new(
+                    LocalErrorKind::StoreUnavailable,
+                    "IM 台账正在升级，请稍后重试",
+                ));
+            }
+            state.im_ledger_upgrade = Some(Arc::new(OperationRecord::default()));
+            ImLedgerUpgradeGuard {
+                backend: self.clone(),
+                unknown: false,
+            }
+        };
+        self.components.bind_backend(self);
+        self.components.upgrade_storage("im", guard).await
+    }
+
     async fn dispatch(self: &Arc<Self>, request: Request) -> Result<Response> {
         match request {
             Request::StoreFormat {} => self.store_format().await.map(Response::StoreFormat),
             Request::UpgradeStore {} => self.upgrade_store().await.map(Response::UpgradeStore),
+            Request::ImLedgerFormat {} => {
+                self.im_ledger_format().await.map(Response::ImLedgerFormat)
+            }
+            Request::UpgradeImLedger {} => self
+                .upgrade_im_ledger()
+                .await
+                .map(Response::UpgradeImLedger),
             Request::Status => Ok(Response::Status(self.status())),
             Request::AuthSet { provider, key } => {
                 let auth = super::auth::store(self.home.as_deref())?;

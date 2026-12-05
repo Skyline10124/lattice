@@ -24,8 +24,12 @@ use tokio::{sync::oneshot, sync::watch, task::AbortHandle};
 use super::{
     server::{Backend, internal, lock},
     service::Service,
-    types::{ComponentState, ComponentStatus, ImMountResult, LocalError, LocalErrorKind, Result},
+    types::{
+        ComponentState, ComponentStatus, ImLedgerUpgradeReply, ImMountResult, LocalError,
+        LocalErrorKind, Result, StoreFormatStatus, StoreUpgradeResult,
+    },
 };
+use crate::stores::UpgradeRegistration;
 
 /// 单个组件重新挂载停旧实例与后台停机第 3 步组件收尾共用的超时上限（10 秒）。
 pub(crate) const COMPONENT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +37,7 @@ pub(crate) const COMPONENT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const PANIC_UNMOUNT_REASON: &str = "组件任务发生 panic";
 const EARLY_EXIT_UNMOUNT_REASON: &str = "组件任务已退出";
 const STOPPING_MESSAGE: &str = "后台正在停止";
+const UPGRADE_STOPPING_MESSAGE: &str = "后台正在停止，拒绝升级 IM 台账";
 
 thread_local! {
     static COMPONENT_PANIC_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -187,10 +192,15 @@ type ComponentRunFn = Box<
         ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send>>
         + Send,
 >;
+type ComponentInitFn = Box<
+    dyn FnOnce()
+            -> Pin<Box<dyn Future<Output = std::result::Result<ComponentRunFn, String>> + Send>>
+        + Send,
+>;
 
-/// 只读构造通过、待由后台启动受监督异步任务的组件实例。
+/// 只读构造通过、待由后台完成本地初始化并启动受监督异步任务的组件实例。
 pub struct PreparedComponent {
-    run: ComponentRunFn,
+    init: ComponentInitFn,
 }
 
 impl std::fmt::Debug for PreparedComponent {
@@ -206,9 +216,29 @@ impl PreparedComponent {
         F: FnOnce(ComponentStop) -> Fut + Send + 'static,
         Fut: Future<Output = std::result::Result<(), String>> + Send + 'static,
     {
+        Self::with_init(move || std::future::ready(Ok(run)))
+    }
+
+    /// 包装两阶段组件初始化与运行闭包。
+    ///
+    /// `init` 仅在旧实例退休后、记为 `Mounted` 之前于组件 panic 抑制作用域内异步执行（仅允许纯本地初始化，禁止网络 I/O）；
+    /// 返回 `Err(reason)` 或发生 panic 时组件直接落为 `Unmounted`，不经由 `Mounted` 中间态。
+    pub fn with_init<Init, InitFut, Run, RunFut>(init: Init) -> Self
+    where
+        Init: FnOnce() -> InitFut + Send + 'static,
+        InitFut: Future<Output = std::result::Result<Run, String>> + Send + 'static,
+        Run: FnOnce(ComponentStop) -> RunFut + Send + 'static,
+        RunFut: Future<Output = std::result::Result<(), String>> + Send + 'static,
+    {
         Self {
-            run: Box::new(move |stop| {
-                Box::pin(scoped_component_future(async move { run(stop).await }))
+            init: Box::new(move || {
+                Box::pin(scoped_component_future(async move {
+                    let run = init().await?;
+                    let boxed: ComponentRunFn = Box::new(move |stop| {
+                        Box::pin(scoped_component_future(async move { run(stop).await }))
+                    });
+                    Ok(boxed)
+                }))
             }),
         }
     }
@@ -320,14 +350,23 @@ impl ComponentRemountHandle {
 type PrepareHook =
     Arc<dyn Fn(&ComponentRemountHandle) -> std::result::Result<(), String> + Send + Sync>;
 type BuildHook = Arc<dyn Fn(Service) -> ComponentBuildOutcome + Send + Sync>;
+type StorageQueryHook = Arc<dyn Fn() -> Result<StoreFormatStatus> + Send + Sync>;
+type StorageUpgradeHook = Arc<dyn Fn() -> Result<StoreUpgradeResult> + Send + Sync>;
 #[cfg(test)]
 type PostUnlockHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+#[derive(Clone)]
+struct ComponentStorageHooks {
+    query: StorageQueryHook,
+    upgrade: StorageUpgradeHook,
+}
 
 /// 传给 `lattice_server::serve` 的组件注册项。
 pub struct ComponentRegistration {
     name: String,
     prepare: Option<PrepareHook>,
     build: BuildHook,
+    storage: Option<ComponentStorageHooks>,
     handle: ComponentRemountHandle,
 }
 
@@ -336,6 +375,7 @@ impl std::fmt::Debug for ComponentRegistration {
         f.debug_struct("ComponentRegistration")
             .field("name", &self.name)
             .field("has_prepare", &self.prepare.is_some())
+            .field("has_storage", &self.storage.is_some())
             .finish()
     }
 }
@@ -359,6 +399,7 @@ impl ComponentRegistration {
             name,
             prepare: None,
             build: Arc::new(build),
+            storage: None,
             handle,
         }
     }
@@ -374,6 +415,19 @@ impl ComponentRegistration {
         + 'static,
     ) -> Self {
         self.prepare = Some(Arc::new(prepare));
+        self
+    }
+
+    /// 附加组件专属持久化文件的格式查询与显式升级钩子（均在阻塞线程池内与组件挂载串行执行）。
+    pub fn with_storage(
+        mut self,
+        query: impl Fn() -> Result<StoreFormatStatus> + Send + Sync + 'static,
+        upgrade: impl Fn() -> Result<StoreUpgradeResult> + Send + Sync + 'static,
+    ) -> Self {
+        self.storage = Some(ComponentStorageHooks {
+            query: Arc::new(query),
+            upgrade: Arc::new(upgrade),
+        });
         self
     }
 
@@ -408,6 +462,7 @@ struct SlotState {
     public_state: Option<ComponentState>,
     active: Option<RunningInstance>,
     retiring: Option<RunningInstance>,
+    init_abort: Option<AbortHandle>,
 }
 
 #[derive(Default)]
@@ -422,13 +477,45 @@ struct ComponentSlot {
     name: String,
     prepare: Option<PrepareHook>,
     build: BuildHook,
+    storage: Option<ComponentStorageHooks>,
     handle: ComponentRemountHandle,
+    op_lock: tokio::sync::Mutex<()>,
     state: Mutex<SlotState>,
     queue: Mutex<RemountQueue>,
+    active_passes_tx: watch::Sender<usize>,
     pending_waiters_tx: watch::Sender<usize>,
     driver_state_tx: watch::Sender<(u64, bool)>,
     #[cfg(test)]
     post_unlock_hook: Mutex<Option<PostUnlockHook>>,
+}
+
+struct ActivePassGuard {
+    slot: Arc<ComponentSlot>,
+}
+
+impl ActivePassGuard {
+    fn enter(slot: Arc<ComponentSlot>) -> Self {
+        slot.active_passes_tx.send_modify(|count| *count += 1);
+        Self { slot }
+    }
+}
+
+impl Drop for ActivePassGuard {
+    fn drop(&mut self) {
+        self.slot
+            .active_passes_tx
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+struct InitAbortGuard<'a> {
+    slot: &'a ComponentSlot,
+}
+
+impl Drop for InitAbortGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.slot.state).init_abort = None;
+    }
 }
 
 struct DriverExitGuard {
@@ -530,9 +617,12 @@ impl ComponentManager {
                 name: reg.name.clone(),
                 prepare: reg.prepare,
                 build: reg.build,
+                storage: reg.storage,
                 handle: reg.handle,
+                op_lock: tokio::sync::Mutex::new(()),
                 state: Mutex::default(),
                 queue: Mutex::default(),
+                active_passes_tx: watch::channel(0).0,
                 pending_waiters_tx: watch::channel(0).0,
                 driver_state_tx: watch::channel((0, false)).0,
                 #[cfg(test)]
@@ -660,6 +750,173 @@ impl ComponentManager {
         }
     }
 
+    async fn acquire_op_lock_or_stop<'a>(
+        &self,
+        slot: &'a ComponentSlot,
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        if self.is_stopping() {
+            return None;
+        }
+        let mut stop_rx = self.subscribe_stopping();
+        tokio::select! {
+            biased;
+            () = wait_stop(&mut stop_rx) => None,
+            guard = slot.op_lock.lock() => {
+                if self.is_stopping() {
+                    None
+                } else {
+                    Some(guard)
+                }
+            }
+        }
+    }
+
+    /// 查询指定组件专属持久化文件的格式状态；未注册组件或未提供存储钩子时返回 `NotInitialized`。
+    pub(super) async fn query_storage(self: &Arc<Self>, name: &str) -> Result<StoreFormatStatus> {
+        let Some(backend) = self.backend() else {
+            return Err(stopping_error());
+        };
+        if self.is_stopping() || lock(&backend.admission).is_stopping() {
+            return Err(stopping_error());
+        }
+        let Some(slot) = self.slots.get(name).cloned() else {
+            return Ok(StoreFormatStatus::NotInitialized);
+        };
+        let Some(storage) = slot.storage.clone() else {
+            return Ok(StoreFormatStatus::NotInitialized);
+        };
+        let Some(_op_guard) = self.acquire_op_lock_or_stop(&slot).await else {
+            return Err(stopping_error());
+        };
+        if self.is_stopping() || lock(&backend.admission).is_stopping() {
+            return Err(stopping_error());
+        }
+        let query = storage.query;
+        match tokio::task::spawn_blocking(move || with_component_panic_scope(|| query())).await {
+            Ok(result) => result,
+            Err(join_err) if join_err.is_panic() => {
+                tracing::warn!(component = %slot.name, "查询组件持久化格式时发生 panic");
+                Err(internal())
+            }
+            Err(_) => Err(internal()),
+        }
+    }
+
+    /// 显式升级指定组件专属持久化文件：在组件操作锁内先退休旧实例，再在阻塞线程执行升级，
+    /// 磁盘升级落定后释放升级登记守卫；若升级成功且后台未停机，则在释放操作锁前直接完成一次重新挂载。
+    pub(super) async fn upgrade_storage(
+        self: &Arc<Self>,
+        name: &str,
+        mut guard: impl UpgradeRegistration,
+    ) -> Result<ImLedgerUpgradeReply> {
+        let upgrade_stopping =
+            || LocalError::new(LocalErrorKind::Stopping, UPGRADE_STOPPING_MESSAGE);
+        let Some(backend) = self.backend() else {
+            return Err(upgrade_stopping());
+        };
+        if self.is_stopping() || lock(&backend.admission).is_stopping() {
+            return Err(upgrade_stopping());
+        }
+        let Some(slot) = self.slots.get(name).cloned() else {
+            return Err(LocalError::new(
+                LocalErrorKind::StoreUnavailable,
+                "im/ledger：台账文件不存在",
+            ));
+        };
+        let Some(storage) = slot.storage.clone() else {
+            return Err(LocalError::new(
+                LocalErrorKind::StoreUnavailable,
+                "im/ledger：台账文件不存在",
+            ));
+        };
+        let Some(_op_guard) = self.acquire_op_lock_or_stop(&slot).await else {
+            return Err(upgrade_stopping());
+        };
+        let retired_active = self
+            .retire_active_instance(&backend, &slot)
+            .await
+            .map_err(|_| upgrade_stopping())?;
+        {
+            let mut state = lock(&slot.state);
+            state.retiring = None;
+        }
+        if self.is_stopping() || lock(&backend.admission).is_stopping() {
+            return Err(upgrade_stopping());
+        }
+
+        let upgrade = storage.upgrade;
+        let upgrade_outcome =
+            tokio::task::spawn_blocking(move || with_component_panic_scope(|| upgrade())).await;
+        let result = match upgrade_outcome {
+            Ok(Ok(result)) => {
+                if matches!(result, StoreUpgradeResult::CommitOutcomeUnknown { .. }) {
+                    guard.outcome_unknown();
+                }
+                result
+            }
+            Ok(Err(error)) => {
+                if retired_active {
+                    let mut state = lock(&slot.state);
+                    if state.active.is_none()
+                        && matches!(state.public_state, Some(ComponentState::Mounted { .. }))
+                    {
+                        state.public_state = Some(ComponentState::Unmounted {
+                            reason: error.message.clone(),
+                        });
+                    }
+                }
+                drop(guard);
+                return Err(error);
+            }
+            Err(join_err) => {
+                if join_err.is_panic() {
+                    tracing::warn!(component = %slot.name, "升级组件持久化文件时发生 panic");
+                }
+                guard.outcome_unknown();
+                if retired_active {
+                    let mut state = lock(&slot.state);
+                    if state.active.is_none()
+                        && matches!(state.public_state, Some(ComponentState::Mounted { .. }))
+                    {
+                        state.public_state = Some(ComponentState::Unmounted {
+                            reason: PANIC_UNMOUNT_REASON.to_owned(),
+                        });
+                    }
+                }
+                drop(guard);
+                return Err(internal());
+            }
+        };
+
+        // 磁盘升级已落定：先释放排空守卫，再决定是否在同一操作锁内执行重新挂载，避免重挂阶段被误计入未确认存储操作。
+        drop(guard);
+
+        let should_remount = matches!(
+            result,
+            StoreUpgradeResult::Upgraded { .. }
+                | StoreUpgradeResult::AlreadyCurrent { .. }
+                | StoreUpgradeResult::CommitVerifiedUpgraded { .. }
+        );
+        let mount =
+            if should_remount && !self.is_stopping() && !lock(&backend.admission).is_stopping() {
+                self.execute_single_pass(&slot, false).await.ok()
+            } else {
+                if retired_active {
+                    let mut state = lock(&slot.state);
+                    if state.active.is_none()
+                        && matches!(state.public_state, Some(ComponentState::Mounted { .. }))
+                    {
+                        state.public_state = Some(ComponentState::Unmounted {
+                            reason: "IM 台账升级未完成，组件已卸载".into(),
+                        });
+                    }
+                }
+                None
+            };
+
+        Ok(ImLedgerUpgradeReply { result, mount })
+    }
+
     fn spawn_driver(
         self: &Arc<Self>,
         slot: Arc<ComponentSlot>,
@@ -675,7 +932,10 @@ impl ComponentManager {
         tokio::spawn(async move {
             let _exit_guard = exit_guard;
             loop {
-                let result = manager.execute_single_pass(&slot, is_initial).await;
+                let result = match manager.acquire_op_lock_or_stop(&slot).await {
+                    Some(_op_guard) => manager.execute_single_pass(&slot, is_initial).await,
+                    None => Err(stopping_error()),
+                };
                 is_initial = false;
                 for tx in current_batch.drain(..) {
                     let _ = tx.send(result.clone());
@@ -725,11 +985,93 @@ impl ComponentManager {
         .abort_handle()
     }
 
+    async fn retire_active_instance(
+        self: &Arc<Self>,
+        backend: &Arc<Backend>,
+        slot: &Arc<ComponentSlot>,
+    ) -> Result<bool> {
+        let finished_active = {
+            let state = lock(&slot.state);
+            state
+                .active
+                .as_ref()
+                .filter(|inst| inst.is_finished())
+                .cloned()
+        };
+        if let Some(inst) = finished_active {
+            inst.wait_done().await;
+        }
+
+        if self.is_stopping() {
+            return Err(stopping_error());
+        }
+
+        let to_retire = {
+            let admission = lock(&backend.admission);
+            if admission.is_stopping() || self.is_stopping() {
+                return Err(stopping_error());
+            }
+            let mut state = lock(&slot.state);
+            if let Some(old) = state.active.take() {
+                old.retired.store(true, Ordering::Release);
+                let _ = old.stop_tx.send(true);
+                state.retiring = Some(old.clone());
+                Some(old)
+            } else {
+                None
+            }
+        };
+
+        let Some(old) = to_retire else {
+            return Ok(false);
+        };
+
+        let mut backend_stop = self.subscribe_stopping();
+        let retire_sleep = tokio::time::sleep(COMPONENT_STOP_TIMEOUT);
+        tokio::pin!(retire_sleep);
+
+        enum RetireOutcome {
+            Done,
+            TimedOut,
+            BackendStopping,
+        }
+
+        let retire_outcome = tokio::select! {
+            () = old.wait_done() => RetireOutcome::Done,
+            () = &mut retire_sleep => RetireOutcome::TimedOut,
+            () = wait_stop(&mut backend_stop) => RetireOutcome::BackendStopping,
+        };
+
+        match retire_outcome {
+            RetireOutcome::BackendStopping => {
+                // 后台已进入停机：不启动新实例，也不叠加等待，旧实例留在 retiring 交由第 3 步共享 10 秒收尾。
+                Err(stopping_error())
+            }
+            RetireOutcome::TimedOut => {
+                if self.is_stopping() {
+                    return Err(stopping_error());
+                }
+                tracing::warn!(
+                    component = %slot.name,
+                    "等待旧组件实例收尾超过 10 秒，强制中止旧实例"
+                );
+                old.inner_abort.abort();
+                let mut stop_after_abort = self.subscribe_stopping();
+                tokio::select! {
+                    () = old.wait_done() => Ok(true),
+                    () = wait_stop(&mut stop_after_abort) => Err(stopping_error()),
+                }
+            }
+            RetireOutcome::Done => Ok(true),
+        }
+    }
+
     async fn execute_single_pass(
         self: &Arc<Self>,
         slot: &Arc<ComponentSlot>,
         is_initial: bool,
     ) -> Result<ImMountResult> {
+        let _pass_guard = ActivePassGuard::enter(slot.clone());
         let Some(backend) = self.backend() else {
             return Err(stopping_error());
         };
@@ -824,78 +1166,84 @@ impl ComponentManager {
         }
 
         // 其他情况：若存在存活旧实例，先通知其停止并等待至多 10 秒（后台停机交错时交给停机第 3 步统一收尾）。
-        let to_retire = {
-            let admission = lock(&backend.admission);
-            if admission.is_stopping() || self.is_stopping() {
-                return Err(stopping_error());
-            }
-            let mut state = lock(&slot.state);
-            if let Some(old) = state.active.take() {
-                old.retired.store(true, Ordering::Release);
-                let _ = old.stop_tx.send(true);
-                state.retiring = Some(old.clone());
-                Some(old)
-            } else {
-                None
-            }
-        };
-
-        if let Some(old) = to_retire {
-            let mut backend_stop = self.subscribe_stopping();
-            let retire_sleep = tokio::time::sleep(COMPONENT_STOP_TIMEOUT);
-            tokio::pin!(retire_sleep);
-
-            enum RetireOutcome {
-                Done,
-                TimedOut,
-                BackendStopping,
-            }
-
-            let retire_outcome = tokio::select! {
-                () = old.wait_done() => RetireOutcome::Done,
-                () = &mut retire_sleep => RetireOutcome::TimedOut,
-                () = wait_stop(&mut backend_stop) => RetireOutcome::BackendStopping,
-            };
-
-            match retire_outcome {
-                RetireOutcome::BackendStopping => {
-                    // 后台已进入停机：不启动新实例，也不叠加等待，旧实例留在 retiring 交由第 3 步共享 10 秒收尾。
-                    return Err(stopping_error());
-                }
-                RetireOutcome::TimedOut => {
-                    if self.is_stopping() {
-                        return Err(stopping_error());
-                    }
-                    tracing::warn!(
-                        component = %slot.name,
-                        "等待旧组件实例收尾超过 10 秒，强制中止旧实例"
-                    );
-                    old.inner_abort.abort();
-                    let mut stop_after_abort = self.subscribe_stopping();
-                    tokio::select! {
-                        () = old.wait_done() => {}
-                        () = wait_stop(&mut stop_after_abort) => {
-                            return Err(stopping_error());
-                        }
-                    }
-                }
-                RetireOutcome::Done => {}
-            }
-        }
-
-        // 最终提交与实例启动与 `Backend::begin_stop` 共享 `backend.admission` 锁：
-        // 一旦后台停机状态生效，绝不再启动新组件实例；若先于停机提交启动，则新实例已登记在 `state.active`
-        // 中，随后进入的 `begin_stop_locked` 必然会向其发出停止信号。
-        let admission = lock(&backend.admission);
-        if admission.is_stopping() || self.is_stopping() {
-            return Err(stopping_error());
-        }
-        let mut state = lock(&slot.state);
-        state.retiring = None;
+        self.retire_active_instance(&backend, slot).await?;
 
         match outcome {
             ComponentBuildOutcome::Component(prepared) => {
-                let instance = self.spawn_instance(slot.clone(), prepared);
+                {
+                    let admission = lock(&backend.admission);
+                    if admission.is_stopping() || self.is_stopping() {
+                        return Err(stopping_error());
+                    }
+                    lock(&slot.state).retiring = None;
+                }
+
+                // 在旧实例退休后、记为 Mounted 之前执行纯本地初始化；失败或 panic 时直接落为 Unmounted。
+                let init_handle = tokio::spawn(scoped_component_future((prepared.init)()));
+                lock(&slot.state).init_abort = Some(init_handle.abort_handle());
+                let _init_abort_guard = InitAbortGuard { slot };
+                let init_outcome = init_handle.await;
+                drop(_init_abort_guard);
+
+                let run_fn = match init_outcome {
+                    Ok(Ok(run_fn)) => run_fn,
+                    Ok(Err(reason)) => {
+                        let admission = lock(&backend.admission);
+                        if admission.is_stopping() || self.is_stopping() {
+                            return Err(stopping_error());
+                        }
+                        let mut state = lock(&slot.state);
+                        state.retiring = None;
+                        state.public_state = Some(ComponentState::Unmounted {
+                            reason: reason.clone(),
+                        });
+                        drop(state);
+                        drop(admission);
+                        tracing::warn!(
+                            component = %slot.name,
+                            %reason,
+                            "后台组件初始化失败，未挂载"
+                        );
+                        return Ok(ImMountResult::Unmounted { reason });
+                    }
+                    Err(join_err) if join_err.is_panic() => {
+                        tracing::warn!(
+                            component = %slot.name,
+                            "后台组件初始化阶段发生 panic，按未挂载处理"
+                        );
+                        let admission = lock(&backend.admission);
+                        if admission.is_stopping() || self.is_stopping() {
+                            return Err(stopping_error());
+                        }
+                        let reason = PANIC_UNMOUNT_REASON.to_owned();
+                        let mut state = lock(&slot.state);
+                        state.retiring = None;
+                        state.public_state = Some(ComponentState::Unmounted {
+                            reason: reason.clone(),
+                        });
+                        drop(state);
+                        drop(admission);
+                        return Ok(ImMountResult::Unmounted { reason });
+                    }
+                    Err(_cancelled) => {
+                        if self.is_stopping() {
+                            return Err(stopping_error());
+                        }
+                        return Err(internal());
+                    }
+                };
+
+                // 最终提交与实例启动与 `Backend::begin_stop` 共享 `backend.admission` 锁：
+                // 一旦后台停机状态生效，绝不再启动新组件实例；若先于停机提交启动，则新实例已登记在 `state.active`
+                // 中，随后进入的 `begin_stop_locked` 必然会向其发出停止信号。
+                let admission = lock(&backend.admission);
+                if admission.is_stopping() || self.is_stopping() {
+                    drop(run_fn);
+                    return Err(stopping_error());
+                }
+                let mut state = lock(&slot.state);
+                state.retiring = None;
+                let instance = self.spawn_instance(slot.clone(), run_fn);
                 state.active = Some(instance);
                 state.public_state = Some(ComponentState::Mounted {
                     configuration_error: None,
@@ -911,6 +1259,12 @@ impl ComponentManager {
             }
             ComponentBuildOutcome::Unavailable { reason }
             | ComponentBuildOutcome::InvalidConfiguration { reason } => {
+                let admission = lock(&backend.admission);
+                if admission.is_stopping() || self.is_stopping() {
+                    return Err(stopping_error());
+                }
+                let mut state = lock(&slot.state);
+                state.retiring = None;
                 state.public_state = Some(ComponentState::Unmounted {
                     reason: reason.clone(),
                 });
@@ -924,6 +1278,12 @@ impl ComponentManager {
                 Ok(ImMountResult::Unmounted { reason })
             }
             ComponentBuildOutcome::Disabled => {
+                let admission = lock(&backend.admission);
+                if admission.is_stopping() || self.is_stopping() {
+                    return Err(stopping_error());
+                }
+                let mut state = lock(&slot.state);
+                state.retiring = None;
                 state.public_state = None;
                 drop(state);
                 drop(admission);
@@ -938,16 +1298,14 @@ impl ComponentManager {
     fn spawn_instance(
         self: &Arc<Self>,
         slot: Arc<ComponentSlot>,
-        prepared: PreparedComponent,
+        run: ComponentRunFn,
     ) -> RunningInstance {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (stop_tx, stop_rx) = watch::channel(false);
         let retired = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = watch::channel(false);
 
-        let inner_handle = tokio::spawn(scoped_component_future((prepared.run)(
-            ComponentStop::new(stop_rx),
-        )));
+        let inner_handle = tokio::spawn(scoped_component_future(run(ComponentStop::new(stop_rx))));
         let inner_abort = inner_handle.abort_handle();
 
         let manager = self.clone();
@@ -1008,6 +1366,7 @@ impl ComponentManager {
 
         let mut instances = Vec::new();
         let mut driver_watches = Vec::new();
+        let mut pass_watches = Vec::new();
         for slot in self.slots.values() {
             {
                 let state = lock(&slot.state);
@@ -1028,9 +1387,13 @@ impl ComponentManager {
             if driver_rx.borrow().1 {
                 driver_watches.push(driver_rx);
             }
+            let pass_rx = slot.active_passes_tx.subscribe();
+            if *pass_rx.borrow() > 0 {
+                pass_watches.push(pass_rx);
+            }
         }
 
-        if instances.is_empty() && driver_watches.is_empty() {
+        if instances.is_empty() && driver_watches.is_empty() && pass_watches.is_empty() {
             return;
         }
 
@@ -1046,6 +1409,13 @@ impl ComponentManager {
                     }
                 }
             }
+            for mut rx in pass_watches {
+                while *rx.borrow_and_update() > 0 {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
         };
 
         if tokio::time::timeout_at(deadline, wait_all).await.is_err() {
@@ -1056,6 +1426,9 @@ impl ComponentManager {
                 }
             }
             for slot in self.slots.values() {
+                if let Some(abort) = lock(&slot.state).init_abort.take() {
+                    abort.abort();
+                }
                 if let Some(abort) = lock(&slot.queue).driver_abort.take() {
                     abort.abort();
                 }
