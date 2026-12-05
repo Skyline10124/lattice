@@ -6,11 +6,12 @@ pub(crate) use lattice_ipc::{
     Acceptance, AuthLoggedOut, AuthRemoval, ComponentState, ComponentStatus, ConfigureReply,
     ConfigureRequest, ConfigureSession, ConflictReason, ContextImage, ContextOpReply,
     ContextOpRequest, DaemonStatus, EffortAdjustment, FeedReply, FeedRequest, ImAuthRemoveReply,
-    ImAuthSetReply, ImAuthStatus, ImCredentialStatus, ImMountResult, ImPlatformAuthStatus,
-    InspectReply, LocalError, LocalErrorKind, LocalHistory, MAX_HISTORY_TURNS, ModelCandidateQuery,
-    RecoveryCause, Request, Response, Result, SessionHead, SessionListRow, StoreDiagnostic,
-    StoreFormatStatus, StoreUpgradeResult, TextUpdate, TriggerRequest, TurnInputItem, TurnLookup,
-    TurnRequest, TurnView, UserInputPart, ViewUpdate, WATCH_TURNS,
+    ImAuthSetReply, ImAuthStatus, ImCredentialStatus, ImLedgerUpgradeReply, ImMountResult,
+    ImPlatformAuthStatus, InspectReply, LocalError, LocalErrorKind, LocalHistory,
+    MAX_HISTORY_TURNS, ModelCandidateQuery, RecoveryCause, Request, Response, Result, SessionHead,
+    SessionListRow, StoreDiagnostic, StoreFormatStatus, StoreUpgradeResult, TextUpdate,
+    TriggerRequest, TurnInputItem, TurnLookup, TurnRequest, TurnView, UserInputPart, ViewUpdate,
+    WATCH_TURNS,
 };
 pub(crate) use lattice_session::store::Page;
 

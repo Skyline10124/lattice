@@ -7,7 +7,7 @@ status: active
 | 项 | 内容 |
 | --- | --- |
 | 目标 | 安装并托管用户级后台服务、启停或重启后台、查询状态或跨版本停止更旧后台、在隔离环境中调试后台，处理升级差异与脚本字段 |
-| 前提 | 部署宿主满足[平台要求](../../../architecture/platform.md)，`lattice` 与 `lattice-daemon` 安装在同一目录，前后台的 IPC 协议版本一致；跨协议版本升级可直接用新二进制重启或停旧后台；会话库格式版本较旧时，由 `lattice daemon restart` 或 `install` 经确认后升级 |
+| 前提 | 部署宿主满足[平台要求](../../../architecture/platform.md)，`lattice` 与 `lattice-daemon` 安装在同一目录，前后台的 IPC 协议版本一致；跨协议版本升级可直接用新二进制重启或停旧后台；会话库或 IM 台账格式版本较旧时，由 `lattice daemon restart` 或 `install` 经确认后独立升级（IM 台账也可直接用 `lattice im reload --upgrade-ledger` 在不停机下原地升级） |
 | 规则 | [宿主平台](../../../architecture/platform.md)、[ADR 0011](../../../adr/0011-im-gateway-inside-backend.md)、[停止后台](../../../architecture/session/recovery.md#停止后台)、[版本打开](../../../architecture/storage.md#身份版本与打开)、[格式升级](../../../architecture/storage.md#格式升级)、[ADR 0015](../../../adr/0015-retain-sessions-across-store-format-upgrades.md)、[测试工程](../../testing.md)、[用量费用](../../../architecture/llm/usage.md)、[关闭 Turn](../../../architecture/session/steps.md)、[模型候选](../../../architecture/llm/models.md#模型候选) |
 
 ## 命令
@@ -50,14 +50,18 @@ lattice daemon stop
 lattice daemon install
 lattice --json daemon status
 
-# 会话库需要升级时，restart 与 install 先显示升级计划：在终端中回答 y 才升级，默认不升级
+# 会话库或 IM 台账需要升级时，restart 与 install 按独立顺序分别显示升级计划：在终端中回答 y 才升级，默认不升级
 lattice daemon restart
-# 不在终端中运行（例如脚本）时，加上 --upgrade-store 才升级
+# 不在终端中运行（例如脚本）时，加上 --upgrade-store 跳过确认直接升级会话库与 IM 台账
 lattice daemon restart --upgrade-store
+# 仅原地升级旧版 IM 台账并立即重新挂载 IM（无需重启后台）
+lattice im reload --upgrade-ledger
 
-# 回退到旧二进制：停止服务，用升级前的副本替换库文件，装回旧版本的两个二进制后再启动服务
+# 回退到旧二进制：停止服务，用升级前的副本替换对应文件，装回旧版本的两个二进制后再启动服务
 systemctl --user stop lattice
 mv "${XDG_STATE_HOME:-$HOME/.local/state}/lattice/lattice.redb.v11.bak" "${XDG_STATE_HOME:-$HOME/.local/state}/lattice/lattice.redb"
+# 若本次也升级了 IM 台账，同理移回台账副本
+mv "${XDG_STATE_HOME:-$HOME/.local/state}/lattice/im/ledger.v1.bak" "${XDG_STATE_HOME:-$HOME/.local/state}/lattice/im/ledger"
 systemctl --user start lattice
 ```
 
@@ -92,9 +96,9 @@ lattice-daemon --state-root /tmp/lattice-isolated-state --drain-timeout 30s
 
 | 结果 | 含义与下一步 |
 | --- | --- |
-| `incompatible_backend` | 本地 IPC 协议版本（当前为 `72`）与运行中后台不一致，报错写出双方协议号（例如 `后台协议 71，本前端 72`）；若后台较旧，执行 `lattice daemon restart` 切换到新后台；若后台较新，换用匹配的新前端；`lattice daemon restart` 报重启后后台仍较旧时，按其提示更新 `lattice-daemon` 或执行 `lattice daemon install` |
+| `incompatible_backend` | 本地 IPC 协议版本（当前为 `73`）与运行中后台不一致，报错写出双方协议号（例如 `后台协议 72，本前端 73`）；若后台较旧，执行 `lattice daemon restart` 切换到新后台；若后台较新，换用匹配的新前端；`lattice daemon restart` 报重启后后台仍较旧时，按其提示更新 `lattice-daemon` 或执行 `lattice daemon install` |
 | `transport`（零字节断开） | 更早后台或崩溃断开；核对存活与版本，必要时执行 `systemctl --user stop lattice` 后重新启动服务 |
-| `restart` / `install` 显示升级计划 | 会话库需要从旧版本升级：计划列出原版本、目标版本、副本路径与升级成功后将删除的旧副本，并说明升级后旧版本的 LATTICE 将无法读取会话库。在终端中回答 `y` 才升级，直接回车或其他回答都不升级；不在终端中运行时，加上 `--upgrade-store` 才升级。未升级时以 `1` 退出，后台照常运行，但用到会话库的请求仍报 `UnsupportedVersion` |
+| `restart` / `install` 显示升级计划 | 会话库或 IM 台账需要从旧版本升级：两者独立推进，各自列出原版本、目标版本、副本路径与升级成功后将删除的旧副本，并说明升级后旧版本的 LATTICE 将无法读取对应数据。在终端中回答 `y` 才升级，直接回车或其他回答都不升级；不在终端中运行时，加上 `--upgrade-store` 才升级。任一项未升级或受阻时不影响另一项检查与升级，最终以 `1` 退出；IM 台账升级成功后后台会自动重新挂载 `"im"`，也可随时用 `lattice im reload --upgrade-ledger` 在不停机下单独升级 IM 台账 |
 | 会话库已升级 | 以 `0` 退出，stdout 报出从哪一版升到哪一版、副本路径与已删除的旧副本；旧副本删除失败时在 stderr 警告，仍以 `0` 退出 |
 | 已存在同名文件 | 目录中已有与副本同名的文件：不提问、不升级，以 `1` 退出。把提示中的文件移到其他目录，再加上 `--upgrade-store` 重新执行；不要在原目录里改成 `lattice.redb.v<版本>.bak` 这类名字，否则以后升级成功时会被当作旧副本删除 |
 | 升级失败，确定未升级 | 包括提交前失败、提交返回错误后核对确认未升级，以及升级回复中断后重新查询确认未升级。会话库与已有的副本保持原样，以 `1` 退出；写过升级前的副本时报出副本路径，重试前要先把这个副本移到其他目录，否则重试会因已存在同名文件被拒绝 |

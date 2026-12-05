@@ -2317,6 +2317,7 @@ dependencies = [
  "lattice-store",
  "net-guard",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

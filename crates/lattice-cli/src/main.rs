@@ -124,6 +124,13 @@ fn parse_cli(
         {
             return Err(CliParseError::JsonUnsupported(command));
         }
+        if let Some(Commands::Im {
+            action: commands::im::ImAction::Reload(args),
+        }) = &cli.command
+            && args.upgrade_ledger
+        {
+            return Err(CliParseError::ImReloadUpgradeJsonConflict);
+        }
         if matches!(&cli.command, Some(Commands::Tui { .. })) {
             return Err(CliParseError::JsonUnsupported("tui"));
         }
@@ -1481,7 +1488,7 @@ mod store_upgrade_cli_tests {
             );
             if sub != "start" {
                 assert!(
-                    help.contains("发现旧版会话库时直接升级，跳过终端确认"),
+                    help.contains("发现旧版会话库或 IM 台账时直接升级，跳过终端确认"),
                     "缺少升级说明：{sub}"
                 );
             }
@@ -1543,6 +1550,59 @@ mod store_upgrade_cli_tests {
             assert!(
                 message.contains(&format!("lattice daemon {command} --help")),
                 "帮助指引不符：{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn im_reload_upgrade_ledger_parsing_help_and_json_conflict() {
+        for (args, expected_flag) in [
+            (vec!["im", "reload"], false),
+            (vec!["im", "reload", "--upgrade-ledger"], true),
+            (vec!["--json", "im", "reload"], false),
+            (vec!["im", "reload", "--json"], false),
+        ] {
+            let cli = parse_cli(std::iter::once("lattice").chain(args.clone()))
+                .unwrap_or_else(|_| panic!("参数应被接受：{args:?}"));
+            match cli.command {
+                Some(Commands::Im {
+                    action: commands::im::ImAction::Reload(parsed),
+                }) => assert_eq!(parsed.upgrade_ledger, expected_flag),
+                _ => panic!("应解析为 im reload 命令"),
+            }
+        }
+
+        let mut command = cli_command();
+        let help = command
+            .find_subcommand_mut("im")
+            .unwrap()
+            .find_subcommand_mut("reload")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("--upgrade-ledger"));
+        assert!(help.contains("重载前升级旧版 IM 台账"));
+        assert!(help.contains("以 JSON 输出结果，不能与 --upgrade-ledger 同时使用"));
+
+        for args in [
+            vec!["lattice", "--json", "im", "reload", "--upgrade-ledger"],
+            vec!["lattice", "im", "reload", "--upgrade-ledger", "--json"],
+            vec!["lattice", "-j", "im", "reload", "--upgrade-ledger"],
+        ] {
+            let raw: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            let error = parse_cli(raw.clone()).err().expect("应拒绝与 --json 混用");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                render_cli_parse_error(&raw, &error, &mut out, &mut err),
+                Some(2)
+            );
+            assert!(err.is_empty(), "JSON 冲突错误应输出到 stdout 而非 stderr");
+            let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value["type"], "error");
+            assert_eq!(value["kind"], "bad_request");
+            assert_eq!(
+                value["message"],
+                "`--upgrade-ledger` 不能与 `--json` 同时使用；执行 `lattice im reload --help` 查看用法"
             );
         }
     }
