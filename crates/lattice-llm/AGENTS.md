@@ -15,7 +15,7 @@
 | `src/metadata/`、`src/models.rs`、`src/reasoning.rs` | 内置快照、`models.dev` 与 ChatGPT 账号目录单次拉取与缓存合并、`ModelCandidateQuery` 候选查询、不需要凭据且返回 `Result` 的 `model_supported_efforts` 档位能力查询，以及可用推理档位推导与映射 |
 | `src/auth/` | `auth.json` 格式校验与读写（底层私有目录核验与原子替换使用 `lattice-store::PrivateDirectory`）、已知凭据提取并委托 `lattice-redact` 构造脱敏器（自由文本 `ShapePolicy::Full`，标识字段 `ShapePolicy::ExplicitOnly`），以及 `siwc/` 下的 Sign in with ChatGPT 登录、单飞刷新、登出与分阶段收尾（`stop_logins` / `shutdown`） |
 | `src/tls.rs`、`src/client.rs`、`src/transport.rs`、`src/sse.rs`、`src/types.rs` | 平台根 DER 原始加载、单 Turn 地址固定与 HTTP 客户端复用、请求头与未处理请求重发策略、错误诊断与 Retry-After 解析、发送层 `FinishReason.raw` 脱敏及流终态 `DEBUG` 日志、SSE 解析及请求/事件类型 |
-| `src/reply.rs`、`src/reply_stream.rs` | 同步回复累积器（有序片段、实时增量、字节限额）与惰性流包装器（取消、deadline、唯一终态交付） |
+| `src/reply.rs`、`src/reply_stream.rs` | 同步回复累积器（有序片段、实时增量、字节限额；内部 `take_partial_text` 提取停止正文，公开 `ReplyOutcome::{Rejected, Interrupted}` 携带 `partial_text: Option<String>`，边界见[尝试规则](../../docs/architecture/session/acceptance.md#模型请求与执行预算)）与惰性流包装器（取消、deadline、唯一终态交付） |
 | `src/stub.rs`、`src/testing.rs` | `StubLlm` 及 `test-utils` 流测试辅助 |
 
 ## 先读

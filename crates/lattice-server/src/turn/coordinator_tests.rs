@@ -985,10 +985,11 @@ fn tool_call_events(
 #[tokio::test]
 async fn unlisted_tool_name_closes_step_with_invalid_batch() {
     use super::super::test_support::setup_with_events;
-    let fixture = setup_with_events(
-        tool_call_events(&[("call-1", "unlisted_tool", json!({}))]),
-        &[],
-    );
+    let mut events = vec![lattice_llm::testing::ScriptEvent::Text {
+        content: "调用前的正文".into(),
+    }];
+    events.extend(tool_call_events(&[("call-1", "unlisted_tool", json!({}))]));
+    let fixture = setup_with_events(events, &[]);
     let (detail, _) = fixture.run(fixture.request.clone()).await;
     assert_eq!(detail.summary.outcome, PublicTurnOutcome::Failed);
     assert_eq!(
@@ -1002,6 +1003,10 @@ async fn unlisted_tool_name_closes_step_with_invalid_batch() {
         }
     );
     assert!(detail.steps[0].slots.is_empty());
+    assert!(
+        matches!(&detail.steps[0].attempts[0].end, AttemptEndDetail::Stopped { partial_text: Some(text), cause: StopCause::InvalidBatch, .. } if text == "调用前的正文"),
+        "无效批次必须保留已生成的纯正文"
+    );
 }
 
 #[tokio::test]

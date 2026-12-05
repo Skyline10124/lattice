@@ -88,6 +88,8 @@ pub(crate) struct Status {
     pub(crate) closing: Option<(TurnId, PublicTurnOutcome)>,
     /// 仅重试提示携带它所属的尝试：它属于这个 Step 条目。
     pub(crate) retry: Option<lattice_local::ModelAttemptKey>,
+    /// 不完整说明属于停止尝试所在的 Step 条目。
+    pub(crate) incomplete: Option<lattice_local::ModelAttemptKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

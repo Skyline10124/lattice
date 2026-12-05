@@ -261,6 +261,7 @@ fn retryable_failed_attempt_full() -> AttemptFixture {
         }),
         outcome: AttemptOutcomeFixture::Ended {
             end: AttemptEnd::Stopped {
+                partial_text: Some("流式中断前已收到的部分正文。".to_owned()),
                 cause: StopCause::ProviderError { retryable: true },
             },
             provider_error: Some("upstream 503 service unavailable".to_owned()),
@@ -382,6 +383,7 @@ fn hand_project_attempt(
             AttemptProgressDetail::Sent,
             AttemptEndDetail::Stopped {
                 cause: StopCause::ProcessExit,
+                partial_text: None,
                 diagnostic: None,
             },
         ),
@@ -398,7 +400,11 @@ fn hand_project_attempt(
                     step: step_address,
                     finish_reason: finish_reason.clone(),
                 },
-                AttemptEnd::Stopped { cause } => AttemptEndDetail::Stopped {
+                AttemptEnd::Stopped {
+                    cause,
+                    partial_text,
+                } => AttemptEndDetail::Stopped {
+                    partial_text: partial_text.clone(),
                     cause: cause.clone(),
                     diagnostic: provider_error.clone(),
                 },
@@ -1555,6 +1561,7 @@ pub(super) fn register(book: &mut CaseBook) {
             (
                 "stopped",
                 AttemptEnd::Stopped { .. } => AttemptEnd::Stopped {
+                    partial_text: Some("流式中断前已收到的部分正文。".to_owned()),
                     cause: StopCause::ProviderError { retryable: true },
                 }
             ),
@@ -1565,6 +1572,32 @@ pub(super) fn register(book: &mut CaseBook) {
         "fragment/attempt_end/completed_legacy",
         &AttemptEnd::Completed {
             finish_reason: None,
+        },
+    );
+
+    book.insert(
+        "fragment/attempt_end/stopped_without_partial_text",
+        &AttemptEnd::Stopped {
+            cause: StopCause::Cancelled,
+            partial_text: None,
+        },
+    );
+    book.insert(
+        "fragment/attempt_progress_detail/ended_without_partial_text",
+        &AttemptProgressDetail::Ended {
+            end: AttemptEnd::Stopped {
+                cause: StopCause::Cancelled,
+                partial_text: None,
+            },
+            diagnostic: None,
+        },
+    );
+    book.insert(
+        "fragment/attempt_end_detail/stopped_with_partial_text",
+        &AttemptEndDetail::Stopped {
+            cause: StopCause::ProviderError { retryable: false },
+            diagnostic: Some("流式连接中断".into()),
+            partial_text: Some("流式中断前已收到的部分正文。".into()),
         },
     );
 
@@ -1583,6 +1616,7 @@ pub(super) fn register(book: &mut CaseBook) {
                 "ended",
                 AttemptProgressDetail::Ended { .. } => AttemptProgressDetail::Ended {
                     end: AttemptEnd::Stopped {
+                        partial_text: Some("流式中断前已收到的部分正文。".to_owned()),
                         cause: StopCause::ProviderError { retryable: true },
                     },
                     diagnostic: Some("upstream 503 service unavailable".to_owned()),
@@ -1606,6 +1640,7 @@ pub(super) fn register(book: &mut CaseBook) {
                 "stopped",
                 AttemptEndDetail::Stopped { .. } => AttemptEndDetail::Stopped {
                     cause: StopCause::ProcessExit,
+                    partial_text: None,
                     diagnostic: None,
                 }
             ),

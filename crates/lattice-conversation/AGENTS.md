@@ -6,7 +6,7 @@
 
 | 模块 | 负责 |
 | --- | --- |
-| `src/lib.rs` | 重导出身份类型、`FinishReason`、`FinishReasonKind`、`FinishReasonError`、`MAX_FINISH_REASON_RAW_BYTES`、结构地址、规范 JSON、参数摘要、图片与输入模态原语、对话类型、单轮用户输入规范化与协议上限常量 |
+| `src/lib.rs` | 重导出身份类型、`StopCause`、`FinishReason`、`FinishReasonKind`、`FinishReasonError`、`MAX_FINISH_REASON_RAW_BYTES`、结构地址、规范 JSON、参数摘要、图片与输入模态原语、对话类型、单轮用户输入规范化与协议上限常量 |
 | `src/finish_reason.rs` | 结束原因纯数据 `FinishReason`、`FinishReasonKind`、`FinishReasonError` 与 `MAX_FINISH_REASON_RAW_BYTES`：单行折叠、64 字节 UTF-8 边界截断与严格反序列化校验，规则见[适配器的职责](../../docs/architecture/llm/protocols.md#适配器的职责) |
 | `src/identity.rs` | `SessionId`（32 位小写十六进制）、`TurnId` 与 `InvocationId`（小写连字符 UUID v4）严格解析、显示与 serde 表示，`NodeId`（透明 `u64` 会话树节点序号值类型），以及 `IdParseError` |
 | `src/address.rs` | 结构化地址 `ModelMessageAddress`、`ToolCallAddress` 与模型尝试键 `ModelAttemptKey` |
@@ -18,13 +18,13 @@
 | `src/image.rs` | 图片媒体类型魔数识别 `ImageMediaType`、内容寻址引用 `ImageRef`（含 `ImageRef::from_bytes`、分块计算器 `ImageRefHasher` 与 `ImageBytesError`）及消息图片位置核验 `validate_image_placement` |
 | `src/user_input.rs` | 单轮用户输入的上限校验与保序规范化 `normalize_user_message` 及 `UserInputError` |
 | `src/model_selection.rs` | `ProviderId`、`ModelId`、`ModelRef` 构造与字符、长度校验 |
-| `src/message.rs` | 有序 `NativeMessage<ToolCallState>`、`MessagePart`、`MessageSemantic`（含 `Image`）、回放来源 `ReplayOrigin` 与 64 KiB `OpaqueProviderState` |
+| `src/message.rs` | 有序 `NativeMessage<ToolCallState>` 与纯文本提取 `plain_text`、`MessagePart`、`MessageSemantic`（含 `Image`）、回放来源 `ReplayOrigin` 与 64 KiB `OpaqueProviderState` |
 | `src/tool_call.rs` | `UnboundToolCall` / `BoundToolCall` typestate、规范 JSON 参数对象、域分离 SHA-256 摘要与 `validate_tool_call_batch` |
 | `src/limits.rs` | 流式增量计量 `AttemptAssembly`、完整回复边界核验 `validate_assistant_bounds`、助手输出与单轮用户输入上限常量 |
 | `src/outcome.rs` | 闭合的调用结局 `ToolResultOutcome` 与 `IndeterminateCause` |
 | `src/tool_error.rs` | 工具执行失败载荷 `ToolError { code, message }` 与按 `MAX_TOOL_CONTENT_BYTES`（65,536 字节）规范 JSON 字符串上限裁剪 UTF-8 前缀的 `bound_tool_error_message` |
 | `src/result.rs` | 结构化工具结果 `StoredToolResult`、`ResultPayload`（含 `Failed(ToolError)`）与 64 KiB 正文保存边界 |
-| `src/attempt.rs` | 模型尝试中断与批次拒绝记录（`AttemptInterruption`、`AttemptRejection`） |
+| `src/attempt.rs` | 停止原因 `StopCause` 与 `is_attempt_cause` 校验，以及模型尝试中断与批次拒绝记录（`AttemptInterruption`、`AttemptRejection`） |
 | `src/usage.rs` | 尝试级 `TokenUsage`、`UsageCompleteness`、费用结果数据 `CostEstimate` 与汇总 `UsageSummary` |
 | `src/history.rs` | provider 中立对话历史项 `ConversationItem` |
 

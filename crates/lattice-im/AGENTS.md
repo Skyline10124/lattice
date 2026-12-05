@@ -17,7 +17,7 @@
 | `src/redact.rs` | 委托 `lattice-redact` 的平台凭据脱敏薄包装 `ImRedactor`：`reqwest::Error` 先调用 `without_url()` 剥离请求路径，再执行无长度门槛已知凭据替换、全量形状规则兜底与 512 字符单行截断 |
 | `src/telegram.rs` | Telegram 更新解析（纯文本 `text`、最高分辨率压缩图片 `photo`、受支持图片类 `document`、转码 `animation` 动图拦截、可选 `caption` 与 `media_group_id`）、`tg:` 身份键转换、支持批量确认 `acknowledge(&[InboundId])` 的连续前缀推进器 `OffsetTracker` 与本包唯一的抽象接口 `TelegramIo`（含 `download_file`） |
 | `src/telegram_http.rs` | 固定连接 `https://api.telegram.org` 的真实客户端：运行期在阻塞线程池执行 `net_guard` 校验与公网地址固定、仅信任后台启动期根证书、禁用代理与重定向，实现 `getFile` 相对路径校验与有界流式 `GET /file/bot<token>/<file_path>` 下载，并分类处理 `429`、`5xx` 与 `400`/`403`/`404` |
-| `src/reply.rs` | 活跃草稿登记表、单对话共享 1 秒草稿节流与 25 秒保活、末尾 4096 字符草稿截取、最终回复结局说明拼接（`Completed` 携带 `summary.notice` 时附脱敏单行尾注，规则见[IM 回复组装](../../docs/architecture/im.md#流程)；含实时 `diagnostic` 与持久恢复 `summary.notice` 下的图片/请求体大小拒绝引导）、段落/行/字符三级 4096 切分与可靠重试发送 |
+| `src/reply.rs` | 活跃草稿登记表、单对话共享 1 秒草稿节流与 25 秒保活、末尾 4096 字符草稿截取、最终回复结局说明拼接（取消或失败时选取末步最后非空停止正文并附不完整标记；`Completed` 携带 `summary.notice` 时附脱敏单行尾注，规则见[IM 回复组装](../../docs/architecture/im.md#流程)；含实时 `diagnostic` 与持久恢复 `summary.notice` 下的图片/请求体大小拒绝引导）、段落/行/字符三级 4096 切分与可靠重试发送 |
 | `src/gateway.rs`、`src/gateway_tests.rs` | 网关主循环、相册闭合与 `100ms` 空轮询节流、启动期遗留 `Registered` 准入屏障与并行恢复、同对话按序下载核验与整组原子落账确认、草稿会话被清理后的同身份重建、全部派生子任务的有界优雅收尾，以及联立 `serve_for_test_with_components` 与 `LocalClient` 的组件托管、相册/图片全矩阵、后台拒绝引导、跨前端 `BLOBS` 回放与 panic 隔离集成测试 |
 
 ## 先读

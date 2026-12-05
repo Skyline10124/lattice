@@ -129,6 +129,17 @@ impl EffectiveContext {
                 EntryData::Step { state } => {
                     let content = match state {
                         StepState::Active { content, .. } | StepState::Replaced(content) => content,
+                        StepState::Partial { text, .. } => {
+                            total_text_bytes = total_text_bytes.saturating_add(text.len());
+                            entries.push(EffectiveEntrySummary::Step {
+                                node: entry.node,
+                                text_bytes: text.len(),
+                                reasoning_bytes: 0,
+                                tool_call_count: 0,
+                                tool_result_bytes: 0,
+                            });
+                            continue;
+                        }
                         StepState::Omitted => continue,
                     };
                     if content.assistant.parts.is_empty() && content.results.is_empty() {

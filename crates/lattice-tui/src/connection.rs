@@ -18,6 +18,7 @@ fn status(level: NoticeLevel, text: String) -> Status {
         text,
         closing: None,
         retry: None,
+        incomplete: None,
     }
 }
 
@@ -334,6 +335,20 @@ pub(crate) fn handoff_status(line: &str) -> Status {
     status(NoticeLevel::Info, format!("历史交接：{line}"))
 }
 
+/// 停止尝试的正文保留在对话记录内，说明按尝试归属随条目原位更新。
+pub(crate) fn incomplete_attempt_status(key: ModelAttemptKey) -> Status {
+    Status {
+        level: NoticeLevel::Info,
+        text: format!(
+            "第 {} 次请求已中断，回复不完整",
+            key.attempt_ordinal.saturating_add(1)
+        ),
+        closing: None,
+        retry: None,
+        incomplete: Some(key),
+    }
+}
+
 /// 重试提示沿用 Step 条目中该提示的等级。
 /// `key` 是失败的那次尝试，`attempt_ordinal` 从 0 起。
 pub(crate) fn retry_status(key: ModelAttemptKey, delay_ms: u64, notice: Notice) -> Status {
@@ -347,6 +362,7 @@ pub(crate) fn retry_status(key: ModelAttemptKey, delay_ms: u64, notice: Notice) 
         ),
         closing: None,
         retry: Some(key),
+        incomplete: None,
     }
 }
 
@@ -368,6 +384,7 @@ pub(crate) fn closing_status(turn_id: TurnId, summary: TurnSummary) -> Status {
         text,
         closing: Some((turn_id, summary.outcome)),
         retry: None,
+        incomplete: None,
     }
 }
 

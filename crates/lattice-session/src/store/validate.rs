@@ -253,6 +253,9 @@ pub(super) fn turn(r: &Records, s: SessionId, t: TurnId) -> Result<()> {
         if continues != (ordinal + 1 < steps.len()) {
             return Err(err());
         }
+        if !attempts_match_reply(attempts, reply.is_some()) {
+            return Err(err());
+        }
         for attempt in attempts {
             attempt_origin(&attempt.origin, &meta.provider).map_err(|_| err())?;
         }
@@ -330,6 +333,57 @@ fn check_message_blobs(
     Ok(())
 }
 
+fn attempts_match_reply(attempts: &[AttemptRecord], has_reply: bool) -> bool {
+    for attempt in attempts {
+        if let AttemptProgress::Ended {
+            end:
+                AttemptEnd::Stopped {
+                    cause,
+                    partial_text,
+                },
+            ..
+        } = &attempt.progress
+            && (!cause.is_attempt_cause()
+                || partial_text.as_ref().is_some_and(|text| {
+                    text.is_empty()
+                        || text.len() > lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES
+                }))
+        {
+            return false;
+        }
+    }
+    if has_reply {
+        let Some((last, previous)) = attempts.split_last() else {
+            return false;
+        };
+        matches!(
+            last.progress,
+            AttemptProgress::Ended {
+                end: AttemptEnd::Completed { .. },
+                ..
+            }
+        ) && previous.iter().all(|attempt| {
+            matches!(
+                attempt.progress,
+                AttemptProgress::Ended {
+                    end: AttemptEnd::Stopped { .. },
+                    ..
+                }
+            )
+        })
+    } else {
+        !attempts.iter().any(|attempt| {
+            matches!(
+                attempt.progress,
+                AttemptProgress::Ended {
+                    end: AttemptEnd::Completed { .. },
+                    ..
+                }
+            )
+        })
+    }
+}
+
 fn node(r: &Records, s: SessionId, n: NodeId) -> Result<()> {
     let err = || {
         corrupt(
@@ -372,8 +426,13 @@ fn node(r: &Records, s: SessionId, n: NodeId) -> Result<()> {
             turn_id,
             step_ordinal,
             turn_start,
+            attempts,
+            reply,
             ..
         } => {
+            if !attempts_match_reply(attempts, reply.is_some()) {
+                return Err(err());
+            }
             if (*step_ordinal == 0) != turn_start.is_some() {
                 return Err(err());
             }
@@ -683,19 +742,7 @@ pub(super) fn records(r: &Records) -> Result<()> {
                             "独立触发的 Step 0 父路径有效模型上下文为空",
                         ));
                     }
-                    let record = match node {
-                        Node::Root => None,
-                        Node::Input { input, .. } => {
-                            Some(lattice_context::PathRecord::Input { id: n, input })
-                        }
-                        Node::ContextOp { op, .. } => {
-                            Some(lattice_context::PathRecord::Op { id: n, op })
-                        }
-                        Node::Step { .. } => node
-                            .step_content()
-                            .map(|content| lattice_context::PathRecord::Step { id: n, content }),
-                    };
-                    if let Some(record) = record {
+                    if let Some(record) = node.path_record(s, n)? {
                         let undo = cursor.advance(record).map_err(|e| {
                             err(
                                 "nodes",

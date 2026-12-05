@@ -4,14 +4,15 @@
 use crate::TuiOptions;
 use crate::app::{Block, ToolState};
 use crate::blocks::BlockList;
-use crate::connection::{closing_status, retry_status};
+use crate::connection::{closing_status, incomplete_attempt_status, retry_status};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use lattice_local::{
-    AttemptProgressDetail, ConfigureRequest, ConfigureSession, ConflictReason, ConversationEntry,
-    EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageRole, MessageSemantic,
-    ModelAttemptKey, ResultPayload, SessionHead, SessionId, SlotState, StepContent, SuccessContent,
+    AttemptEndDetail, AttemptProgressDetail, ConfigureRequest, ConfigureSession, ConflictReason,
+    ConversationEntry, EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageRole,
+    MessageSemantic, ModelAttemptKey, ResultPayload, SessionHead, SessionId, SlotState,
+    StepContent, SuccessContent,
 };
 
 pub(crate) struct SessionContext {
@@ -112,7 +113,7 @@ pub(crate) struct Generating {
     pub(crate) text: String,
 }
 
-/// 条目显示生成中的文字所属的尝试已 Ended：完成时由条目中的回复取代，停止时半截文字作废。
+/// 条目显示生成中的文字所属的尝试已 Ended：完成时由条目中的回复取代，停止时由条目中的部分正文接替。
 pub(crate) fn superseded(entry: &ConversationEntry, generating: &Generating) -> bool {
     match entry {
         ConversationEntry::Step { step, .. } => step
@@ -160,8 +161,38 @@ pub(crate) fn entry_blocks(
                 key: step.key,
                 agent: agent_name.as_ref().map(|agent| agent.as_str().to_owned()),
             });
-            // 重试提示排在这一步的回复之前，与它们发生的先后一致。
-            for retry in retries {
+            for attempt in &step.attempts {
+                let key = ModelAttemptKey {
+                    turn_id,
+                    model_step_ordinal: step_ordinal,
+                    attempt_ordinal: attempt.attempt,
+                };
+                if let AttemptEndDetail::Stopped {
+                    partial_text: Some(text),
+                    ..
+                } = &attempt.end
+                {
+                    append_assistant_text(&mut blocks, text.clone());
+                    blocks.push(Block::Status(incomplete_attempt_status(key)));
+                }
+                for retry in retries
+                    .iter()
+                    .filter(|retry| retry.attempt == attempt.attempt)
+                {
+                    blocks.push(Block::Status(retry_status(
+                        key,
+                        retry.delay_ms,
+                        retry.notice.clone(),
+                    )));
+                }
+            }
+            // 保留不带尝试详情的历史测试条目中的重试提示。
+            for retry in retries.iter().filter(|retry| {
+                !step
+                    .attempts
+                    .iter()
+                    .any(|attempt| attempt.attempt == retry.attempt)
+            }) {
                 let key = ModelAttemptKey {
                     turn_id,
                     model_step_ordinal: step_ordinal,

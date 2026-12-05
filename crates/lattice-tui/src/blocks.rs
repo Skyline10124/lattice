@@ -22,6 +22,7 @@ pub(crate) struct IdentifiedBlock {
 #[derive(PartialEq, Eq, Hash)]
 enum Slot {
     Retry(ModelAttemptKey),
+    Incomplete(ModelAttemptKey),
     Closing(TurnId),
     Tool(String),
     Kind(u8, usize),
@@ -29,6 +30,10 @@ enum Slot {
 
 fn slot_of(block: &Block, counts: &mut [usize; 4]) -> Slot {
     let kind = match block {
+        Block::Status(Status {
+            incomplete: Some(key),
+            ..
+        }) => return Slot::Incomplete(*key),
         Block::Status(Status {
             retry: Some(key), ..
         }) => return Slot::Retry(*key),
@@ -96,7 +101,11 @@ impl BlockList {
             .skip(start.saturating_add(1))
             .find(|(_, entry)| match &entry.block {
                 Block::Input { .. } | Block::ContextOp { .. } | Block::Step { .. } => true,
-                Block::Status(status) => status.retry.is_none() && status.closing.is_none(),
+                Block::Status(status) => {
+                    status.incomplete.is_none()
+                        && status.retry.is_none()
+                        && status.closing.is_none()
+                }
                 _ => false,
             })
             .map_or(self.entries.len(), |(index, _)| index);

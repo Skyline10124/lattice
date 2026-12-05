@@ -124,6 +124,39 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
         ts(140),
     )
     .unwrap();
+    for (turn_id, texts) in [
+        (tid(3), vec![Some("断流前已收到的部分正文"), None]),
+        (tid(4), vec![Some("用户取消前输出的正文")]),
+    ] {
+        let mut input = accept(sid(1), turn_id);
+        input.config = db
+            .begin_read()
+            .unwrap()
+            .turn_config(sid(1), tid(2))
+            .unwrap();
+        input.settings_version = settings.version().unwrap();
+        db.accept_turn(&lock, input).unwrap();
+        for (index, text) in texts.iter().enumerate() {
+            let key = key(turn_id, 0, index as u32);
+            db.start_request(&lock, key, origin(), ts(141 + index as i64))
+                .unwrap();
+            let cause = if turn_id == tid(3) {
+                StopCause::ProviderError { retryable: true }
+            } else {
+                StopCause::Cancelled
+            };
+            let mut stop = stopped(key, cause);
+            stop.partial_text = text.map(str::to_owned);
+            db.stop_attempt(&lock, stop, ts(144 + index as i64))
+                .unwrap();
+        }
+        if turn_id == tid(3) {
+            let key = key(turn_id, 0, texts.len() as u32);
+            db.start_request(&lock, key, origin(), ts(147)).unwrap();
+            db.close_step(&lock, CloseStep::Finish(Box::new(reply(key, 0))), ts(148))
+                .unwrap();
+        }
+    }
     db.rewind(&lock, NodeId(4), &project(1), ts(150)).unwrap();
     settings.effort = Some(Effort::Low);
     settings.system_prompt = Some("更新后的会话设置提示".into());

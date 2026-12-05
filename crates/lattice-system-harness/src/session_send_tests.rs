@@ -690,11 +690,10 @@ fn view_state_keeps_written_facts_and_allows_repeated_values() {
         Some(summary("failed", &stop("process_exit"))),
         "",
     );
-    let stopped = json!({"progress":"ended","end":{"end":"stopped","cause":{"cause":"process_exit"}},"diagnostic":null});
+    let stopped = json!({"progress":"ended","end":{"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"}},"diagnostic":null});
     without_reply["step"]["attempts"] = base["step"]["attempts"].clone();
     without_reply["step"]["attempts"][0]["progress"] = stopped;
-    without_reply["step"]["attempts"][0]["end"] =
-        json!({"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null});
+    without_reply["step"]["attempts"][0]["end"] = json!({"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"},"diagnostic":null});
     assert!(parse_record(&without_reply).is_ok());
     for (origin, error) in &invalid_origins {
         let mut invalid = without_reply.clone();
@@ -988,4 +987,47 @@ fn configure_records_head_settings_version_and_settings_changed_conflict_parse()
     half_model["type"] = json!("head");
     half_model["model"] = json!("m");
     assert!(parse_record(&half_model).is_err());
+}
+
+#[test]
+fn stopped_partial_text_requires_explicit_valid_and_matching_fields() {
+    let mut base = step(
+        2,
+        0,
+        stop("cancelled"),
+        Some(summary("cancelled", &stop("cancelled"))),
+        "",
+    );
+    base["step"]["attempts"] = json!([{
+        "attempt":0,"origin":{"protocol":"chat-completions","provider_id":"primary"},
+        "usage":null,"usage_kind":"partial","cost":null,"retry_delay_ms":null,
+        "progress":{"progress":"ended","end":{"end":"stopped","cause":{"cause":"cancelled"},"partial_text":null},"diagnostic":null},
+        "end":{"end":"stopped","cause":{"cause":"cancelled"},"diagnostic":null,"partial_text":null}
+    }]);
+    for partial in [Value::Null, json!("首行\n末行")] {
+        let mut valid = base.clone();
+        valid["step"]["attempts"][0]["end"]["partial_text"] = partial.clone();
+        valid["step"]["attempts"][0]["progress"]["end"]["partial_text"] = partial;
+        assert!(parse_record(&valid).is_ok(), "{valid}");
+    }
+    for path in ["/step/attempts/0/end", "/step/attempts/0/progress/end"] {
+        for partial in [
+            None,
+            Some(json!("")),
+            Some(json!(5)),
+            Some(json!("不同正文")),
+        ] {
+            let mut invalid = base.clone();
+            let end = invalid.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            if let Some(partial) = partial {
+                end.insert("partial_text".into(), partial);
+            } else {
+                end.remove("partial_text");
+            }
+            assert!(
+                parse_record(&invalid).is_err(),
+                "必须拒绝无效或不一致的部分正文：{invalid}"
+            );
+        }
+    }
 }

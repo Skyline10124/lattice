@@ -11,11 +11,11 @@
 | `src/store/mod.rs`、`src/store/types.rs` | `current_format_version` 读取私有 `codec::VERSION`、`SessionStore`（含幂等写闸 `disable_writes`）、`SessionRead`、`SessionExecutionLock`、`ToolReply`、槽位详情状态（`SlotDetail`、`SlotState`、`SlotReason`）与错误 |
 | `src/store/input.rs` | 受检单轮输入 `TurnInput` 与输入片段 `TurnInputPart`（图片字节校验、按摘要去重与保序规范化） |
 | `src/store/binding.rs` | 调用槽位绑定事实（`InvocationBinding`、`BindingIdentity`），经 `store` 导出 |
-| `src/store/codec.rs`、`src/store/open.rs`、`src/store/validate.rs` | redb 表（含第 8 张图片字节表 `blobs`）与格式版本 `12` 编解码、首次创建与严格打开、存在 `sessions.git` 或 `invocations.git` 时的拒绝及全库跨记录一致性校验（含 `blobs` 流式核验、`Input` 与 `ContextOp` 载荷及 `ImageRef` 核对、按增量可回溯游标单遍显式栈 DFS 线性覆盖全树全部 `ContextOp` 与无前置输入独立触发 `Step 0` 的父链非空有效上下文校验） |
+| `src/store/codec.rs`、`src/store/open.rs`、`src/store/validate.rs` | redb 表（含第 8 张图片字节表 `blobs`）与格式版本 `13` 编解码、首次创建与严格打开、存在 `sessions.git` 或 `invocations.git` 时的拒绝及全库跨记录一致性校验（含 `blobs` 流式核验、`Input` 与 `ContextOp` 载荷及 `ImageRef` 核对、经 `Node::path_record` 纳入停止正文，按增量可回溯游标单遍显式栈 DFS 线性覆盖全树全部 `ContextOp` 与无前置输入独立触发 `Step 0` 的父链非空有效上下文校验） |
 | `src/store/write.rs`、`src/store/close.rs` | 单步 `Durability::Immediate` 领域写事务（`feed_input`、`apply_context_op`、`trigger_turn`、`accept_turn` 均支持 `expected_position` 核对；`trigger_turn` 与 `accept_turn` 中 `TURN_INDEX` 幂等匹配优先于 `settings_version` 与 `expected_position`；含图操作同事务去重追加写入 `blobs`；草稿会话整体删除 `delete_draft`），`ToolReply` 终态准备（`prepare_terminal`），以及从持久 `progress` 推导尝试、槽位与 Step 结论的纯函数；`StepEnd::Finish` 按结束原因、回复部件语义与步骤序号纯读取推导 Turn 结局，规则见[关闭 Step 与 Turn](../../docs/architecture/session/steps.md#关闭-step-与-turn) |
 | `src/store/read.rs`、`src/store/local.rs` | 两条独立读路径：面向人类与审计的原始历史/列表投影（`log`、`usage`（按 `start_node` 标识轮次）、`view`、`history`（返回扁平 `ConversationEntry` 与显式 `has_more` 边界）、`entry`、`turn_detail`、`attempt_is_sent`，其中 `log`/`usage` 采用扁平轻量结构零缓冲跳过对话与配置正文，`log` 以 `StepFinishReply` 提取结束步语义标志并共用结局推导）与面向模型请求的归约上下文读路径（`effective_context`、`effective_context_with_pending`、`inspect_context`），以及 `with_blob` 借用图片字节（含 `test-utils` 下的 `blob_count`）与按会话或 Turn 范围加载记录 |
 | `src/store/settings.rs`、`src/store/config.rs`、`src/store/hex_digest.rs` | 会话设置（`SessionSettings`、`SettingsVersion`、`EffectiveProfile`）、系统提示与工具目录（`tool_identity`）的内容摘要配置表及十六进制摘要编码 |
-| `src/store/upgrade.rs`、`src/store/migrations.rs` | 格式升级：只读元信息的格式查询 `query_store_format`（目录中已有同名副本时返回 `BackupExists`）、转换登记表 `REGISTRY`（保留起点 `MIN_UPGRADE_VERSION` 为 `11`；首个 `11 → 12` 转换为历史已完成尝试补入 `"finish_reason": null`）与升级 `upgrade_store`（写副本前拒绝同名文件，在单个写事务中转换并做整库严格校验，区分提交前失败、提交成功与提交返回错误，成功后清理其他版本的副本） |
+| `src/store/upgrade.rs`、`src/store/migrations.rs` | 格式升级：只读元信息的格式查询 `query_store_format`（目录中已有同名副本时返回 `BackupExists`）、转换登记表 `REGISTRY`（保留起点 `MIN_UPGRADE_VERSION` 为 `11`；`11 → 12` 为历史已完成尝试补入 `"finish_reason": null`，`12 → 13` 为历史停止尝试补入 `"partial_text": null`）与升级 `upgrade_store`（写副本前拒绝同名文件，在单个写事务中转换并做整库严格校验，区分提交前失败、提交成功与提交返回错误，成功后清理其他版本的副本） |
 | `src/store/tests.rs`、`src/store/tests/` | 会话库单元测试入口与共享夹具；子模块按编码、事务、读取投影等行为组织 |
 | `tests/fixtures/store-format/` | 每个格式版本一份 redb 夹具与按当前版本表达的预期结果，由 `src/store/tests/upgrade_gate.rs` 的 `store_format_upgrade_gate` 检查；忽略的 `generate_current_version_fixture` 在递增格式版本时手动运行，为新版本生成夹具，不覆盖已有文件 |
 
@@ -32,6 +32,7 @@
 
 ## 约束
 
+- 停止正文的持久化与公开详情遵循[尝试规则](../../docs/architecture/session/acceptance.md#模型请求与执行预算)；`Node::path_record` 按[模型投影](../../docs/architecture/session/conversation.md#回放与跨-provider-投影)转换，日志与用量查询跳过 `partial_text` 正文。
 - `SessionStore` 封装全部 redb 表与 `Durability::Immediate` 写事务，对外只提供窄领域接口；测试辅助限定在 `#[cfg(test)]` 或 `test-utils` feature 下供下游 `dev-dependencies` 启用，确保生产路径全部经领域事务读写，见[会话库](../../docs/architecture/storage.md#会话库)。
 - `Session` 在创建时永久绑定调用方传入的规范项目路径 `ProjectPath`，见[会话库与项目绑定](../../docs/architecture/session/concurrency.md#会话库与项目绑定)。
 - `open` 执行全库严格核验：旧格式库（含格式版本 `10` 及更早版本）与任何损坏的会话、类型、值版本、规范 JSON、`blobs` 图片条目、节点图片引用、非法 `ContextOp`、独立触发 `Step 0` 的空父链有效上下文或绑定摘要均整库拒绝（`blobs` 打开时仅借用只读切片核验，不常驻原始字节）；派生索引（`turn_index`、`invocation_index`）随节点权威记录在同一写事务更新，见[身份、版本与打开](../../docs/architecture/storage.md#身份版本与打开)与[事务与一致性](../../docs/architecture/session/concurrency.md#事务与一致性)。

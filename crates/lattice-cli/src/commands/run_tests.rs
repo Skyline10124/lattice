@@ -356,7 +356,7 @@ fn durable_attempt_usage_is_reported_once_with_partial_totals() {
     let mut node = ipc_tests::entry(id, "completed");
     if let ConversationEntry::Step { step, .. } = node.as_mut() {
         let attempt = |n, usage| {
-            serde_json::from_value(json!({"attempt":n,"origin":{"protocol":"chat-completions","provider_id":"openai"},"usage":usage,"usage_kind":"partial","cost":null,"progress":{"progress":"ended","end":{"end":"completed","finish_reason":{"kind":"stop","raw":"stop"}},"diagnostic":null},"end":{"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null},"retry_delay_ms":null})).unwrap()
+            serde_json::from_value(json!({"attempt":n,"origin":{"protocol":"chat-completions","provider_id":"openai"},"usage":usage,"usage_kind":"partial","cost":null,"progress":{"progress":"ended","end":{"end":"stopped","cause":{"cause":"process_exit"},"partial_text":null},"diagnostic":null},"end":{"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null,"partial_text":null},"retry_delay_ms":null})).unwrap()
         };
         step.attempts = vec![
             attempt(
@@ -686,5 +686,123 @@ fn unsupported_store_versions_keep_json_and_add_human_guidance() {
             String::from_utf8(human).unwrap(),
             format!("error: 格式不符\n{}\n{hint}\n", expected["store"])
         );
+    }
+}
+
+fn partial_attempt(n: u32, partial: Option<&str>) -> AttemptDetail {
+    serde_json::from_value(json!({
+        "attempt":n,"origin":{"protocol":"chat-completions","provider_id":"openai"},
+        "usage":null,"usage_kind":"partial","cost":null,
+        "progress":{"progress":"ended","end":{"end":"stopped","cause":{"cause":"provider_error","retryable":true},"partial_text":partial},"diagnostic":"stream cut"},
+        "end":{"end":"stopped","cause":{"cause":"provider_error","retryable":true},"diagnostic":"stream cut","partial_text":partial},"retry_delay_ms":null
+    })).unwrap()
+}
+
+#[test]
+fn stopped_partials_converge_for_fast_and_slow_observers_without_duplicates() {
+    for completed in [false, true] {
+        let id = lattice_local::new_turn_id();
+        let mut first = ipc_tests::entry(id, "failed");
+        if let ConversationEntry::Step { step, summary, .. } = first.as_mut() {
+            step.attempts = vec![partial_attempt(0, Some("前缀后缀"))];
+            step.progress = serde_json::from_value(json!({"progress":"requesting"})).unwrap();
+            *summary = None;
+        }
+        let mut last = ipc_tests::entry(id, if completed { "completed" } else { "failed" });
+        if let ConversationEntry::Step { step, .. } = last.as_mut() {
+            let mut final_attempt = partial_attempt(1, None);
+            final_attempt.progress = serde_json::from_value(json!({"progress":"ended","end":{"end":"completed","finish_reason":{"kind":"stop","raw":"stop"}},"diagnostic":null})).unwrap();
+            final_attempt.end = serde_json::from_value(
+                json!({"end":"completed","step":{"session_id":ipc_tests::sid(),"turn_id":id,"model_step_ordinal":0},"finish_reason":{"kind":"stop","raw":"stop"}}),
+            )
+            .unwrap();
+            step.attempts = vec![
+                partial_attempt(0, Some("前缀后缀")),
+                if completed {
+                    final_attempt
+                } else {
+                    partial_attempt(1, Some("第二段"))
+                },
+            ];
+        }
+        let mut outputs = Vec::new();
+        for fast in [false, true] {
+            let mut state = RunRenderState::default();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut updates = Vec::new();
+            if fast {
+                updates.push(LocalUpdate::Text(TextUpdate {
+                    node: NodeId(2),
+                    attempt: 0,
+                    offset: 0,
+                    segments: vec![TextSegment::Text {
+                        text: "前缀".into(),
+                    }],
+                }));
+                updates.push(LocalUpdate::Entry {
+                    entry: first.clone(),
+                });
+                updates.push(LocalUpdate::Text(TextUpdate {
+                    node: NodeId(2),
+                    attempt: 1,
+                    offset: 0,
+                    segments: vec![TextSegment::Text {
+                        text: if completed { "ans" } else { "第二" }.into(),
+                    }],
+                }));
+            }
+            updates.extend([
+                LocalUpdate::Entry {
+                    entry: last.clone(),
+                },
+                LocalUpdate::Entry {
+                    entry: last.clone(),
+                },
+            ]);
+            for update in updates {
+                render_update(&update, &mut state, &mut out, &mut err, false, false).unwrap();
+            }
+            if state.newline {
+                writeln!(out).unwrap();
+            }
+            outputs.push((
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            ));
+        }
+        assert_eq!(outputs[0], outputs[1], "快慢观察者必须逐字节一致");
+        assert_eq!(
+            outputs[0].0,
+            if completed {
+                "前缀后缀\n\nanswer\n"
+            } else {
+                "前缀后缀\n\n第二段\n"
+            }
+        );
+        assert_eq!(
+            outputs[0].1,
+            if completed {
+                "提示：第 1 次请求已中断，回复不完整\n"
+            } else {
+                "提示：第 1 次请求已中断，回复不完整\n提示：第 2 次请求已中断，回复不完整\n"
+            }
+        );
+        for forbidden in [
+            "。",
+            "你",
+            "您",
+            "我们",
+            "它",
+            "该",
+            "此",
+            "AttemptEndDetail",
+            "partial_text",
+            "Stopped",
+        ] {
+            assert!(
+                !outputs[0].1.contains(forbidden),
+                "提示不得包含 {forbidden}"
+            );
+        }
     }
 }

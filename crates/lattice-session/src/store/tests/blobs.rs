@@ -587,8 +587,8 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
         ));
     }
 
-    // 2. blobs 值版本头不是 11 时，打开与 with_blob 均报 UnsupportedVersion。
-    for bad_ver in [11_u32, 13_u32] {
+    // 2. blobs 值版本头不是当前版本时，打开与 with_blob 均报 UnsupportedVersion。
+    for bad_ver in [VERSION - 1, VERSION + 1] {
         let (_dir, layout) = seed_store();
         {
             let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
