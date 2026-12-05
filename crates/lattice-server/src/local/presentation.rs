@@ -1134,7 +1134,8 @@ mod tests {
             assert_eq!(manager.upgrade_store(()).await.unwrap(), expected);
         }
         // 核对提交后的三种结果仍经真实重开产生，比较完整线上字段。
-        for version in [Some(12), Some(10), None] {
+        let current = crate::current_store_format_version();
+        for version in [Some(current), Some(10), None] {
             let dir = tempfile::tempdir().unwrap();
             let layout = lattice_session::StateLayout::in_state_root(dir.path());
             if let Some(version) = version {
@@ -1146,19 +1147,19 @@ mod tests {
             let path = layout.lattice_root().join("lattice.redb");
             let backup = layout.lattice_root().join("lattice.redb.v10.bak");
             let expected = match version {
-                Some(12) => w::StoreUpgradeResult::CommitVerifiedUpgraded {
+                Some(v) if v == current => w::StoreUpgradeResult::CommitVerifiedUpgraded {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                 },
                 Some(10) => w::StoreUpgradeResult::CommitVerifiedNotUpgraded {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                 },
                 None => w::StoreUpgradeResult::CommitOutcomeUnknown {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                     reason: "会话库尚未初始化".into(),
                     store: Some(Box::new(w::StoreDiagnostic::NotInitialized { path })),
@@ -1169,7 +1170,7 @@ mod tests {
             *manager.upgrade_ops.lock().unwrap() = Some(Arc::new(Reply(Mutex::new(Some(
                 UpgradeResult::CommitUncertain {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup,
                 },
             )))));

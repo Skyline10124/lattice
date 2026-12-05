@@ -163,7 +163,7 @@ impl SessionStore {
     pub fn open(layout: &StateLayout) -> Result<Self> {
         let layout = resolve_existing_store(layout)?;
         let path = layout.lattice_root().join("lattice.redb");
-        let db = redb::Database::open(&path)?;
+        let db = codec::database_builder().open(&path)?;
         let read = db.begin_read()?;
         let records = codec::attach_path(&path, codec::load_read(&read))?;
         validate::records(&records)?;
@@ -234,7 +234,7 @@ impl SessionStore {
             .mode(0o600)
             .open(&temp)
             .map_err(|e| io("create temporary database", &temp, e))?;
-        let db = redb::Database::builder().create_file(file)?;
+        let db = codec::database_builder().create_file(file)?;
         let mut tx = db.begin_write()?;
         tx.set_durability(redb::Durability::Immediate)?;
         codec::initialize(&tx)?;

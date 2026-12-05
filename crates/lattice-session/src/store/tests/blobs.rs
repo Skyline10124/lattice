@@ -553,13 +553,16 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
         (dir, layout)
     };
 
-    // 1. 元数据版本 9 与 10 均以 UnsupportedVersion 拒绝打开。
-    for old_ver in [9_u32, 10_u32] {
+    // 1. 元数据版本 9、10、11、12 均以 UnsupportedVersion 拒绝打开。
+    for old_ver in [9_u32, 10_u32, 11_u32, 12_u32] {
         let (_dir, layout) = seed_store();
         let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
         let tx = raw.begin_write().unwrap();
         if old_ver == 9 {
             tx.delete_table(BLOBS).unwrap();
+        }
+        if old_ver < 13 {
+            tx.delete_table(BLOB_META).unwrap();
         }
         {
             let mut meta = tx.open_table(META).unwrap();
@@ -587,8 +590,38 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
         ));
     }
 
-    // 2. blobs 值版本头不是 11 时，打开与 with_blob 均报 UnsupportedVersion。
-    for bad_ver in [11_u32, 13_u32] {
+    // 2. blob_meta 值版本头不是 VERSION 时打开即报 UnsupportedVersion；
+    //    仅 blobs 值版本头不是 VERSION 时，open 不读 blobs 数据页而通过，调用 with_blob 时报 UnsupportedVersion。
+    for bad_ver in [VERSION - 1, VERSION + 1] {
+        let (_dir, layout) = seed_store();
+        {
+            let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
+            let tx = raw.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(BLOB_META).unwrap();
+                let mut bytes = encode(&BlobMeta {
+                    media_type: valid_ref.media_type,
+                    byte_length: valid_ref.byte_length,
+                })
+                .unwrap();
+                bytes[..4].copy_from_slice(&bad_ver.to_be_bytes());
+                table.insert(valid_key.as_str(), bytes.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let open_err = SessionStore::open(&layout)
+            .err()
+            .expect("blob_meta 值版本头不符必须拒绝打开");
+        assert!(matches!(
+            open_err,
+            StoreError::UnsupportedVersion {
+                ref table,
+                found,
+                supported: VERSION,
+                ..
+            } if table == "blob_meta" && found == bad_ver
+        ));
+
         let (_dir, layout) = seed_store();
         {
             let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
@@ -601,11 +634,15 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
             }
             tx.commit().unwrap();
         }
-        let open_err = SessionStore::open(&layout)
-            .err()
-            .expect("blobs 值版本头不符必须拒绝打开");
+        let db =
+            SessionStore::open(&layout).expect("仅 blobs 值版本头不符时 open 不读 blobs 数据页");
+        let read_err = db
+            .begin_read()
+            .unwrap()
+            .with_blob(&valid_ref.sha256, |_| ())
+            .expect_err("blobs 值版本头不符在 with_blob 时必须报 UnsupportedVersion");
         assert!(matches!(
-            open_err,
+            read_err,
             StoreError::UnsupportedVersion {
                 ref table,
                 found,
@@ -649,12 +686,12 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
         ));
     }
 
-    // 3. blobs 各种损坏均报 Corruption。
-    for case in 0..5 {
+    // 3. blobs 载荷损坏：open 不扫描 blobs 数据页，读取该图片时 with_blob 必须报 Corruption。
+    for case in 0..4 {
         let (_dir, layout) = seed_store();
         let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
         let tx = raw.begin_write().unwrap();
-        {
+        let target_digest = {
             let mut table = tx.open_table(BLOBS).unwrap();
             match case {
                 // 篡改图片字节（保持有效 PNG 魔数与长度，使摘要不符）
@@ -665,14 +702,16 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
                     table
                         .insert(valid_key.as_str(), encoded.as_slice())
                         .unwrap();
+                    valid_ref.sha256
                 }
                 // 值短于 4 字节
                 1 => {
                     table
-                        .insert(valid_key.as_str(), &[0_u8, 0, 10][..])
+                        .insert(valid_key.as_str(), &[0_u8, 0, 12][..])
                         .unwrap();
+                    valid_ref.sha256
                 }
-                // 伪造魔数（同时重算新内容键，使失败原因落在魔数上）
+                // 伪造魔数（同时写入配对的 blob_meta 保持行数一致，使失败原因落在魔数上）
                 2 => {
                     use sha2::Digest;
                     let fake = b"NOT_SUPPORTED_IMAGE_DATA";
@@ -680,9 +719,19 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
                     let fake_key = blob_key(&fake_digest);
                     let encoded = encode_blob(fake);
                     table.insert(fake_key.as_str(), encoded.as_slice()).unwrap();
+                    let encoded_meta = encode(&BlobMeta {
+                        media_type: lattice_conversation::ImageMediaType::Png,
+                        byte_length: fake.len() as u64,
+                    })
+                    .unwrap();
+                    tx.open_table(BLOB_META)
+                        .unwrap()
+                        .insert(fake_key.as_str(), encoded_meta.as_slice())
+                        .unwrap();
+                    fake_digest
                 }
-                // 正文为空（以空切片的真实摘要为键）
-                3 => {
+                // 正文为空（以空切片的真实摘要为键，配对合法 blob_meta 保持行数一致）
+                _ => {
                     use sha2::Digest;
                     let empty_digest: [u8; 32] = sha2::Sha256::digest(b"").into();
                     let empty_key = blob_key(&empty_digest);
@@ -690,23 +739,141 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
                     table
                         .insert(empty_key.as_str(), encoded.as_slice())
                         .unwrap();
-                }
-                // 键不是 64 位小写十六进制
-                _ => {
-                    let encoded = encode_blob(&img);
-                    table.insert("INVALID_KEY", encoded.as_slice()).unwrap();
+                    let encoded_meta = encode(&BlobMeta {
+                        media_type: lattice_conversation::ImageMediaType::Png,
+                        byte_length: 1,
+                    })
+                    .unwrap();
+                    tx.open_table(BLOB_META)
+                        .unwrap()
+                        .insert(empty_key.as_str(), encoded_meta.as_slice())
+                        .unwrap();
+                    empty_digest
                 }
             }
-        }
+        };
         tx.commit().unwrap();
         drop(raw);
-        let err = SessionStore::open(&layout)
-            .err()
-            .unwrap_or_else(|| panic!("case {case} 损坏必须报 Corruption"));
+        let db = SessionStore::open(&layout)
+            .unwrap_or_else(|err| panic!("case {case} open 不应扫描 blobs 数据页：{err:?}"));
+        let err = db
+            .begin_read()
+            .unwrap()
+            .with_blob(&target_digest, |_| ())
+            .expect_err("case {case} 读取损坏 blobs 条目必须报 Corruption");
         assert!(
             matches!(&err, StoreError::Corruption { table, .. } if table == "blobs"),
             "case {case} 期望 blobs Corruption，实际为：{err:?}"
         );
+    }
+
+    // 3b. blob_meta 键格式无效、长度越界、非规范 JSON，或 blobs 与 blob_meta 行数不一致在 open 时立即报 Corruption。
+    for case in 0..5 {
+        let (_dir, layout) = seed_store();
+        let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
+        let tx = raw.begin_write().unwrap();
+        let expected_table = match case {
+            // blob_meta 键不是 64 位小写十六进制
+            0 => {
+                let encoded = encode(&BlobMeta {
+                    media_type: valid_ref.media_type,
+                    byte_length: valid_ref.byte_length,
+                })
+                .unwrap();
+                tx.open_table(BLOB_META)
+                    .unwrap()
+                    .insert("INVALID_KEY", encoded.as_slice())
+                    .unwrap();
+                "blob_meta"
+            }
+            // blob_meta byte_length 为 0
+            1 => {
+                let encoded = encode(&BlobMeta {
+                    media_type: valid_ref.media_type,
+                    byte_length: 0,
+                })
+                .unwrap();
+                tx.open_table(BLOB_META)
+                    .unwrap()
+                    .insert(valid_key.as_str(), encoded.as_slice())
+                    .unwrap();
+                "blob_meta"
+            }
+            // blob_meta 非规范 JSON
+            2 => {
+                let raw_json = format!(
+                    r#"{{"media_type":"png","byte_length":{}}}"#,
+                    valid_ref.byte_length
+                );
+                let mut bytes = VERSION.to_be_bytes().to_vec();
+                bytes.extend_from_slice(raw_json.as_bytes());
+                tx.open_table(BLOB_META)
+                    .unwrap()
+                    .insert(valid_key.as_str(), bytes.as_slice())
+                    .unwrap();
+                "blob_meta"
+            }
+            // 仅从 blobs 删除条目导致行数不一致
+            3 => {
+                tx.open_table(BLOBS)
+                    .unwrap()
+                    .remove(valid_key.as_str())
+                    .unwrap();
+                "blobs"
+            }
+            // 仅从 blob_meta 删除条目导致行数不一致
+            _ => {
+                tx.open_table(BLOB_META)
+                    .unwrap()
+                    .remove(valid_key.as_str())
+                    .unwrap();
+                "blobs"
+            }
+        };
+        tx.commit().unwrap();
+        drop(raw);
+        let err = SessionStore::open(&layout)
+            .err()
+            .unwrap_or_else(|| panic!("blob_meta case {case} 损坏必须报 Corruption"));
+        assert!(
+            matches!(&err, StoreError::Corruption { table, .. } if table == expected_table),
+            "blob_meta case {case} 期望 {expected_table} Corruption，实际为：{err:?}"
+        );
+    }
+
+    // 3c. with_blob 发现 blob_meta 与 blobs 实际字节元数据不一致时报 Corruption（如换掉 blob_meta 为不匹配元信息）。
+    {
+        let (_dir, layout) = seed_store();
+        let other = jpeg_bytes(b"other-jpeg-payload");
+        let other_ref = lattice_conversation::ImageRef::from_bytes(&other).unwrap();
+        let other_key = blob_key(&other_ref.sha256);
+        let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
+        let tx = raw.begin_write().unwrap();
+        tx.open_table(BLOBS)
+            .unwrap()
+            .insert(other_key.as_str(), encode_blob(&other).as_slice())
+            .unwrap();
+        let mismatched_meta = encode(&BlobMeta {
+            media_type: lattice_conversation::ImageMediaType::Png,
+            byte_length: other_ref.byte_length,
+        })
+        .unwrap();
+        tx.open_table(BLOB_META)
+            .unwrap()
+            .insert(other_key.as_str(), mismatched_meta.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        drop(raw);
+        let db = SessionStore::open(&layout).expect("未被引用的条目在 open 时不读 blobs 字节");
+        let err = db
+            .begin_read()
+            .unwrap()
+            .with_blob(&other_ref.sha256, |_| ())
+            .expect_err("blob_meta 与实际载荷不一致时 with_blob 必须报 Corruption");
+        assert!(matches!(
+            err,
+            StoreError::Corruption { table, .. } if table == "blob_meta"
+        ));
     }
 
     // 4. 删去被引用的条目（包含不在当前路径上的 rewind 分支节点）。
@@ -726,6 +893,10 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
         let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
         let tx = raw.begin_write().unwrap();
         tx.open_table(BLOBS)
+            .unwrap()
+            .remove(valid_key.as_str())
+            .unwrap();
+        tx.open_table(BLOB_META)
             .unwrap()
             .remove(valid_key.as_str())
             .unwrap();

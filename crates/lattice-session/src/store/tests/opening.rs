@@ -162,7 +162,7 @@ fn schema_and_legacy_rejection_matrix() {
             assert!(!layout.lattice_root().join("lattice.redb").exists());
         }
     }
-    for case in 0..12 {
+    for case in 0..15 {
         let (_d, layout, db) = store();
         drop(db);
         let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
@@ -194,7 +194,15 @@ fn schema_and_legacy_rejection_matrix() {
             3 => {
                 tx.delete_table(CONFIGS).unwrap();
             }
-            4 | 5 | 7 | 8 | 9 | 10 | 11 => {
+            13 => {
+                tx.delete_table(BLOB_META).unwrap();
+            }
+            14 => {
+                tx.delete_table(BLOB_META).unwrap();
+                tx.open_table(redb::TableDefinition::<u64, &[u8]>::new("blob_meta"))
+                    .unwrap();
+            }
+            4 | 5 | 7 | 8 | 9 | 10 | 11 | 12 => {
                 let mut meta = tx.open_table(META).unwrap();
                 // 固定旧版元信息，独立于当前编码器核对严格打开。
                 let old_version = match case {
@@ -204,7 +212,8 @@ fn schema_and_legacy_rejection_matrix() {
                     8 => 7_u32,
                     9 => 8_u32,
                     10 => 9_u32,
-                    _ => 10_u32,
+                    11 => 10_u32,
+                    _ => 11_u32,
                 };
                 for (key, value) in [
                     ("store_kind", "\"lattice-session\"".to_owned()),
@@ -227,7 +236,7 @@ fn schema_and_legacy_rejection_matrix() {
         let error = SessionStore::open(&layout)
             .err()
             .unwrap_or_else(|| panic!("case {case}"));
-        if matches!(case, 4 | 5 | 7 | 8 | 9 | 10 | 11) {
+        if matches!(case, 4 | 5 | 7 | 8 | 9 | 10 | 11 | 12) {
             let expected = match case {
                 4 => 3,
                 5 => 4,
@@ -235,7 +244,8 @@ fn schema_and_legacy_rejection_matrix() {
                 8 => 7,
                 9 => 8,
                 10 => 9,
-                _ => 10,
+                11 => 10,
+                _ => 11,
             };
             let path = layout.lattice_root().join("lattice.redb");
             assert!(error.to_string().contains(&path.display().to_string()));

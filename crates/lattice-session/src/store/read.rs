@@ -837,14 +837,22 @@ impl SessionRead {
             .turn_input(session, turn)
     }
 
-    /// 借出一张图片的原始字节并调用一次 `consume`；字节只在回调内有效。
+    /// 借出一张图片的原始字节并调用一次 `consume`；读取时核验版本头、魔数、长度、摘要与元数据。
     pub fn with_blob<T>(&self, digest: &[u8; 32], consume: impl FnOnce(&[u8]) -> T) -> Result<T> {
         let key = blob_key(digest);
         let table = self.tx.open_table(BLOBS).map_err(table_error)?;
         let guard = table
             .get(key.as_str())?
             .ok_or_else(|| corrupt("blobs", &key, "引用的图片字节不存在"))?;
-        let bytes = attach_path(&self.path, payload("blobs", &key, guard.value()))?;
+        let (actual_meta, bytes) = decode_verified_blob(&self.path, &key, digest, guard.value())?;
+        let meta_table = self.tx.open_table(BLOB_META).map_err(table_error)?;
+        let meta_guard = meta_table
+            .get(key.as_str())?
+            .ok_or_else(|| corrupt("blob_meta", &key, "缺少对应的图片元数据记录"))?;
+        let stored_meta = attach_path(&self.path, decode_blob_meta(&key, meta_guard.value()))?;
+        if stored_meta != actual_meta {
+            return Err(corrupt("blob_meta", &key, "图片元数据与实际图片载荷不一致"));
+        }
         Ok(consume(bytes))
     }
 
