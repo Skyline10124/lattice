@@ -74,6 +74,7 @@ Turn 没有单独保存的结局，也没有单独的结束节点。它的结局
 | 会话设置 | `SessionId` | 会话的有效 profile、内联保存的系统提示（上限 2 MiB）、可选的模型（`ModelRef`）与可选推理档位（`Effort`），见[会话设置](settings.md) | `configure(New)` 创建会话时写入，之后由 `configure(Existing)` 更新；接受事务与 `rewind` 不修改 |
 | InvocationId 索引 | `InvocationId` | 调用所在的 Step 与片段位置 | 登记调用时写入 |
 | 图片字节（`blobs`） | 64 位小写十六进制 SHA-256 | 4 字节格式版本头加原始图片字节，由 `Input` 与 `ContextOp` 中的 `ImageRef` 引用；相同摘要只存一份 | 写入含图 `Input` / `ContextOp` 或接受含图轮次时按摘要去重只追加写入；`delete_draft` 与 `rewind` 不回收 |
+| 图片元数据（`blob_meta`） | 64 位小写十六进制 SHA-256 | 4 字节格式版本头加 `{ media_type, byte_length }` 规范 JSON，用于打开时零大页 I/O 校验图片引用与写路径去重 | 与 `blobs` 在同一写事务中只追加写入；`delete_draft` 与 `rewind` 不回收 |
 
 一轮的结局、notice、usage 汇总和结束时间都从它的 Step 节点得出，见[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)。配置表与图片字节表以内容摘要为键，键由内容算出，不会与引用它的节点不一致。视图推送（`ConversationEntry`）、对话分页读取与 `session log` 只读取 `nodes` 中的 `ImageRef` 引用，不读取 `blobs` 表；仅在向模型发送请求编码时才经会话库按需借用原始图片字节。TurnId 索引与 InvocationId 索引是派生记录，与节点在同一事务中更新。
 
@@ -99,7 +100,7 @@ Turn 没有单独保存的结局，也没有单独的结束节点。它的结局
 | 执行协调 TurnCoordinator | 推进一次 Turn：请求模型、组织工具调用、把每一步进度写入会话库，最后关闭 Step 与 Turn |
 | 模型驱动 ModelStepDriver / LLM | 接收对话和本次配置，请求模型，将响应交回 TurnCoordinator |
 | 工具执行 ToolExecutor | 接收已登记的工具调用，执行后向 TurnCoordinator 返回执行结局与载荷 |
-| 会话库 `lattice-session` | 保存 Session 记录、会话树、会话设置、配置表、图片字节表 `blobs`、TurnId 索引与 InvocationId 索引；每次推进是一个事务 |
+| 会话库 `lattice-session` | 保存 Session 记录、会话树、会话设置、配置表、图片字节表 `blobs`、图片元数据表 `blob_meta`、TurnId 索引与 InvocationId 索引；每次推进是一个事务 |
 
 前端负责用户交互，LocalClient 负责操作交付与连接，后台负责任务生命周期与视图，TurnCoordinator 负责持久执行流程，会话库负责事实的保存与一致性。[实现模块与公开操作](operations.md#实现模块与公开操作)进一步说明各 crate 和操作接口。
 

@@ -28,7 +28,7 @@ fn structured_result_wire() {
 }
 
 #[test]
-fn domain_types_v12_wire() {
+fn domain_types_v13_wire() {
     let settings_wire = json!({
         "profile": {
             "agent_name": "coder",
@@ -110,6 +110,48 @@ fn domain_types_v12_wire() {
     let encoded_step0 = encode(&step0).unwrap();
     assert_eq!(&encoded_step0[..4], &VERSION.to_be_bytes());
     assert!(decode::<Node>("nodes", "n2", &encoded_step0).unwrap() == step0);
+
+    // v13 `blob_meta` 规范 JSON、未知字段与字节长度边界核验。
+    let blob_meta = BlobMeta {
+        media_type: lattice_conversation::ImageMediaType::Png,
+        byte_length: 128,
+    };
+    let encoded_meta = encode(&blob_meta).unwrap();
+    assert_eq!(&encoded_meta[..4], &VERSION.to_be_bytes());
+    assert_eq!(
+        decode_blob_meta(&"a".repeat(64), &encoded_meta).unwrap(),
+        blob_meta
+    );
+    let noncanonical = [
+        VERSION.to_be_bytes().as_slice(),
+        br#"{"media_type":"png","byte_length":128}"#,
+    ]
+    .concat();
+    assert!(matches!(
+        decode_blob_meta(&"a".repeat(64), &noncanonical),
+        Err(StoreError::Corruption { table, .. }) if table == "blob_meta"
+    ));
+    for bad_len in [0_u64, lattice_conversation::MAX_IMAGE_BYTES as u64 + 1] {
+        let bad = encode(&BlobMeta {
+            media_type: lattice_conversation::ImageMediaType::Png,
+            byte_length: bad_len,
+        })
+        .unwrap();
+        assert!(matches!(
+            decode_blob_meta(&"a".repeat(64), &bad),
+            Err(StoreError::Corruption { table, .. }) if table == "blob_meta"
+        ));
+    }
+    let unknown_field = encode(&json!({
+        "byte_length": 128,
+        "media_type": "png",
+        "extra": true
+    }))
+    .unwrap();
+    assert!(matches!(
+        decode_blob_meta(&"a".repeat(64), &unknown_field),
+        Err(StoreError::Corruption { table, .. }) if table == "blob_meta"
+    ));
 }
 
 #[test]
@@ -181,7 +223,7 @@ fn keys_versions_and_encoding() {
         let meta = read.tx.open_table(META).unwrap();
         assert_eq!(
             meta.get("store_format_version").unwrap().unwrap().value(),
-            b"\x00\x00\x00\x0c12"
+            b"\x00\x00\x00\x0d13"
         );
     }
     let (_lock, _calls) = running(&db, sid(1), tid(1), 1, 1);

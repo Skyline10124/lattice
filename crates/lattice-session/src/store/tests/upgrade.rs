@@ -131,7 +131,9 @@ fn rewrite_meta(layout: &StateLayout, version: u32) {
 }
 
 use super::super::migrations::{JsonStoreSnapshot, VersionStep, VersionTransition};
-use super::super::upgrade::{query_store_format_with_registry, upgrade_store_with_registry};
+use super::super::upgrade::{
+    MigrationContext, query_store_format_with_registry, upgrade_store_with_registry,
+};
 use redb::ReadableDatabase;
 use std::collections::BTreeMap;
 
@@ -159,29 +161,43 @@ fn each_json(snapshot: &mut JsonStoreSnapshot, mut edit: impl FnMut(&mut Value))
         .chain(snapshot.configs.values_mut())
         .chain(snapshot.turn_index.values_mut())
         .chain(snapshot.invocation_index.values_mut())
+        .chain(snapshot.blob_meta.values_mut())
     {
         edit(value);
     }
 }
 
-fn first_step(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+fn first_step(
+    snapshot: &mut JsonStoreSnapshot,
+    _: &MigrationContext<'_>,
+) -> std::result::Result<(), String> {
     each_json(snapshot, |value| {
         *value = json!({"stage": value["legacy"].take()})
     });
     Ok(())
 }
 
-fn last_step(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+fn last_step(
+    snapshot: &mut JsonStoreSnapshot,
+    ctx: &MigrationContext<'_>,
+) -> std::result::Result<(), String> {
     each_json(snapshot, |value| *value = value["stage"].take());
+    snapshot.blob_meta = ctx.scan_blobs_meta()?;
     Ok(())
 }
 
-fn fail_step(_: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+fn fail_step(
+    _: &mut JsonStoreSnapshot,
+    _: &MigrationContext<'_>,
+) -> std::result::Result<(), String> {
     Err("测试第二步转换失败".into())
 }
 
-fn invalid_step(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
-    last_step(snapshot)?;
+fn invalid_step(
+    snapshot: &mut JsonStoreSnapshot,
+    ctx: &MigrationContext<'_>,
+) -> std::result::Result<(), String> {
+    last_step(snapshot, ctx)?;
     snapshot.turn_index.clear();
     Ok(())
 }
@@ -262,6 +278,11 @@ fn downgrade(layout: &StateLayout) {
     }
     rewrite!(NODES, as_slice, true);
     rewrite!(BLOBS, as_str, false);
+    if OLD < 13 {
+        tx.delete_table(BLOB_META).unwrap();
+    } else {
+        rewrite!(BLOB_META, as_str, true);
+    }
     {
         let mut meta = tx.open_table(META).unwrap();
         for (key, value) in [
@@ -291,6 +312,7 @@ pub(super) fn raw_records(path: &std::path::Path) -> BTreeMap<String, RawTable> 
         TURN_INDEX,
         INDEX,
         BLOBS,
+        BLOB_META,
     ] {
         if let Ok(table) = tx.open_table(def) {
             out.insert(
@@ -699,6 +721,7 @@ fn v11_migration_only_adds_legacy_completed_reason() {
         configs: untouched.clone(),
         turn_index: untouched.clone(),
         invocation_index: untouched.clone(),
+        blob_meta: untouched.clone(),
     };
     let step = super::super::migrations::REGISTRY
         .iter()
@@ -707,7 +730,12 @@ fn v11_migration_only_adds_legacy_completed_reason() {
     let VersionTransition::Migrate(migrate) = step.transition else {
         panic!("必须保留旧会话");
     };
-    migrate(&mut snapshot).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = redb::Database::create(dir.path().join("dummy.redb")).unwrap();
+    let tx = db.begin_write().unwrap();
+    let ctx = super::super::upgrade::MigrationContext::for_test(&tx, 11);
+    migrate(&mut snapshot, &ctx).unwrap();
+    drop(tx);
     assert_eq!(snapshot.nodes, expected);
     for table in [
         snapshot.sessions,
@@ -715,6 +743,7 @@ fn v11_migration_only_adds_legacy_completed_reason() {
         snapshot.configs,
         snapshot.turn_index,
         snapshot.invocation_index,
+        snapshot.blob_meta,
     ] {
         assert_eq!(table, untouched);
     }
@@ -792,5 +821,91 @@ fn v11_migration_reports_malformed_nodes_at_transform_stage() {
         assert_eq!(failed_version, 12);
         assert_eq!(detail, expected_detail);
         assert_eq!(raw_records(&path), before, "转换失败保持旧记录原样");
+    }
+}
+
+#[test]
+fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
+    let fixtures_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-format");
+
+    // 1. 真实 v11（11 -> 12 -> 13）与 v12（12 -> 13）夹具经生产 REGISTRY 升至 v13，
+    //    生成匹配的 blob_meta 且所有图片读时核验通过。
+    for from_version in [11_u32, 12_u32] {
+        let fixture = fixtures_dir.join(format!("v{from_version}.redb"));
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(&fixture, &path).unwrap();
+
+        assert_eq!(
+            query_store_format(&layout).unwrap(),
+            StoreFormatStatus::UpgradeAvailable(UpgradePlan {
+                from_version,
+                to_version: 13,
+                backup_path: backup(&layout, from_version),
+                old_backups: vec![],
+            })
+        );
+        let UpgradeOutcome::Upgraded(report) = upgrade_store(&layout).unwrap() else {
+            panic!("v{from_version} 夹具应经生产转换链成功升至 v13");
+        };
+        assert_eq!((report.from_version, report.to_version), (from_version, 13));
+        let upgraded_raw = raw_records(&path);
+        assert_eq!(
+            upgraded_raw["blob_meta"].len(),
+            upgraded_raw["blobs"].len(),
+            "v{from_version} 升级后 blob_meta 条目数必须与 blobs 一致"
+        );
+        let db = SessionStore::open(&layout).expect("升级后的 v13 库必须通过严格打开");
+        let projection = upgrade_gate::project_store(&db);
+        assert_eq!(projection.blobs.len(), 2);
+    }
+
+    // 2. v11 / v12 库中的 blobs 载荷被篡改时，升级在 12 -> 13 Transform 阶段失败，事务回滚且原库记录不变。
+    for from_version in [11_u32, 12_u32] {
+        let fixture = fixtures_dir.join(format!("v{from_version}.redb"));
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(&fixture, &path).unwrap();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut blobs = tx.open_table(BLOBS).unwrap();
+                let (key, mut bytes) = {
+                    let (k, v) = blobs.first().unwrap().unwrap();
+                    (k.value().to_owned(), v.value().to_vec())
+                };
+                *bytes.last_mut().unwrap() ^= 0xFF;
+                blobs.insert(key.as_str(), bytes.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let before = raw_records(&path);
+        let err =
+            upgrade_store(&layout).expect_err("损坏的旧版 blobs 在 12 -> 13 升级转换时必须被拒绝");
+        assert!(
+            matches!(
+                err,
+                UpgradeError::BeforeCommit {
+                    from_version: actual_from,
+                    to_version: 13,
+                    failed_version: 13,
+                    stage: UpgradeFailureStage::Transform,
+                    backup_path: Some(_),
+                    ..
+                } if actual_from == from_version
+            ),
+            "预期在 Transform(13) 阶段拒绝损坏的 v{from_version} 图片，实际为：{err:?}"
+        );
+        assert_eq!(
+            raw_records(&path),
+            before,
+            "v{from_version} -> v13 升级失败后原库记录不得改变"
+        );
     }
 }

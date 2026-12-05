@@ -376,7 +376,7 @@ impl SessionStore {
             resolve_path_in_tx(tx, &path, s, parent)?;
             let node_id = r.next_node(s)?;
             let (context_input, blobs) = req.input.into_context_input(req.channel);
-            write_blobs(tx, &blobs)?;
+            write_blobs(tx, &path, &blobs)?;
             r.nodes.insert(
                 (s, node_id),
                 Node::Input {
@@ -444,7 +444,9 @@ impl SessionStore {
             check_binding(session, &req.project_path)?;
             check_position(session, req.expected_position)?;
             if !referenced_images.is_empty() {
-                let blobs_table = tx.open_table(codec::BLOBS).map_err(codec::table_error)?;
+                let meta_table = tx
+                    .open_table(codec::BLOB_META)
+                    .map_err(codec::table_error)?;
                 for image in &referenced_images {
                     if let Some(meta) = req_blob_meta.get(&image.sha256) {
                         if meta.media_type != image.media_type
@@ -457,19 +459,13 @@ impl SessionStore {
                         }
                     } else {
                         let key = codec::blob_key(&image.sha256);
-                        let guard = blobs_table.get(key.as_str())?.ok_or_else(|| {
+                        let guard = meta_table.get(key.as_str())?.ok_or_else(|| {
                             invalid("blobs", "ReplaceInput 引用的图片在会话库与请求中均不存在")
                         })?;
-                        let raw = codec::attach_path(
+                        let stored = codec::attach_path(
                             &path,
-                            codec::payload("blobs", &key, guard.value()),
+                            codec::decode_blob_meta(&key, guard.value()),
                         )?;
-                        let stored = ImageRef::from_bytes(raw).map_err(|err| {
-                            corrupt("blobs", &key, &format!("图片载荷无效：{err}"))
-                        })?;
-                        if stored.sha256 != image.sha256 {
-                            return Err(corrupt("blobs", &key, "图片摘要与键不匹配"));
-                        }
                         if stored.media_type != image.media_type
                             || stored.byte_length != image.byte_length
                         {
@@ -484,7 +480,7 @@ impl SessionStore {
             let parent = session.current;
             let effective = resolve_path_in_tx(tx, &path, s, parent)?;
             effective.validate_op(&req.op)?;
-            write_blobs(tx, &req.blobs)?;
+            write_blobs(tx, &path, &req.blobs)?;
             let node_id = r.next_node(s)?;
             r.nodes.insert(
                 (s, node_id),
@@ -709,7 +705,7 @@ impl SessionStore {
                 next_id = next_sequence(next_id.0, "node").map(NodeId)?;
             }
             let step_node = next_id;
-            write_blobs(tx, &all_blobs)?;
+            write_blobs(tx, &path, &all_blobs)?;
             r.configs.entry(config_digest).or_insert(stored);
             r.nodes.insert(
                 (s, step_node),
@@ -1306,16 +1302,48 @@ fn check_position(session: &SessionRecord, expected: Option<NodeId>) -> Result<(
     Ok(())
 }
 
-fn write_blobs(tx: &redb::WriteTransaction, blobs: &BTreeMap<[u8; 32], Vec<u8>>) -> Result<()> {
+fn write_blobs(
+    tx: &redb::WriteTransaction,
+    path: &std::path::Path,
+    blobs: &BTreeMap<[u8; 32], Vec<u8>>,
+) -> Result<()> {
     if blobs.is_empty() {
         return Ok(());
     }
-    let mut table = tx.open_table(codec::BLOBS).map_err(codec::table_error)?;
+    let mut meta_table = tx
+        .open_table(codec::BLOB_META)
+        .map_err(codec::table_error)?;
+    let mut blobs_table = tx.open_table(codec::BLOBS).map_err(codec::table_error)?;
     for (digest, bytes) in blobs {
+        let image = ImageRef::from_bytes(bytes)
+            .map_err(|err| invalid("blobs", &format!("图片载荷无效：{err}")))?;
+        if &image.sha256 != digest {
+            return Err(invalid("blobs", "图片摘要与键不匹配"));
+        }
+        let meta = codec::BlobMeta {
+            media_type: image.media_type,
+            byte_length: image.byte_length,
+        };
         let key = codec::blob_key(digest);
-        if table.get(key.as_str())?.is_none() {
-            let encoded = codec::encode_blob(bytes);
-            table.insert(key.as_str(), encoded.as_slice())?;
+        if let Some(existing) = meta_table.get(key.as_str())? {
+            let stored = codec::attach_path(path, codec::decode_blob_meta(&key, existing.value()))?;
+            if stored != meta {
+                return Err(corrupt("blob_meta", &key, "已存图片元数据与内容摘要不一致"));
+            }
+            continue;
+        }
+        let encoded_meta = codec::encode(&meta)?;
+        meta_table.insert(key.as_str(), encoded_meta.as_slice())?;
+        let encoded_blob = codec::encode_blob(bytes);
+        if blobs_table
+            .insert(key.as_str(), encoded_blob.as_slice())?
+            .is_some()
+        {
+            return Err(corrupt(
+                "blobs",
+                &key,
+                "blobs 存在缺少 blob_meta 的孤立条目",
+            ));
         }
     }
     Ok(())
