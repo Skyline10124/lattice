@@ -24,7 +24,7 @@ status: proposed
 
 1. 生产没有工具。`lancet-node` 已能在 bubblewrap 沙箱中执行，LATTICE 还没有接回它的路径。
 2. `act` 在节点内，一个脚本只能编排这一个节点的操作。LATTICE 只拿到整次 `act` 的结局与汇总的 effect，不知道每次子调用做了什么、改了什么；而维护者要的正是逐次的 effect，它是“这一次 agent 对 node 的操作 ctx”。
-3. MCP 服务器与 Agent Skills 是工具与技能的通行格式，需要接入。MCP 没有零重放、回执与五种结局；它的常见用法是每个客户端连接各起一个服务器进程，进程与内存随连接累积。
+3. Agent Skills 是技能（写给 agent 的操作规程）的通行格式，需要接入。
 4. 槽位的结局规则是在 ReAct 范式下定的：一个槽位是一次不可分的调用。`act` 被取消或超时时，已结算的子调用的 effect 是确定的，按现有规则却只能写成 `Indeterminate(Cancelled)`，或者不写终态。
 
 ### 约束
@@ -42,15 +42,15 @@ status: proposed
 
 ### 维护者已确定的事项
 
-- 2026-12-03：把 lancet-protocol 移入本仓库，演进为兼容 MCP 与 Agent Skills 的超集协议，称上下文交换协议（context exchange protocol，下称 CXP）。
+- 2026-12-03：把 lancet-protocol 移入本仓库，演进为接入 Agent Skills 的上下文交换协议（context exchange protocol，下称 CXP）。
 - 2026-12-03：CXP 不以 MCP 为主体（“为什么要用 mcp 作为主体”）。只有 LATTICE 消费上下文；effect 是“这一次 agent 对 node 的操作 ctx”，所以 `act` 的子调用要能逐次成为会话事实。
-- 2026-12-03：MCP 经 lancet 仓库中的独立适配节点接入，不塞进 `lancet-node`。
 - 2026-12-04：CXP 节点跟随工作区，不跟随 agent profile（“nodes 是类似工作区的东西，不是跟着 profile 走的”）。
 - 2026-12-04：槽位的结局规则只保留一套（“两份规则了，当初 lattice 定结局规则是在 ReAct 范式下定的”）；会话库不另设“步”，子调用没有自己的 InvocationId。
 - 2026-12-04：`lattice-act` 的内存上限做在进程自己的分配器上，不用 rlimit，也不用 cgroup。
 - 2026-12-04：暂不合并两个仓库（“暂时不动”）。
+- 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。能力按 CXP 自己的计划列出，尚未覆盖的几项是后续的发展方向（第 10 节）。
 
-决策各节的方向在 2026-12-03 至 12-04 的逐题问答中经维护者确认；上限数值、投影形状等细节由本 ADR 补充。
+决策各节的方向在 2026-12-03 至 12-06 的逐题问答中经维护者确认；上限数值、投影形状等细节由本 ADR 补充。
 
 ### 外部事实
 
@@ -58,10 +58,6 @@ status: proposed
 
 | 事实 | 出处 |
 | --- | --- |
-| MCP 2026-07-28 没有协议层会话，每个请求在 `_meta` 中携带协议版本与客户端能力 | <https://modelcontextprotocol.io/specification/2026-07-28/changelog> |
-| `tools/list` 的集合可以随时间变化，但不得随连接变化；`tools/call` 的结果有 `content` 块列表、可选的 `structuredContent` 与 `isError`；工具执行错误以 `isError: true` 报告，协议错误以 JSON-RPC 错误返回；服务器可以回 `InputRequiredResult` 要求补充输入 | <https://modelcontextprotocol.io/specification/2026-07-28/server/tools> |
-| stdio：每行一条 JSON-RPC 消息；关闭顺序为关闭 stdin、等待退出、超时后从 `SIGTERM` 升级到 `SIGKILL` | <https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio> |
-| 技能扩展 `io.modelcontextprotocol/skills`（SEP-2640）：宿主未经逐技能的用户批准，不在本地执行技能中的代码 | <https://modelcontextprotocol.io/seps/2640-skills-extension> |
 | Agent Skills：技能是含 `SKILL.md` 的目录，frontmatter 必填 `name`（至多 64 个字符，小写字母、数字与连字符，与目录同名）与 `description`（至多 1024 个字符）；按“名字与描述、正文、附属文件”三层渐进加载；客户端扫描用户级目录与项目内的 `.agents/skills/`，项目内的技能可能不可信 | <https://agentskills.io/specification>、<https://agentskills.io/client-implementation/adding-skills-support> |
 | `starlark` 0.14.2 的堆用 `bumpalo` 分配，`bumpalo` 的块经全局分配器取得；`starlark` 自带的堆上限与取消检查只是尽力而为 | `starlark` 0.14.2 `src/values/layout/heap/arena.rs`、`bumpalo` 3.20 的 `new_chunk`；[lancet `act` 合同的解释器一节](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/act.md#解释器) |
 | 原生进程运行 Starlark 脚本约 6 ms，预编译的 WASM 组件约 12 ms，均含进程启动 | [lancet ADR 0002 已核实的事实](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md#已核实的事实) |
@@ -77,7 +73,7 @@ status: proposed
 | 操作 | CXP 节点声明的一个方法，接收者是该节点授予的一种句柄 |
 | 子调用 | `act` 脚本经句柄方法发出的一次操作调用，即一次 CXP `execute` |
 
-- CXP 以 lancet-protocol v1 的模型为核心：`node_id`、`catalog_digest`、按调用身份的严格零重放、围栏、五种结局（Succeeded、Failed、Cancelled、Deadline、Indeterminate）、回执，以及 `settle_grace_ms` 内结算与对账，语义不变。MCP 服务器与技能经 CXP 节点接入（第 9、10 节），不进入协议核心。
+- CXP 以 lancet-protocol v1 的模型为核心：`node_id`、`catalog_digest`、按调用身份的严格零重放、围栏、五种结局（Succeeded、Failed、Cancelled、Deadline、Indeterminate）、回执，以及 `settle_grace_ms` 内结算与对账，语义不变。技能经 CXP 节点接入（第 9 节），不进入协议核心。
 - 传输与帧沿用 v1：Unix 域套接字；4 字节大端长度前缀，后接 UTF-8 JSON，单帧负载至多 8 MiB；请求带 `request_id` 多路复用。
 - LATTICE 后台是唯一的 CXP 客户端。CXP 节点由用户的 systemd 用户服务托管，后台只连接，不启动。
 
@@ -89,7 +85,6 @@ v2 相对 lancet-protocol v1 的变化：
 | `describe` | `tools`（带 `input_schema`）与环境简述 | 操作声明、记录类型、环境简述（目录句柄带真实路径）、节点私有路径与技能索引 |
 | 调用身份 | 槽位的 `invocation_id` | `call_id = { invocation_id, ordinal }`：`act` 槽位的 InvocationId 加子调用序号 |
 | `execute` | `tool` 与 `arguments` | `receiver`（句柄名）、`method` 与 `arguments` |
-| 操作 | 五个 | 增加 `release`：一次 `act` 已结束 |
 | 回执 | 带 `steps: [{tool, outcome}]` | 去掉 `steps`：一次 `execute` 就是一次操作 |
 | `MAX_OUTPUT_LIMIT` | 8,372,092 字节 | 按 v2 成功回复的包装重新计算：帧上限减去回执摘要上限（16 KiB）与固定包装 |
 
@@ -100,7 +95,6 @@ Request（tag = "type"）:
   | execute  { call_id, catalog_digest, receiver, method, arguments, remaining_ms, output_limit, labels }
   | cancel   { call_id }
   | receipt  { call_id }
-  | release  { invocation_id }                    # 这次 act 已结束；幂等
 
 Response（tag = "type"）:
     hello_ok          { version, node_id, display_name, capabilities: { settle_grace_ms, receipt_retention_ms } }
@@ -109,22 +103,20 @@ Response（tag = "type"）:
   | execute_result    { outcome }                 # ExecuteOutcome 同 v1，回执摘要去掉 steps
   | rejected          { code, message }
   | cancel_ok
-  | release_ok
   | receipt_result    { lookup }                  # ReceiptLookup 同 v1
 
 CallId     = { invocation_id: UUID 字符串, ordinal: u32 }
 Handle     = v1 的字段，另有 path?: 目录句柄的真实路径
 OpDecl     = { receiver: 句柄种类, method, docs, params: [{ name, ty }], returns, effects }   # effects：可能产生的 effect 种类
 RecordDecl = { name, docs, fields: [{ name, ty, docs }] }
-Ty         = bool | string | int | float | json | option<Ty> | list<Ty> | record<名字> | handle<种类集合>
+Ty         = bool | string | int | float | option<Ty> | list<Ty> | record<名字> | handle<种类集合>
 returns    = unit | Ty | result<Ty?>              # result 的错误一律以 ToolError 交回
 SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄根的路径
 ```
 
-- 类型集合沿用 lancet 的封闭类型，另加任意 JSON 值类型 `json`；句柄种类是节点自定的字符串。JSON Schema 只作为数据出现（第 10 节）。
+- 类型集合沿用 lancet 的封闭类型；句柄种类是节点自定的字符串。
 - `catalog_digest` 覆盖操作声明、记录类型、环境简述与当前授权，不覆盖技能索引与私有路径。
 - 受理检查、调用记录账本、围栏、回执保留与对账的规则同 v1，以 `call_id` 为键。
-- `release`：节点可以释放为这次 `act` 保留的资源，例如这次 `act` 启动的 MCP 服务器；没有这类资源的节点直接回 `release_ok`。到达这次 `act` 的 deadline（它的子调用的 `remaining_ms` 所指的时刻）时，节点自行释放。
 - `labels` 为 `{ session, turn }`，对节点不透明。
 - 精确形状由 CXP 合同与 `lattice-cxp` 的线上形状快照规定（第 12 节）。
 
@@ -142,16 +134,16 @@ CXP 节点与工作区映射只在 `~/.lattice/nodes.toml` 中定义：
 [nodes.lancet]
 socket = "/home/dev/.local/state/lancet-node/node.sock"
 
-[nodes.gh]
-socket = "/home/dev/.local/state/lancet-mcp/node.sock"
+[nodes.notes]
+socket = "/home/dev/.local/state/lancet-notes/node.sock"
 
 [[workspace]]
 path = "/home/dev/src/lattice"
-nodes = ["lancet", "gh"]
+nodes = ["lancet", "notes"]
 
 [[workspace]]
 path = "/home/dev"
-nodes = ["gh"]
+nodes = ["notes"]
 ```
 
 - 节点名由 1–32 个小写字母、数字或下划线组成，以字母开头；不得是 Starlark 关键字，也不得与 `act` 全局环境中的内置名称重名。节点名就是挂载名。
@@ -159,7 +151,7 @@ nodes = ["gh"]
 - 一轮的挂载列表：在 `path` 等于会话的 Local Workspace 根、或按路径分量是它祖先的条目中，取最长的一个。没有匹配或文件不存在时，这一轮没有挂载，目录为空，与今天的 `NoTools` 相同。
 - agent profile 不选择 CXP 节点，换 agent 不改变挂载。
 - 文件的属主与权限按全局 agents 目录的规则检查（[配置来源与后台启动](../architecture/session/acceptance.md#配置来源与后台启动)）。后台不缓存它，每次开轮按当前内容解析，与 `providers.toml` 相同；解析或校验失败时，提交按配置错误拒绝。
-- 项目目录不提供 CXP 节点：不读取项目内的节点定义或 MCP 配置。
+- 项目目录不提供 CXP 节点：不读取项目内的节点定义。
 - IM 发起的轮次以 `im/config.toml` 中 `[telegram]` 的 `workspace` 为工作区，按同一规则得到挂载，不按发送者区分；发送者已由白名单限定。
 
 ### 3. 开轮：连接、核对与冻结
@@ -253,7 +245,6 @@ sequenceDiagram
         E->>A: result 或 error
     end
     A->>E: done
-    E->>N: release
     E-->>C: ToolOutcome
     C->>C: 写入槽位 Terminal
 ```
@@ -292,7 +283,6 @@ match receipt(call_id):
                         → Indeterminate，act 随之为 Indeterminate
 ```
 
-- `act` 结束后，无论结局，执行器对它调用过的每个挂载发 `release`，不等待回复，也不影响结局。
 - 后台在 `act` 中途退出时，已提交的记录照常可读；`Dispatched` 而未 `Settled` 的子调用读作结果未知，槽位按现有规则读作 `Indeterminate(NoResult)`。不事后补查（第 14 节）。
 
 ### 6. 槽位结局：一套规则
@@ -372,20 +362,26 @@ E = 按序号列出 effect 非空或未知的子调用:
 - LATTICE 不记录技能是否被“激活”：读到的正文是普通的 `act` 结果，ContextOp 照常适用。
 - 技能可能来自项目目录；说明中的来源标注让模型知道它的出处。
 
-### 10. MCP 服务器
+### 10. 能力
 
-MCP 服务器经 lancet 仓库中的 MCP 适配节点接入。它是一个 CXP 节点，只有它说 MCP；LATTICE 不实现 MCP 客户端。
+CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 
-每个配置的 MCP 服务器是一个句柄，只有两个方法：
+| 能力 | 提供方式 |
+| --- | --- |
+| 调用节点的操作 | 模型在 `act` 脚本中经 `<挂载>.<句柄>.<方法>` 调用；签名有类型，求值前做静态检查（第 4 节） |
+| 一次编排多个节点 | 一次 `act` 可以调用多个挂载上的操作；挂载跟随工作区（第 2、3 节） |
+| 逐次的 effect | 子调用先记录再分发，effect 由记录派生，进入会话事实与模型上下文（第 5、7 节） |
+| 取消、截止与对账 | 每种结局都写入槽位终态；断连后经回执对账，不重放（第 5、6 节） |
+| 技能 | 节点上的文件，三层渐进披露（第 9 节） |
+| 文件与进程 | `lancet-node` 的 `fs.*` 与 `proc.*`：直接读写授权的目录，进程在每次调用新建的沙箱中运行（[lancet ADR 0003](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0003-direct-workspace-and-per-call-sandbox.md)） |
+| 网络 | `lancet-node` 的 `http.fetch`，以及执行环境经代理出网：按域名白名单放行，每次外发记入回执（[lancet #9](https://github.com/Skyline10124/lancet/issues/9)） |
 
-| 方法 | 返回 | effect |
-| --- | --- | --- |
-| `tools()` | 服务器的工具列表，每个工具的 `inputSchema` 原样作为 `json` | 无 |
-| `call(name: string, arguments: json)` | `structuredContent`；没有时为 text 内容块按序拼接的文本 | 一条 `Emit`，`residue` 为 `External` |
+后续的发展方向，不在本 ADR 中设计：
 
-- 参数由服务器校验；`isError: true` 时子调用为 Failed，脚本在调用处中止。
-- 服务器进程按 `act` 存活：在一次 `act` 中首次用到时启动，收到这次 `act` 的 `release` 或到达它的 deadline 时停止；不在 `act` 之间常驻，也不被多个会话共用。
-- 适配节点的配置、沙箱与工具列表的核对由 lancet ADR 0004 决定。
+- 远程服务的凭据：节点保存凭据，在请求时附上，工具与模型都看不到。
+- 跨 `act` 的状态，例如一直开着的浏览器：需要状态的作用域与结束信号，并与 [lancet ADR 0002 否决的持久执行环境](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md#否决的方案)一起权衡。
+- 第三方工具的安装：节点加载第三方构建的 API 工具。
+- 非 HTTP 出网，例如直连数据库的 TCP 连接。
 
 ### 11. 接回清单
 
@@ -404,11 +400,11 @@ MCP 服务器经 lancet 仓库中的 MCP 适配节点接入。它是一个 CXP �
 
 | crate | 内容 | 依赖 |
 | --- | --- | --- |
-| `lattice-cxp`（新） | CXP v2 的线格式：帧编解码，六个操作的消息，结局、回执与回执摘要的构造和截断，操作声明与类型，技能索引条目，`catalog_digest`，形状校验与上限常量，`CXP_VERSION`。另含 `act` 管道的消息类型，它们不属于 CXP，不计入版本 | 只依赖 `serde`、`serde_json` 与 `sha2`，不依赖其他 lattice crate |
+| `lattice-cxp`（新） | CXP v2 的线格式：帧编解码，五个操作的消息，结局、回执与回执摘要的构造和截断，操作声明与类型，技能索引条目，`catalog_digest`，形状校验与上限常量，`CXP_VERSION`。另含 `act` 管道的消息类型，它们不属于 CXP，不计入版本 | 只依赖 `serde`、`serde_json` 与 `sha2`，不依赖其他 lattice crate |
 | `lattice-act`（新，二进制） | Starlark 解释器与全局环境、静态检查、说明渲染、管道读写、计数分配器与 seccomp 白名单 | `lattice-cxp`、`starlark` 与 `regex` |
 | `lattice-server` | CXP 执行器，取代 `NoTools` 成为生产执行器：`nodes.toml`、开轮、连接与对账、子调用分发、启动 `lattice-act` 与结局 | 增加 `lattice-cxp` |
 | `lattice-session` | 槽位的两种新结局与子调用记录，格式升版与转换 | 不变 |
-| lancet | `lancet-node` 改用 `lattice-cxp`；MCP 适配节点（lancet ADR 0004） | 以 git 依赖固定到 lattice 的某个提交 |
+| lancet | `lancet-node` 改用 `lattice-cxp`（lancet ADR 0004） | 以 git 依赖固定到 lattice 的某个提交 |
 
 门禁：
 
@@ -423,13 +419,10 @@ MCP 服务器经 lancet 仓库中的 MCP 适配节点接入。它是一个 CXP �
 | 1 | lattice | `lattice-cxp`：v2 类型、帧、摘要、形状快照与边界门禁；不改行为 | 单元测试：帧上限、形状校验（含技能索引上限）、摘要稳定、回执摘要截断、`MAX_OUTPUT_LIMIT` 的成功回复装得进一帧；`cargo xtask crate-boundary` |
 | 2 | lattice | 逐步合入，每一步在没有 `nodes.toml` 时都不改变行为：会话库升版、投影与 TUI；`lattice-act`；CXP 执行器与 `nodes.toml` | 测试假工具覆盖新结局与升版转换；`lattice-act` 在过滤器下运行真实脚本，覆盖内存超限的退出码与 `SIGKILL`；system harness 用本仓库测试专用的假 CXP v2 节点，覆盖开轮拒绝（版本、重叠、技能索引超限）、子调用记录、取消、deadline、断连对账与崩溃后的读出 |
 | 3 | lancet | v2 节点（lancet ADR 0004）。与 LATTICE 端到端通过后合入；此前 lancet `main` 保持 v1 | 真实 `lancet-node` 与 LATTICE 的端到端 `act` |
-| 4 | lancet | MCP 适配节点 | 由 lancet 的合同规定 |
 
 ### 14. 范围之外
 
 - 后台崩溃或停机超时后补查未结算的子调用：`call_id` 与围栏已能支持事后查询，需要时另立 ADR。
-- MCP 服务器在两次 `act` 之间冻结保留：等确有有状态的服务器需要时再定。
-- MCP 提供的技能（SEP-2640）：它要求逐技能的用户批准，审批尚未设计。远程 MCP 服务器与 OAuth。
 - 审批、`seam` 的运行时拦截与跨 CXP 节点的污点追踪。
 - 逐项记录 `proc.run` 子进程对可写目录的写入（lancet 的已知缺口）。
 - 按槽位推送视图：先整条推，测出问题再优化。
@@ -456,6 +449,7 @@ MCP 服务器经 lancet 仓库中的 MCP 适配节点接入。它是一个 CXP �
 | 方案 | 否决理由 |
 | --- | --- |
 | 以 MCP 为线协议与主体，把零重放、回执与结局做成 MCP 扩展 | 不声明扩展的服务器拿不到这些保证，MCP 的每次修订都会波及核心；维护者否决（“为什么要用 mcp 作为主体”） |
+| 兼容 MCP，或由 lancet 的适配节点接入 MCP 服务器 | 维护者决定不兼容、不适配（2026-12-06）。服务器对 CXP 是黑箱：effect 只能按整次调用记录，取消后结局不确定，凭据留在第三方进程里，每次 `act` 还要启动服务器进程 |
 | 协议留在 lancet 仓库，LATTICE 依赖它 | LATTICE 是唯一的客户端，执行器、结局与会话库都依据协议；协议由使用方持有，节点实现跟随 |
 | `act` 留在 CXP 节点内（lancet v1） | 一个脚本只能编排一个节点；LATTICE 拿不到逐次的子调用与 effect |
 | `act` 在后台进程内运行（#309 的前提） | `starlark` 进入后台的依赖闭包；解释器失控会拖垮后台，取消无法强制打断，内存没有硬上限 |
@@ -463,8 +457,6 @@ MCP 服务器经 lancet 仓库中的 MCP 适配节点接入。它是一个 CXP �
 | agent profile 选择 CXP 节点 | CXP 节点像工作区一样属于项目，不跟随 profile；换 agent 会改变挂载 |
 | 会话库保存协议原文 | 每次协议变化都要登记原文到原文的转换并永久保留夹具，或让读取方解析每个历史版本 |
 | 多版本协商 | 两侧由同一用户部署、一起升级；协商与兼容代码只服务于不会出现的组合 |
-| MCP 工具映射为带类型的方法 | JSON Schema 到封闭类型的映射有损；与 `proc.run` 只给 argv 的做法不一致；每轮都要渲染全部工具的签名 |
-| MCP 服务器常驻并被多个会话共用 | 后台活动不属于任何一次 `act`；进程与内存随时间累积，正是维护者要避开的 MCP 用法 |
 | 只为 `act` 例外地写 Deadline 终态 | 两套结局规则 |
 | 每个子调用在会话库中另设“步” | 新概念，与 Step 冲突 |
 | 子调用作为带 InvocationId 的子槽位 | 槽位与 invocation 一一对应；子调用在回复中没有 ToolCall 片段，模型看不到它 |
@@ -472,7 +464,7 @@ MCP 服务器经 lancet 仓库中的 MCP 适配节点接入。它是一个 CXP �
 | `lattice-act` 的内存用 `RLIMIT_AS`、`lattice.service` 的 `MemoryMax=` 或每次 `act` 一个 cgroup 叶组限制 | `RLIMIT_AS` 限的是地址空间；`MemoryMax=` 是后台与全部 `act` 共用的上限，限不住单个 `act`；叶组要复制 lancet 约 520 行 cgroup 代码，只为管住一个单进程的子进程 |
 | 用 FUSE 给出统一的文件视图，处理跨节点的别名 | 非特权的 `FUSE_PASSTHROUGH` 不可用（lancet ADR 0002 实测）；LATTICE 会进入文件 I/O 路径；别名问题依旧 |
 | 要求各 CXP 节点的句柄名全局唯一，冲突时报错或自动加前缀 | 挂载名下的命名空间更简单；别名问题仍要按真实路径核对 |
-| 读取项目内的 `.mcp.json` 或节点配置 | 项目目录不可信；定义节点即授予执行能力 |
+| 读取项目内的节点配置 | 项目目录不可信；定义节点即授予执行能力 |
 | 保留 `NoTools` | 没有挂载时 CXP 执行器给出同样的空目录 |
 | 现在合并两个仓库 | 维护者决定暂不合并 |
 
