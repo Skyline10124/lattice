@@ -9,7 +9,7 @@ use lattice_local::{
     StoreUpgradeFailureStage, StoreUpgradePlan, StoreUpgradeResult,
 };
 use std::{
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -366,18 +366,45 @@ fn confirm_upgrade_in_terminal(
     write_upgrade_plan(target, plan, true, err);
     let _ = write!(err, "要现在升级{}吗？[y/N] ", target.after_zh());
     let _ = err.flush();
-    let mut buf = Vec::new();
-    match input.take(256).read_until(b'\n', &mut buf) {
-        Ok(0) => {
-            let _ = writeln!(err);
-            Ok(false)
-        }
-        Ok(_) => Ok(std::str::from_utf8(&buf).is_ok_and(parse_upgrade_confirmation)),
-        Err(error) => {
-            let _ = writeln!(err);
-            Err(error)
+
+    // 最长合法肯定回答为 `"yes\r\n"`（5 字节）；用 6 字节栈缓冲捕获前缀并始终消费到行尾 `\n` 或 EOF，
+    // 既保持常数内存，又避免超长单行的尾部残留到下一项存储的确认提问中。
+    let mut head = [0_u8; 6];
+    let mut head_len = 0;
+    let mut saw_newline = false;
+    loop {
+        match input.fill_buf() {
+            Ok([]) => break,
+            Ok(chunk) => {
+                if let Some(newline_pos) = chunk.iter().position(|&b| b == b'\n') {
+                    let take_end = newline_pos + 1;
+                    let copy_len = (head.len() - head_len).min(take_end);
+                    head[head_len..head_len + copy_len].copy_from_slice(&chunk[..copy_len]);
+                    head_len += copy_len;
+                    input.consume(take_end);
+                    saw_newline = true;
+                    break;
+                }
+                let copy_len = (head.len() - head_len).min(chunk.len());
+                head[head_len..head_len + copy_len].copy_from_slice(&chunk[..copy_len]);
+                head_len += copy_len;
+                let len = chunk.len();
+                input.consume(len);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let _ = writeln!(err);
+                return Err(error);
+            }
         }
     }
+    if !saw_newline {
+        let _ = writeln!(err);
+    }
+    if head_len == 0 || head_len == head.len() {
+        return Ok(false);
+    }
+    Ok(std::str::from_utf8(&head[..head_len]).is_ok_and(parse_upgrade_confirmation))
 }
 
 fn parse_upgrade_confirmation(raw: &str) -> bool {
@@ -1093,6 +1120,65 @@ mod tests {
             .unwrap(),
             "被截断的肯定前缀不得视为用户确认"
         );
+        assert!(input.is_empty(), "应已将整行消费至换行符之后");
+    }
+
+    #[test]
+    fn terminal_confirmation_handles_chunked_reads_and_midline_eintr() {
+        // 极小 2 字节缓冲分块读取最长合法肯定回答 "YES\r\n"（5 字节）
+        let mut chunked = io::BufReader::with_capacity(2, &b"YES\r\nn\n"[..]);
+        let mut err = Vec::new();
+        assert!(
+            confirm_upgrade_in_terminal(
+                UpgradeTarget::SessionStore,
+                &plan(),
+                &mut chunked,
+                &mut err
+            )
+            .unwrap()
+        );
+        assert!(
+            !confirm_upgrade_in_terminal(
+                UpgradeTarget::daemon_im_ledger(),
+                &im_plan(),
+                &mut chunked,
+                &mut err
+            )
+            .unwrap()
+        );
+        assert!(chunked.fill_buf().unwrap().is_empty());
+
+        // 读行中途遇到 EINTR 应继续读取完整行
+        struct EintrOnce<'a> {
+            interrupted: bool,
+            rest: &'a [u8],
+        }
+        impl Read for EintrOnce<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let n = self.rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.rest[..n]);
+                self.rest = &self.rest[n..];
+                Ok(n)
+            }
+        }
+        let mut reader = io::BufReader::new(EintrOnce {
+            interrupted: false,
+            rest: b"y\n",
+        });
+        let mut err = Vec::new();
+        assert!(
+            confirm_upgrade_in_terminal(
+                UpgradeTarget::SessionStore,
+                &plan(),
+                &mut reader,
+                &mut err
+            )
+            .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1726,6 +1812,93 @@ mod tests {
                 format!("IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{IM_BACKUP}\n")
             );
             assert!(err.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_dual_store_overlong_first_line_cannot_confirm_second_prompt() {
+        // 1. 单行 258 字节 `b"n"*256 + b"y\n"`（后接 EOF）：第一题消费整行并拒绝，第二题看到 EOF 也拒绝，绝不发出 `upgrade_im_ledger`
+        {
+            let (temp, layout, done, server) = spawn_dual_mock_server(vec![
+                available(),
+                im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+            ])
+            .await;
+            let raw = [vec![b'n'; 256], b"y\n".to_vec()].concat();
+            let mut input = io::BufReader::with_capacity(64, raw.as_slice());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_daemon_upgrade_flows(
+                &LocalClient::new(layout),
+                temp.path(),
+                false,
+                true,
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            let ops = server.await.unwrap();
+            assert_eq!(ops, vec!["store_format", "im_ledger_format"]);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(out.is_empty());
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!(
+                    "会话库需要从版本 11 升级到版本 12\n升级后，旧版本的 LATTICE 将无法读取会话库\n升级前的副本将保存到：{BACKUP}\n要现在升级会话库吗？[y/N] 会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\nIM 台账需要从版本 1 升级到版本 2\n升级后，旧版本的 LATTICE 将无法读取 IM 台账\n升级前的副本将保存到：{IM_BACKUP}\n要现在升级 IM 台账吗？[y/N] \nIM 台账未升级，升级前无法使用 IM\n若要升级，请加上 `--upgrade-store` 重新执行命令\n"
+                )
+            );
+        }
+
+        // 2. 第一行 302 字节无效回答（以 `y\n` 结尾），第二行独立输入 `y\n`：第一题拒绝、第二题正常确认并升级 IM 台账
+        {
+            let (temp, layout, done, server) = spawn_dual_mock_server(vec![
+                available(),
+                im_format_reply(StoreFormatStatus::UpgradeAvailable { plan: im_plan() }),
+                im_upgrade_reply(
+                    StoreUpgradeResult::Upgraded {
+                        report: StoreUpgradeReport {
+                            from_version: 1,
+                            to_version: 2,
+                            backup_path: IM_BACKUP.into(),
+                            removed_old_backups: vec![],
+                            cleanup_warnings: vec![],
+                        },
+                    },
+                    Some(ImMountResult::Mounted),
+                ),
+            ])
+            .await;
+            let raw = [vec![b'n'; 300], b"y\n".to_vec(), b"y\n".to_vec()].concat();
+            let mut input = io::BufReader::with_capacity(64, raw.as_slice());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_daemon_upgrade_flows(
+                &LocalClient::new(layout),
+                temp.path(),
+                false,
+                true,
+                &mut input,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let _ = done.send(());
+            let ops = server.await.unwrap();
+            assert_eq!(
+                ops,
+                vec!["store_format", "im_ledger_format", "upgrade_im_ledger"]
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{IM_BACKUP}\n")
+            );
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!(
+                    "会话库需要从版本 11 升级到版本 12\n升级后，旧版本的 LATTICE 将无法读取会话库\n升级前的副本将保存到：{BACKUP}\n要现在升级会话库吗？[y/N] 会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\nIM 台账需要从版本 1 升级到版本 2\n升级后，旧版本的 LATTICE 将无法读取 IM 台账\n升级前的副本将保存到：{IM_BACKUP}\n要现在升级 IM 台账吗？[y/N] "
+                )
+            );
         }
     }
 
