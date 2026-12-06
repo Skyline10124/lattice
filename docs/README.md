@@ -56,6 +56,7 @@
 - [ADR 0013](adr/0013-user-image-input.md)：用户图片输入覆盖对话原语（`png`/`jpeg`/`webp`/`gif` 文件头魔数识别、保序 `MessageSemantic::Image` 与单轮上限）、会话库 v10 内容寻址 `blobs` 表与流式打开校验、`PlannedTurnRequest` 读取前精确帧计长、模型 `input` 输入模态与五种协议同源流式编码、`32 MiB` 本地请求体预算与远端 `HTTP 413` 分离，以及 CLI `--image`、TUI 内联图片与 `/tmp` 私有暂存、Telegram 私聊单图与 `media_group_id` 相册合并输入；TUI 前端排队图片规则由 ADR 0014 移除。
 - [ADR 0014](adr/0014-model-context-domain.md)：引入纯同步零 I/O 领域 crate `lattice-context` 与 `NodeId` 上移，在同一会话树上分离人类 Transcript 与模型上下文双读路径；定义开放来源标识 `Channel`、通用输入 `ContextInput` 与强类型批量编辑 `ContextOp`/`ContextEdit`，拆解 `Node::UserMessage` 为独立 `Node::Input` 与 `Step 0` 的 `TurnStartMeta` 以解耦上下文投喂与 Turn 触发，新增 `expected_position` 乐观位置基线，并前置移除 TUI 前端消息排队功能。
 - [ADR 0015](adr/0015-retain-sessions-across-store-format-upgrades.md)：会话库从格式版本 `11` 起升级时保留旧会话：每次升版登记规范 JSON 层的转换，硬切须维护者批准并显式登记；转换前留副本且只保留最近一份，提交结果不确定时停写、重开后核对；打开仍不迁移，由 `lattice daemon restart` 与 `install` 经用户确认后触发；门禁按转换链核对全部历史夹具的保留语义。
+- [ADR 0016](adr/0016-context-exchange-protocol.md)：提议中。上下文交换协议 CXP 由本仓库的 `lattice-cxp` 持有，以 lancet 协议的零重放、回执与五种结局为核心，MCP 服务器与技能经 CXP 节点接入；CXP 节点在 `~/.lattice/nodes.toml` 中按工作区挂载；`act` 移到 LATTICE，每次由受 seccomp 白名单与分配器上限约束的 `lattice-act` 进程运行 Starlark；子调用先记录再分发，存为 `act` 槽位内的记录，effect 由记录派生并投影给模型；执行器返回的每种结局都写入槽位终态，Cancelled 与 Deadline 成为终态结局；落实 ADR 0009 第 7 节的接回清单与 ADR 0011 第 14 节的 IM 工具规则。
 - [InvocationStore 历史诊断指南](development/invocation-store-diagnostics.md)：仅解释旧 Git ledger 的测量工具、参数与保留证据，不用于 redb 资格化或当前产品验收。
 
 ADR 与合同的分工见[文档写作](governance/writing.md#文档放在哪里)。
