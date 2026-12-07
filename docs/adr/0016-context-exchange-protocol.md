@@ -51,6 +51,7 @@ status: proposed
 - 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。能力按 CXP 自己的计划列出，尚未覆盖的几项是后续的发展方向（第 10 节）。
 - 2026-12-07：来自项目目录的技能与其他技能一样，名字与描述自动写进 `act` 的说明；克隆来的仓库因此能往模型上下文里放文字（“可以，接受”）。
 - 2026-12-07：CXP v2 删除 `execute` 的 `labels`（“删掉吧”）。
+- 2026-12-07：每个操作作用于恰好一个句柄，句柄不作普通参数，文档与线上字段不用“接收者”一词；CXP 节点在 LATTICE 中只用挂载名一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
 
 决策各节的方向在 2026-12-03 至 12-06 的逐题问答中经维护者确认；上限数值、投影形状等细节由本 ADR 补充。
 
@@ -72,7 +73,7 @@ status: proposed
 | --- | --- |
 | CXP 节点 | 经 CXP 向 LATTICE 提供操作的外部进程，例如 `lancet-node`。本仓库的“节点”已指会话树节点，所以文档中总写“CXP 节点” |
 | 挂载 | 一轮中可用的一个 CXP 节点。挂载名就是它在 `nodes.toml` 中的名字（第 2 节），也是脚本中的同名全局对象 |
-| 操作 | CXP 节点声明的一个方法，接收者是该节点授予的一种句柄 |
+| 操作 | CXP 节点在一种句柄上声明的方法；每次调用作用于该节点授予的一个句柄 |
 | 子调用 | `act` 脚本经句柄方法发出的一次操作调用，即一次 CXP `execute` |
 
 - CXP 以 lancet-protocol v1 的模型为核心：`node_id`、`catalog_digest`、按调用身份的严格零重放、围栏、五种结局（Succeeded、Failed、Cancelled、Deadline、Indeterminate）、回执，以及 `settle_grace_ms` 内结算与对账，语义不变。技能经 CXP 节点接入（第 9 节），不进入协议核心。
@@ -84,9 +85,10 @@ v2 相对 lancet-protocol v1 的变化：
 | 项 | v1 | v2 |
 | --- | --- | --- |
 | 对模型的工具 | 节点在 `describe` 中给出 `act` 一个工具 | 节点给出操作声明；`act` 由 LATTICE 提供（第 4 节） |
+| `hello_ok` | 带节点配置中的 `display_name` | 去掉 `display_name`：节点在 LATTICE 中的名字是挂载名（第 2 节），身份是 `node_id` |
 | `describe` | `tools`（带 `input_schema`）与环境简述 | 操作声明、记录类型、环境简述（目录句柄带真实路径）、节点私有路径与技能索引 |
 | 调用身份 | 槽位的 `invocation_id` | `call_id = { invocation_id, ordinal }`：`act` 槽位的 InvocationId 加子调用序号 |
-| `execute` | `tool` 与 `arguments` | `receiver`（句柄名）、`method` 与 `arguments` |
+| `execute` | `tool` 与 `arguments` | `handle`（这次操作作用的句柄名）、`method` 与 `arguments`；`arguments` 只含普通值 |
 | `labels` | `execute` 带调用方的不透明记账标签，节点原样写入回执 | 删除。没有读取方；调用属于哪个会话、哪一轮，由 `call_id` 中的 `invocation_id` 在会话库中查到 |
 | 回执 | 带 `steps: [{tool, outcome}]` | 去掉 `steps`：一次 `execute` 就是一次操作 |
 | `MAX_OUTPUT_LIMIT` | 8,372,092 字节 | 按 v2 成功回复的包装重新计算：帧上限减去回执摘要上限（16 KiB）与固定包装 |
@@ -95,12 +97,12 @@ v2 相对 lancet-protocol v1 的变化：
 Request（tag = "type"）:
     hello    { supported_versions }
   | describe
-  | execute  { call_id, catalog_digest, receiver, method, arguments, remaining_ms, output_limit }
+  | execute  { call_id, catalog_digest, handle, method, arguments, remaining_ms, output_limit }
   | cancel   { call_id }
   | receipt  { call_id }
 
 Response（tag = "type"）:
-    hello_ok          { version, node_id, display_name, capabilities: { settle_grace_ms, receipt_retention_ms } }
+    hello_ok          { version, node_id, capabilities: { settle_grace_ms, receipt_retention_ms } }
   | hello_unsupported { supported_versions }      # 没有共同版本；节点随即关闭连接
   | describe_ok       { catalog_digest, environment_summary, private_paths, ops, records, skills }
   | execute_result    { outcome }                 # ExecuteOutcome 同 v1，回执摘要去掉 steps
@@ -109,15 +111,17 @@ Response（tag = "type"）:
   | receipt_result    { lookup }                  # ReceiptLookup 同 v1
 
 CallId     = { invocation_id: UUID 字符串, ordinal: u32 }
-Handle     = v1 的字段，另有 path?: 目录句柄的真实路径
-OpDecl     = { receiver: 句柄种类, method, docs, params: [{ name, ty }], returns, effects }   # effects：可能产生的 effect 种类
+Handle     = { name, kind, effects, modes, attributes, path? }   # 同 v1，另有 path：目录句柄的真实路径
+OpDecl     = { handle_kind, method, docs, params: [{ name, ty }], returns, effects }
+             # handle_kind：操作作用的句柄种类；effects：可能产生的 effect 种类
 RecordDecl = { name, docs, fields: [{ name, ty, docs }] }
-Ty         = bool | string | int | float | option<Ty> | list<Ty> | record<名字> | handle<种类集合>
+Ty         = bool | string | int | float | option<Ty> | list<Ty> | record<名字>
 returns    = unit | Ty | result<Ty?>              # result 的错误一律以 ToolError 交回
 SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄根的路径
 ```
 
-- 类型集合沿用 lancet 的封闭类型；句柄种类是节点自定的字符串。
+- 每个操作作用于恰好一个句柄：`handle_kind` 声明它作用的句柄种类，`execute` 的 `handle` 给出这一次作用的句柄名，脚本中写作 `<挂载>.<句柄>.<方法>(…)`（第 4 节）。参数与返回值只含普通值。
+- 类型集合沿用 lancet 的封闭类型，去掉句柄类型；句柄种类是节点自定的字符串。
 - `catalog_digest` 覆盖操作声明、记录类型、环境简述与当前授权，不覆盖技能索引与私有路径。
 - 受理检查、调用记录账本、围栏、回执保留与对账的规则同 v1，以 `call_id` 为键。
 - 精确形状由 CXP 合同与 `lattice-cxp` 的线上形状快照规定（第 12 节）。
@@ -148,7 +152,7 @@ path = "/home/dev"
 nodes = ["notes"]
 ```
 
-- 节点名由 1–32 个小写字母、数字或下划线组成，以字母开头；不得是 Starlark 关键字，也不得与 `act` 全局环境中的内置名称重名。节点名就是挂载名。
+- 节点名由 1–32 个小写字母、数字或下划线组成，以字母开头；不得是 Starlark 关键字，也不得与 `act` 全局环境中的内置名称重名。节点名就是挂载名，也是 CXP 节点在 LATTICE 中唯一的名字；CXP 节点经 `hello_ok` 只报告身份 `node_id`，用于冻结目录与重连核对（第 3 节）。
 - `socket` 是绝对路径。`[[workspace]]` 的 `path` 是绝对路径，同一路径只能出现一次；`nodes` 中的名字必须在 `[nodes]` 中定义。
 - 一轮的挂载列表：在 `path` 等于会话的 Local Workspace 根、或按路径分量是它祖先的条目中，取最长的一个。没有匹配或文件不存在时，这一轮没有挂载，目录为空，与今天的 `NoTools` 相同。
 - agent profile 不选择 CXP 节点，换 agent 不改变挂载。
@@ -189,13 +193,15 @@ open_turn(session, workspace):
 ```python
 cfg = lancet.work.read("Cargo.toml", missing_ok = True)
 lancet.work.edit("src/lib.rs", "OldSymbol", "NewSymbol")
-issues = gh.github.call("list_issues", {"state": "open"})
-return {"has_cfg": cfg != None, "issues": issues}
+notes.journal.write("lattice.md", "OldSymbol 已改名为 NewSymbol\n")
+return {"has_cfg": cfg != None}
 ```
+
+`lancet` 与 `notes` 是第 2 节示例中的两个挂载，`work` 与 `journal` 是它们各自授予的可写目录句柄。
 
 - 解释器设定与全局环境沿用 lancet `act` 的规则：`starlark` 0.14，允许顶层语句，不允许 `load` 与 f-string；内置扩展 `Json`、`SetType`、`StructType`、`Map`、`Filter`、`Print`，另有 `sum`、`regex` 与文本视图 `text`；不提供 `dir`、`getattr`、`hasattr` 与 `type`。细则移入本仓库的 `act` 合同。
 - 说明：`lattice-act` 由各挂载的操作声明与解释器的内置类型渲染 `.pyi` 类型存根，类型名按挂载限定，不同挂载的同名类型互不冲突；末尾附技能索引（第 9 节）。
-- 静态检查：在执行第一条语句之前，拦下未定义的名字、参数名错误、缺少参数、类型错误、字段名拼写错误、句柄种类不符，以及把一个挂载的句柄传给另一个挂载的方法。类型在静态检查时未知的值上的这类错误，求值到该处时失败，不发出子调用。
+- 静态检查：在执行第一条语句之前，拦下未定义的名字、句柄上不存在的方法（例如对只读目录调用写方法）、参数名错误、缺少参数、类型错误与字段名拼写错误。类型在静态检查时未知的值上的这类错误，求值到该处时失败，不发出子调用。
 - 快速失败：不提供通用的 `try / except`。子调用没有成功时，脚本在调用处中止；可容忍的情形由操作自己的窄参数表达，例如 `missing_ok`。
 - 交回载荷 `content` 为 `{"value": <return 值>, "printed": <print 缓冲>}`，紧凑 JSON 至多 65,536 字节（`MAX_TOOL_CONTENT_BYTES`），等于上限时成功。
 - 每次 `act`，后台启动一个 `lattice-act` 进程，经它的 stdin 与 stdout 通信，帧格式同 CXP。`lattice-act` 与 `lattice-daemon` 装在同一目录、来自同一构建；后台启动时核对它的构建身份，不符时有挂载的提交按配置错误拒绝。
@@ -203,7 +209,7 @@ return {"has_cfg": cfg != None, "issues": issues}
 ```text
 后台 → lattice-act:  describe { mounts }          # 开轮时；lattice-act 回 description { text } 后退出
                      run { script, mounts }        # 每次 act
-lattice-act → 后台:  call { mount, receiver, method, arguments }
+lattice-act → 后台:  call { mount, handle, method, arguments }
 后台 → lattice-act:  result { value } | error { ToolError }
 lattice-act → 后台:  done { Succeeded { content } | Failed { error } }
 ```
@@ -237,7 +243,7 @@ sequenceDiagram
     C->>E: execute(StartedInvocation, act, script, cancel, deadline, subcalls)
     E->>A: 启动进程，run
     loop 每次句柄方法调用
-        A->>E: call { mount, receiver, method, arguments }
+        A->>E: call { mount, handle, method, arguments }
         E->>C: subcalls.dispatch
         C-->>E: Dispatched 已提交，序号 k
         E->>N: execute，call_id 为 (InvocationId, k)
@@ -257,7 +263,7 @@ sequenceDiagram
 
 | 阶段 | 写入内容 | 停在这里时的结论 |
 | --- | --- | --- |
-| `Dispatched` | 序号、挂载、接收者与方法；参数规范 JSON 的预览（按 UTF-8 字符边界截到 1 KiB）与完整字节数 | 结果未知 |
+| `Dispatched` | 序号、挂载、句柄与方法；参数规范 JSON 的预览（按 UTF-8 字符边界截到 1 KiB）与完整字节数 | 结果未知 |
 | `Settled` | CXP 结局；Succeeded 带 `content` 的字节数（`content` 交给脚本，不保存）；Failed 带 `ToolError`；回执摘要中的 effect 条目与 `truncated` | 记录的结局 |
 
 - 回执中的字段逐项转为 LATTICE 自己的类型保存，不保存协议原文；CXP 升版不因此升会话库格式。
@@ -466,6 +472,8 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `lattice-act` 的内存用 `RLIMIT_AS`、`lattice.service` 的 `MemoryMax=` 或每次 `act` 一个 cgroup 叶组限制 | `RLIMIT_AS` 限的是地址空间；`MemoryMax=` 是后台与全部 `act` 共用的上限，限不住单个 `act`；叶组要复制 lancet 约 520 行 cgroup 代码，只为管住一个单进程的子进程 |
 | 用 FUSE 给出统一的文件视图，处理跨节点的别名 | 非特权的 `FUSE_PASSTHROUGH` 不可用（lancet ADR 0002 实测）；LATTICE 会进入文件 I/O 路径；别名问题依旧 |
 | 要求各 CXP 节点的句柄名全局唯一，冲突时报错或自动加前缀 | 挂载名下的命名空间更简单；别名问题仍要按真实路径核对 |
+| 句柄也可作普通参数，在 `arguments` 中按句柄名编码 | lancet 的[首批 API 工具](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/tools.md#首批-api-工具)都只作用于一个句柄，`proc.run` 以目录名字符串指定 `cwd`；为它要另定编码，静态检查还要拦跨挂载传句柄，只服务没有使用方的形状 |
+| 节点另报 `display_name`，或以节点自报的名字作挂载名、`nodes.toml` 只列套接字 | 同一节点有两个给人看的名字；以自报名字作挂载名时，每个工作区条目都要写套接字路径，重名到开轮时才发现，而问答已决定由 LATTICE 为挂载命名 |
 | 读取项目内的节点配置 | 项目目录不可信；定义节点即授予执行能力 |
 | 保留 `NoTools` | 没有挂载时 CXP 执行器给出同样的空目录 |
 | 现在合并两个仓库 | 维护者决定暂不合并 |
