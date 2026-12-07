@@ -50,6 +50,7 @@ status: proposed
 - 2026-12-04：暂不合并两个仓库（“暂时不动”）。
 - 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。能力按 CXP 自己的计划列出，尚未覆盖的几项是后续的发展方向（第 10 节）。
 - 2026-12-07：来自项目目录的技能与其他技能一样，名字与描述自动写进 `act` 的说明；克隆来的仓库因此能往模型上下文里放文字（“可以，接受”）。
+- 2026-12-07：CXP v2 删除 `execute` 的 `labels`（“删掉吧”）。
 
 决策各节的方向在 2026-12-03 至 12-06 的逐题问答中经维护者确认；上限数值、投影形状等细节由本 ADR 补充。
 
@@ -86,6 +87,7 @@ v2 相对 lancet-protocol v1 的变化：
 | `describe` | `tools`（带 `input_schema`）与环境简述 | 操作声明、记录类型、环境简述（目录句柄带真实路径）、节点私有路径与技能索引 |
 | 调用身份 | 槽位的 `invocation_id` | `call_id = { invocation_id, ordinal }`：`act` 槽位的 InvocationId 加子调用序号 |
 | `execute` | `tool` 与 `arguments` | `receiver`（句柄名）、`method` 与 `arguments` |
+| `labels` | `execute` 带调用方的不透明记账标签，节点原样写入回执 | 删除。没有读取方；调用属于哪个会话、哪一轮，由 `call_id` 中的 `invocation_id` 在会话库中查到 |
 | 回执 | 带 `steps: [{tool, outcome}]` | 去掉 `steps`：一次 `execute` 就是一次操作 |
 | `MAX_OUTPUT_LIMIT` | 8,372,092 字节 | 按 v2 成功回复的包装重新计算：帧上限减去回执摘要上限（16 KiB）与固定包装 |
 
@@ -93,7 +95,7 @@ v2 相对 lancet-protocol v1 的变化：
 Request（tag = "type"）:
     hello    { supported_versions }
   | describe
-  | execute  { call_id, catalog_digest, receiver, method, arguments, remaining_ms, output_limit, labels }
+  | execute  { call_id, catalog_digest, receiver, method, arguments, remaining_ms, output_limit }
   | cancel   { call_id }
   | receipt  { call_id }
 
@@ -118,7 +120,6 @@ SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄
 - 类型集合沿用 lancet 的封闭类型；句柄种类是节点自定的字符串。
 - `catalog_digest` 覆盖操作声明、记录类型、环境简述与当前授权，不覆盖技能索引与私有路径。
 - 受理检查、调用记录账本、围栏、回执保留与对账的规则同 v1，以 `call_id` 为键。
-- `labels` 为 `{ session, turn }`，对节点不透明。
 - 精确形状由 CXP 合同与 `lattice-cxp` 的线上形状快照规定（第 12 节）。
 
 版本：
@@ -491,7 +492,6 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 - 会话库格式版本递增一次，并登记转换（第 11 节）。
 - IPC：Step 条目中的槽位增加两种结局与子调用记录，协议版本递增。
 - 冻结目录中 `act` 的 `tool_identity` 记下每个挂载的 `node_id` 与 `catalog_digest`。
-- CXP 节点收到的 `labels` 为 `{ session, turn }`。
 
 ### 行为
 
