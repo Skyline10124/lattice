@@ -689,7 +689,7 @@ fn legacy_stores_are_refused_before_any_new_database_or_request() {
             assert_eq!(error["kind"], "store_unavailable", "{error}");
             assert_eq!(error["store"]["type"], "unsupported_version", "{error}");
             assert_eq!(error["store"]["found"], 10, "{error}");
-            assert_eq!(error["store"]["supported"], 12, "{error}");
+            assert_eq!(error["store"]["supported"], 13, "{error}");
             assert_eq!(
                 error["store"]["path"],
                 serde_json::json!(canonical_db),
