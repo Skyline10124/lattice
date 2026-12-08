@@ -16,10 +16,10 @@ use crate::{
 
 /// 不受支持的媒体或空消息（如转码动图、视频、语音、音频、非图片文档等）的固定中文提示。
 pub(crate) const UNSUPPORTED_MEDIA_REPLY: &str =
-    "只支持文本、图片（PNG、JPEG、WebP、GIF）和贴纸消息";
+    "错误：只支持文本、图片（PNG、JPEG、WebP、GIF）和贴纸消息";
 
 /// 动态或视频贴纸未提供静态缩略图时的固定中文提示。
-pub(crate) const STICKER_WITHOUT_THUMBNAIL_REPLY: &str = "贴纸未提供静态缩略图，无法提交";
+pub(crate) const STICKER_WITHOUT_THUMBNAIL_REPLY: &str = "错误：贴纸未提供静态缩略图，无法提交";
 
 /// `/help` 与 `/start` 共用的固定五行中文命令说明。
 pub(crate) const HELP_REPLY: &str = "\

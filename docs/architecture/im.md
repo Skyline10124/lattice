@@ -105,9 +105,9 @@ status: active
 | --- | --- |
 | 纯文本消息（有 `message.text`，无媒体） | 精确匹配内置斜杠命令表；未命中命令表的文本作为单条 `[Text]` 用户消息进入单对话准入队列 |
 | 压缩图片（`message.photo` 非空） | 取 `photo` 数组最后一项（最高分辨率 `PhotoSize`）的 `file_id`、可选 `file_size` 与可选 `caption`；无 `media_group_id` 直接排入单对话准入队列，带 `media_group_id` 进入相册收集器 |
-| 贴纸（`message.sticker` 存在） | 静态贴纸（`!is_animated && !is_video`）取 `sticker.file_id` 与可选 `file_size`，附中性说明 `[Telegram 贴纸]`（含合规 `emoji` 时为 `[Telegram 贴纸 <emoji>]`）；动态（`is_animated`）或视频（`is_video`）贴纸优先取 `sticker.thumbnail` 的 `file_id` 与可选 `file_size`，附 `[Telegram 动态贴纸缩略图]` 或 `[Telegram 视频贴纸缩略图]`（含合规 `emoji` 时附于末尾），随后走单图下载与 12 字节文件头魔数核验；若动态或视频贴纸未提供 `thumbnail`，不下载、不写台账、不建会话，立即确认并回复 `贴纸未提供静态缩略图，无法提交` |
+| 贴纸（`message.sticker` 存在） | 静态贴纸（`!is_animated && !is_video`）取 `sticker.file_id` 与可选 `file_size`，附中性说明 `[Telegram 贴纸]`（含合规 `emoji` 时为 `[Telegram 贴纸 <emoji>]`）；动态（`is_animated`）或视频（`is_video`）贴纸优先取 `sticker.thumbnail` 的 `file_id` 与可选 `file_size`，附 `[Telegram 动态贴纸缩略图]` 或 `[Telegram 视频贴纸缩略图]`（含合规 `emoji` 时附于末尾），随后走单图下载与 12 字节文件头魔数核验；若动态或视频贴纸未提供 `thumbnail`，不下载、不写台账、不建会话，立即确认并回复 `错误：贴纸未提供静态缩略图，无法提交` |
 | 未压缩图片文档（`message.document` 存在，且 `mime_type` 忽略参数与大小写后为 `image/png`、`image/jpeg`、`image/webp`、`image/gif`；排除 `animation.mime_type` 非 `image/gif` 的服务端转码动图） | 取 `document` 的 `file_id`、可选 `file_size` 与可选 `caption`（实际图片格式在下载后按 12 字节文件头魔数核验）；按是否携带 `media_group_id` 进入单图准入或相册收集 |
-| 其他媒体或空消息（转码为 MP4 的 `animation`、`video`、`voice`、`audio`、其他 `document` 等） | 无 `media_group_id` 时不下载、不写台账、不建会话，立即确认并回复 `只支持文本、图片（PNG、JPEG、WebP、GIF）和贴纸消息`；带 `media_group_id` 时进入相册收集器，在相册闭合后整组拒绝一次并回复同一说明 |
+| 其他媒体或空消息（转码为 MP4 的 `animation`、`video`、`voice`、`audio`、其他 `document` 等） | 无 `media_group_id` 时不下载、不写台账、不建会话，立即确认并回复 `错误：只支持文本、图片（PNG、JPEG、WebP、GIF）和贴纸消息`；带 `media_group_id` 时进入相册收集器，在相册闭合后整组拒绝一次并回复同一说明 |
 
 - **命令识别与说明文字边界**：内置命令仅对纯文本消息匹配；图片或相册附带的 `caption`（即使写成 `/new` 或 `/cancel`）一律作为该轮的用户说明文字，不触发内置命令。纯文本中 `/new`、`/cancel`、`/status`、`/usage`、`/help` 仅在整条文本精确匹配时识别为命令；`/start` 在整条文本为 `/start` 或 `/start` 后跟空白与参数时识别为命令并忽略参数。除上述六项外的全部文本（含 `/unknown`、`/model` 等其他斜杠文本）均作为普通用户消息提交给模型。
 
