@@ -14,17 +14,20 @@ use crate::{
     usage,
 };
 
-/// 不受支持的媒体或空消息（如贴纸、转码动图、视频、语音、音频、非图片文档等）的固定中文提示。
-pub(crate) const UNSUPPORTED_MEDIA_REPLY: &str = "只支持文本和图片消息（PNG、JPEG、WebP、GIF）";
+/// 不受支持的媒体或空消息（如转码动图、视频、语音、音频、非图片文档等）的固定中文提示。
+pub(crate) const UNSUPPORTED_MEDIA_REPLY: &str =
+    "错误：只支持文本、图片（PNG、JPEG、WebP、GIF）和贴纸消息";
 
-/// `/help` 与 `/start` 共用的固定六行中文命令说明。
+/// 动态或视频贴纸未提供静态缩略图时的固定中文提示。
+pub(crate) const STICKER_WITHOUT_THUMBNAIL_REPLY: &str = "错误：贴纸未提供静态缩略图，无法提交";
+
+/// `/help` 与 `/start` 共用的固定五行中文命令说明。
 pub(crate) const HELP_REPLY: &str = "\
 /new — 清除当前会话绑定，下一条消息新建会话
 /cancel — 取消当前绑定会话正在执行的轮次
 /status — 查看当前绑定会话的状态与设置
 /usage — 查看当前绑定会话的用量与费用摘要
-/help — 显示本命令说明
-直接发送文字或图片（可附说明文字）即向当前会话提交一轮对话。";
+/help — 显示本命令说明";
 
 /// IM 网关识别的内置斜杠命令。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,8 +445,8 @@ mod tests {
 
         assert_eq!(
             HELP_REPLY.lines().count(),
-            6,
-            "/help 与 /start 回复应包含 5 条命令加 1 条直接发送说明"
+            5,
+            "/help 与 /start 回复应包含 5 条内置命令说明"
         );
     }
 
