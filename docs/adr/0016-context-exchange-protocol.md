@@ -120,6 +120,14 @@ returns    = unit | Ty | result<Ty?>              # result 的错误一律以 To
 SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄根的路径
 ```
 
+`describe_ok` 用下面三种类型告诉 LATTICE 节点提供哪些操作：
+
+| 类型 | 含义 | LATTICE 的用途 |
+| --- | --- | --- |
+| `OpDecl` | 操作声明：操作作用于哪种句柄、方法名、参数与返回值的类型、可能产生的 effect 种类。例如 lancet 的 `list`：作用于 `ReadDir`，参数为 `path: string` 与 `missing_ok: option<bool>`，返回 `result<option<list<record<entry>>>>` | 渲染 `act` 说明中的方法签名；静态检查方法名、参数名与参数类型 |
+| `RecordDecl` | 记录类型声明：参数或返回值中用到的具名结构及其字段，例如 `entry { name: string, is_dir: bool, is_link: bool }` | 渲染说明中的记录类；脚本中的记录是可点取字段的 `struct`，字段名在静态检查时核对 |
+| `Ty` | 参数、记录字段与返回值可用的值类型 | 静态检查，以及 JSON 值与 Starlark 值之间的转换 |
+
 - 每个操作作用于恰好一个句柄：`handle_kind` 声明它作用的句柄种类，`execute` 的 `handle` 给出这一次作用的句柄名，脚本中写作 `<挂载>.<句柄>.<方法>(…)`（第 4 节）。参数与返回值只含普通值。
 - 类型集合沿用 lancet 的封闭类型，去掉句柄类型；句柄种类是节点自定的字符串。
 - `catalog_digest` 覆盖操作声明、记录类型、环境简述与当前授权，不覆盖技能索引与私有路径。
