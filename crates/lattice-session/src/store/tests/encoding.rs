@@ -4,6 +4,57 @@
 use super::*;
 
 #[test]
+fn stopped_partial_text_requires_explicit_valid_field() {
+    let (_dir, _layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    db.stop_attempt(
+        &lock,
+        stopped(key(tid(1), 0, 0), StopCause::Cancelled),
+        now(),
+    )
+    .unwrap();
+    for partial in [
+        None,
+        Some(json!("")),
+        Some(json!("x".repeat(
+            lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES + 1
+        ))),
+    ] {
+        let mut wire = serde_json::to_value(node_at(&db, 2)).unwrap();
+        let end = wire["attempts"][0]["progress"]["end"]
+            .as_object_mut()
+            .unwrap();
+        if let Some(value) = &partial {
+            end.insert("partial_text".into(), value.clone());
+        } else {
+            end.remove("partial_text");
+        }
+        let mut bytes = VERSION.to_be_bytes().to_vec();
+        bytes.extend(canonical(&wire).unwrap());
+        assert!(
+            matches!(
+                decode::<Node>("nodes", "2", &bytes),
+                Err(StoreError::Corruption { .. })
+            ),
+            "停止正文必须显式存在、非空且不超过字节上限"
+        );
+        let mut end = serde_json::to_value(&detail(&db).steps[0].attempts[0].end).unwrap();
+        if let Some(value) = partial {
+            end["partial_text"] = value;
+        } else {
+            end.as_object_mut().unwrap().remove("partial_text");
+        }
+        assert!(
+            serde_json::from_value::<AttemptEndDetail>(end).is_err(),
+            "公开详情必须校验停止正文"
+        );
+    }
+}
+
+#[test]
 fn structured_result_wire() {
     let wire = json!({
         "invocation_id": "00000000-0000-4000-8000-000000000001",
@@ -28,7 +79,7 @@ fn structured_result_wire() {
 }
 
 #[test]
-fn domain_types_v13_wire() {
+fn domain_types_v14_wire() {
     let settings_wire = json!({
         "profile": {
             "agent_name": "coder",
@@ -223,7 +274,7 @@ fn keys_versions_and_encoding() {
         let meta = read.tx.open_table(META).unwrap();
         assert_eq!(
             meta.get("store_format_version").unwrap().unwrap().value(),
-            b"\x00\x00\x00\x0d13"
+            b"\x00\x00\x00\x0e14"
         );
     }
     let (_lock, _calls) = running(&db, sid(1), tid(1), 1, 1);

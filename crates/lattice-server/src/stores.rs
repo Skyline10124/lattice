@@ -1330,13 +1330,13 @@ pub(crate) mod upgrade_tests {
         for result in [
             UpgradeResult::HardCut(HardCutInfo {
                 from_version: 11,
-                to_version: 12,
-                cut_version: 12,
+                to_version: 13,
+                cut_version: 13,
                 reason: "无法转换",
             }),
             UpgradeResult::BeforeCommit {
                 from_version: 11,
-                to_version: 12,
+                to_version: 13,
                 failed_version: 11,
                 stage: UpgradeFailureStage::Backup,
                 backup_path: None,
@@ -1345,8 +1345,8 @@ pub(crate) mod upgrade_tests {
             },
             UpgradeResult::BeforeCommit {
                 from_version: 11,
-                to_version: 12,
-                failed_version: 12,
+                to_version: 13,
+                failed_version: 13,
                 stage: UpgradeFailureStage::Transform,
                 backup_path: Some("/tmp/backup".into()),
                 detail: "转换失败".into(),
@@ -1514,7 +1514,7 @@ pub(crate) mod upgrade_tests {
                 &manager,
                 UpgradeResult::CommitUncertain {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: 13,
                     backup_path: backup.clone(),
                 },
                 false,
@@ -1547,7 +1547,7 @@ pub(crate) mod upgrade_tests {
             };
             assert_eq!(
                 (from_version, to_version, backup_path),
-                (10, 12, backup.clone())
+                (10, 13, backup.clone())
             );
             if stopped {
                 assert!(store.is_none());

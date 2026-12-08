@@ -315,13 +315,14 @@ pub(crate) async fn run_coordinator_saga(
                     };
                 }
                 Ok(ModelStepAttempt::Stopped {
-                    partial_text: _,
+                    partial_text,
                     cause,
                     usage,
                     usage_kind,
                     cost,
                     diagnostic,
                 }) => AttemptStopped {
+                    partial_text,
                     key,
                     origin: origin.clone(),
                     usage,
@@ -344,6 +345,7 @@ pub(crate) async fn run_coordinator_saga(
                 }) => {
                     retry_after = hint;
                     AttemptStopped {
+                        partial_text: None,
                         key,
                         origin: origin.clone(),
                         usage: None,
@@ -361,6 +363,7 @@ pub(crate) async fn run_coordinator_saga(
                     }
                 }
                 Err(ModelStepError::Projection(_)) => AttemptStopped {
+                    partial_text: None,
                     key,
                     origin: origin.clone(),
                     usage: None,
@@ -430,12 +433,14 @@ pub(crate) async fn run_coordinator_saga(
         let usage_kind = reply.usage_kind;
         let cost = reply.cost;
         let origin = reply.origin.clone();
+        let partial_text = reply.message.plain_text();
         let registered = match coordinator.register(reply).await {
             Ok(calls) => calls,
             Err(CoordinatorIoError::Store(StoreError::InvalidInput { .. })) => {
                 let stopped = coordinator
                     .io
                     .stop_attempt(AttemptStopped {
+                        partial_text,
                         key,
                         origin: origin.clone(),
                         usage,
