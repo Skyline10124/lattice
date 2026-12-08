@@ -33,14 +33,18 @@ use tokio::{
 
 use crate::{
     ImBuildOutcome,
-    command::{HELP_REPLY, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format},
+    command::{
+        STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format,
+        help_reply,
+    },
     identity::{ChatKey, InboundId, new_session_id, new_turn_id},
     ledger::{InboundRecord, Ledger},
     prepare_im_gateway,
     telegram::{
         OffsetTracker, RawTelegramUpdate, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
-        TelegramDownloadError, TelegramIo, TelegramPollBatch, TelegramUpdate, chat_key_from_id,
-        inbound_id_from_update_id,
+        TelegramBotCommand, TelegramBotCommandScope, TelegramDownloadError, TelegramIo,
+        TelegramPollBatch, TelegramUpdate, chat_key_from_id, inbound_id_from_update_id,
+        visible_bot_commands,
     },
 };
 
@@ -57,6 +61,11 @@ async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
 /// 可编程的假 `TelegramIo`：记录每次 `getUpdates` 传入的 `offset`、全部草稿、全部消息与文件下载，并支持注入阻塞或报错。
 type MatchingSendGate = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
 type RecordedDownloadCall = (tokio::time::Instant, String, usize);
+type RecordedSetCommandsCall = (
+    tokio::time::Instant,
+    Vec<TelegramBotCommand>,
+    TelegramBotCommandScope,
+);
 type ScriptedDownloadMap =
     std::collections::BTreeMap<String, VecDeque<Result<Vec<u8>, TelegramDownloadError>>>;
 type BeforeAckHook = Box<dyn FnMut(&[InboundId]) + Send>;
@@ -93,6 +102,10 @@ struct FakeTelegramIo {
     download_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     poll_return_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     before_ack_hook: StdMutex<Option<BeforeAckHook>>,
+    set_my_commands_calls: StdMutex<Vec<RecordedSetCommandsCall>>,
+    set_my_commands_overrides: StdMutex<VecDeque<Result<(), TelegramApiError>>>,
+    set_my_commands_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    set_my_commands_notify: Notify,
 }
 
 impl Default for FakeTelegramIo {
@@ -127,6 +140,10 @@ impl Default for FakeTelegramIo {
             download_gate: StdMutex::new(None),
             poll_return_gate: StdMutex::new(None),
             before_ack_hook: StdMutex::new(None),
+            set_my_commands_calls: StdMutex::new(Vec::new()),
+            set_my_commands_overrides: StdMutex::new(VecDeque::new()),
+            set_my_commands_gate: StdMutex::new(None),
+            set_my_commands_notify: Notify::new(),
         }
     }
 }
@@ -142,6 +159,40 @@ impl FakeTelegramIo {
 
     fn push_send_error(&self, err: TelegramApiError) {
         self.send_overrides.lock().unwrap().push_back(Err(err));
+    }
+
+    fn push_set_my_commands_error(&self, err: TelegramApiError) {
+        self.set_my_commands_overrides
+            .lock()
+            .unwrap()
+            .push_back(Err(err));
+    }
+
+    fn install_set_my_commands_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.set_my_commands_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    fn set_my_commands_snapshot(&self) -> Vec<RecordedSetCommandsCall> {
+        self.set_my_commands_calls.lock().unwrap().clone()
+    }
+
+    async fn wait_set_my_commands_count(&self, count: usize) -> Vec<RecordedSetCommandsCall> {
+        bounded(async {
+            loop {
+                let notified = self.set_my_commands_notify.notified();
+                {
+                    let guard = self.set_my_commands_calls.lock().unwrap();
+                    if guard.len() >= count {
+                        return guard.clone();
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
     }
 
     fn push_poll_error(&self, err: TelegramApiError) {
@@ -413,6 +464,30 @@ impl TelegramIo for FakeTelegramIo {
             }
             notified.await;
         }
+    }
+
+    async fn set_my_commands(
+        &self,
+        commands: &[TelegramBotCommand],
+        scope: TelegramBotCommandScope,
+    ) -> Result<(), TelegramApiError> {
+        self.set_my_commands_calls.lock().unwrap().push((
+            tokio::time::Instant::now(),
+            commands.to_vec(),
+            scope,
+        ));
+        self.set_my_commands_notify.notify_waiters();
+
+        let maybe_gate = self.set_my_commands_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = maybe_gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+
+        if let Some(override_res) = self.set_my_commands_overrides.lock().unwrap().pop_front() {
+            return override_res;
+        }
+        Ok(())
     }
 
     fn acknowledge(&self, inbound_ids: &[InboundId]) {
@@ -966,7 +1041,7 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
 // 场景 2、3、8 & 10：
 // - 重复 InboundId 不重复提交；同一 chat 连发两条只建一个会话；
 // - /new 清除绑定并落账，重投同一 /new 更新不会清掉之后才建立的新绑定；
-// - 不受支持媒体（贴纸）、/help、/start（含参数）、未授权与群组消息不建会话不落账，
+// - 不受支持媒体（语音）、/help、/start（含参数）、未授权与群组消息不建会话不落账，
 //   且在 sendMessage 被阻塞尚未发出时 offset 照常立即推进。
 #[tokio::test]
 async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_non_ledger_events() {
@@ -975,7 +1050,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
     let chat_key = chat_key_from_id(PRIVATE_CHAT_ID);
 
-    // 1. 验证未授权、群组消息、贴纸消息、/help、/start payload 在回复阻塞时仍立即确认推进 offset
+    // 1. 验证未授权、群组消息、不受支持语音消息、/help、/start payload 在回复阻塞时仍立即确认推进 offset
     let unblock_send = io.install_send_gate();
     let group_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
         "update_id": 200,
@@ -988,18 +1063,16 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     }))
     .unwrap();
     let stranger_update = private_text_update(201, PRIVATE_CHAT_ID, OTHER_UID, "陌生人消息");
-    let sticker_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+    let voice_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
         "update_id": 202,
         "message": {
             "message_id": 2,
             "from": {"id": ALLOWED_UID},
             "chat": {"id": PRIVATE_CHAT_ID, "type": "private"},
-            "sticker": {
-                "file_id": "stk1",
+            "voice": {
+                "file_id": "voice1",
                 "file_unique_id": "u1",
-                "type": "regular",
-                "width": 512,
-                "height": 512
+                "duration": 3
             }
         }
     }))
@@ -1011,7 +1084,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     io.push_updates(vec![
         group_update.into_domain(),
         stranger_update,
-        sticker_update.into_domain(),
+        voice_update.into_domain(),
         help_update,
         start_update,
     ]);
@@ -1025,7 +1098,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     let reply_texts: Vec<&str> = initial_replies.iter().map(|(_, t)| t.as_str()).collect();
     assert!(reply_texts.contains(&UNSUPPORTED_MEDIA_REPLY));
     assert_eq!(
-        reply_texts.iter().filter(|&&t| t == HELP_REPLY).count(),
+        reply_texts.iter().filter(|&&t| t == help_reply()).count(),
         2,
         "/help 与 /start payload 必须返回完全相同的命令说明，且未授权/群组消息不发回复"
     );
@@ -2833,7 +2906,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
 
     let after_cmds = io.wait_message_count(3).await;
     assert_eq!(
-        after_cmds.iter().filter(|(_, t)| t == HELP_REPLY).count(),
+        after_cmds.iter().filter(|(_, t)| t == help_reply()).count(),
         1,
         "首次 /help 应回复 1 次"
     );
@@ -2900,7 +2973,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
     assert_eq!(
         after_redeliveries
             .iter()
-            .filter(|(_, t)| t == HELP_REPLY)
+            .filter(|(_, t)| t == help_reply())
             .count(),
         1,
         "连续重投两次后，已确认的 /help 仍只应回复 1 次（不得回复 3 次）: {after_redeliveries:?}"
@@ -2928,7 +3001,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
 
     let final_msgs = io.wait_message_count(7).await;
     assert_eq!(
-        final_msgs.iter().filter(|(_, t)| t == HELP_REPLY).count(),
+        final_msgs.iter().filter(|(_, t)| t == help_reply()).count(),
         1,
         "全流程结束时 /help 总回复数必须严格为 1"
     );
@@ -4194,6 +4267,374 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     harness.shutdown().await;
 }
 
+// 场景 13.5：Telegram 贴纸输入闭环：
+// - 静态 WebP 贴纸直接下载原图并附 [Telegram 贴纸 <emoji>] 提交，持久化进 BLOBS；
+// - 动态（.tgs）与视频（.webm）贴纸只下载静态 thumbnail（.webp/.jpg），附对应缩略图标签提交；
+// - 无 thumbnail 的动态/视频贴纸零下载、立即推进 offset、不写台账，回复 STICKER_WITHOUT_THUMBNAIL_REPLY；
+// - thumbnail 实际字节非合法图片格式时由魔数核验拦截、不写台账；
+// - 未授权或群组贴纸静默忽略、零下载。
+#[tokio::test]
+async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_thumbnails() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let io = Arc::new(FakeTelegramIo::default());
+    let chat_key = chat_key_from_id(PRIVATE_CHAT_ID);
+
+    let static_webp = b"RIFF\x24\x00\x00\x00WEBPSTATIC_STICKER_PAYLOAD".to_vec();
+    let anim_thumb_webp = b"RIFF\x24\x00\x00\x00WEBPANIM_THUMBNAIL_PAYLOAD".to_vec();
+    let video_thumb_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF_VIDEO_THUMB_PAYLOAD".to_vec();
+    let bad_tgs_bytes = b"\x1f\x8b\x08\x00FAKE_GZIP_TGS_PAYLOAD".to_vec();
+
+    io.set_download_bytes("stk_static_file", static_webp.clone());
+    io.set_download_bytes("stk_anim_thumb", anim_thumb_webp.clone());
+    io.set_download_bytes("stk_video_thumb", video_thumb_jpeg.clone());
+    io.set_download_bytes("stk_bad_thumb", bad_tgs_bytes.clone());
+    io.set_download_bytes("stk_raw_tgs_must_not_dl", bad_tgs_bytes.clone());
+    io.set_download_bytes("stk_raw_webm_must_not_dl", b"\x1a\x45\xdf\xa3WEBM".to_vec());
+    io.set_download_bytes("stk_group_must_not_dl", static_webp.clone());
+
+    let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+
+    // 1. 静态 WebP 贴纸（带 emoji，且消息体含兼容旧字段 thumb）
+    let static_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+        "update_id": 2151,
+        "message": {
+            "message_id": 1,
+            "from": {"id": ALLOWED_UID},
+            "chat": {"id": PRIVATE_CHAT_ID, "type": "private"},
+            "sticker": {
+                "file_id": "stk_static_file",
+                "file_unique_id": "u_static",
+                "type": "regular",
+                "width": 512,
+                "height": 512,
+                "is_animated": false,
+                "is_video": false,
+                "emoji": "😊",
+                "file_size": static_webp.len()
+            }
+        }
+    }))
+    .unwrap();
+    io.push_updates(vec![static_update.into_domain()]);
+
+    let (mut s1, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
+    let user_msg1 = req1["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        user_msg1["content"],
+        serde_json::json!([
+            {
+                "type": "text",
+                "text": "<lattice-context channel=\"im/telegram:7001\">"
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/webp;base64,{}", test_base64_encode(&static_webp))
+                }
+            },
+            {
+                "type": "text",
+                "text": "[Telegram 贴纸 😊]\n</lattice-context>"
+            }
+        ]),
+        "静态 WebP 贴纸必须以 [Image(webp), Text] 发往模型"
+    );
+    write_sse_complete(&mut s1, None, "收到静态贴纸", None).await;
+    let msgs1 = io.wait_message_count(1).await;
+    assert_eq!(msgs1[0].1, "收到静态贴纸");
+
+    // 2. 动态贴纸（.tgs，带 .webp thumbnail）：只下载 thumbnail，不下载原始 .tgs
+    let anim_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+        "update_id": 2152,
+        "message": {
+            "message_id": 2,
+            "from": {"id": ALLOWED_UID},
+            "chat": {"id": PRIVATE_CHAT_ID, "type": "private"},
+            "sticker": {
+                "file_id": "stk_raw_tgs_must_not_dl",
+                "file_size": 12000,
+                "is_animated": true,
+                "is_video": false,
+                "emoji": "🎉",
+                "thumbnail": {
+                    "file_id": "stk_anim_thumb",
+                    "file_size": anim_thumb_webp.len()
+                },
+                "thumb": {
+                    "file_id": "stk_anim_thumb",
+                    "file_size": anim_thumb_webp.len()
+                }
+            }
+        }
+    }))
+    .unwrap();
+    io.push_updates(vec![anim_update.into_domain()]);
+
+    let (mut s2, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req2: serde_json::Value = serde_json::from_str(&read_http_request(&mut s2).await).unwrap();
+    let user_msg2 = req2["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        user_msg2["content"],
+        serde_json::json!([
+            {
+                "type": "text",
+                "text": "<lattice-context channel=\"im/telegram:7001\">"
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/webp;base64,{}", test_base64_encode(&anim_thumb_webp))
+                }
+            },
+            {
+                "type": "text",
+                "text": "[Telegram 动态贴纸缩略图 🎉]\n</lattice-context>"
+            }
+        ]),
+        "动态贴纸必须下载缩略图并附动态贴纸缩略图说明"
+    );
+    write_sse_complete(&mut s2, None, "收到动态贴纸缩略图", None).await;
+    let msgs2 = io.wait_message_count(2).await;
+    assert_eq!(msgs2[1].1, "收到动态贴纸缩略图");
+
+    // 3. 视频贴纸（.webm，带 .jpg thumbnail 且无 emoji）
+    let video_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+        "update_id": 2153,
+        "message": {
+            "message_id": 3,
+            "from": {"id": ALLOWED_UID},
+            "chat": {"id": PRIVATE_CHAT_ID, "type": "private"},
+            "sticker": {
+                "file_id": "stk_raw_webm_must_not_dl",
+                "is_animated": false,
+                "is_video": true,
+                "thumbnail": {
+                    "file_id": "stk_video_thumb",
+                    "file_size": video_thumb_jpeg.len()
+                }
+            }
+        }
+    }))
+    .unwrap();
+    io.push_updates(vec![video_update.into_domain()]);
+
+    let (mut s3, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req3: serde_json::Value = serde_json::from_str(&read_http_request(&mut s3).await).unwrap();
+    let user_msg3 = req3["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        user_msg3["content"],
+        serde_json::json!([
+            {
+                "type": "text",
+                "text": "<lattice-context channel=\"im/telegram:7001\">"
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/jpeg;base64,{}", test_base64_encode(&video_thumb_jpeg))
+                }
+            },
+            {
+                "type": "text",
+                "text": "[Telegram 视频贴纸缩略图]\n</lattice-context>"
+            }
+        ]),
+        "视频贴纸必须下载缩略图并附视频贴纸缩略图说明"
+    );
+    write_sse_complete(&mut s3, None, "收到视频贴纸缩略图", None).await;
+    let msgs3 = io.wait_message_count(3).await;
+    assert_eq!(msgs3[2].1, "收到视频贴纸缩略图");
+
+    // 4. 无缩略图的动态贴纸、伪装成缩略图的非图片字节、以及群组/未授权贴纸
+    let no_thumb_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+        "update_id": 2154,
+        "message": {
+            "message_id": 4,
+            "from": {"id": ALLOWED_UID},
+            "chat": {"id": PRIVATE_CHAT_ID, "type": "private"},
+            "sticker": {
+                "file_id": "stk_raw_tgs_must_not_dl",
+                "is_animated": true,
+                "is_video": false
+            }
+        }
+    }))
+    .unwrap();
+    let bad_thumb_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+        "update_id": 2155,
+        "message": {
+            "message_id": 5,
+            "from": {"id": ALLOWED_UID},
+            "chat": {"id": PRIVATE_CHAT_ID, "type": "private"},
+            "sticker": {
+                "file_id": "stk_raw_tgs_must_not_dl",
+                "is_animated": true,
+                "is_video": false,
+                "thumbnail": {
+                    "file_id": "stk_bad_thumb",
+                    "file_size": bad_tgs_bytes.len()
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let group_sticker: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+        "update_id": 2156,
+        "message": {
+            "message_id": 6,
+            "from": {"id": ALLOWED_UID},
+            "chat": {"id": -100999, "type": "supergroup"},
+            "sticker": {
+                "file_id": "stk_group_must_not_dl",
+                "is_animated": false,
+                "is_video": false
+            }
+        }
+    }))
+    .unwrap();
+    io.push_updates(vec![
+        no_thumb_update.into_domain(),
+        bad_thumb_update.into_domain(),
+        group_sticker.into_domain(),
+    ]);
+
+    let msgs_final = io.wait_message_count(5).await;
+    io.wait_offset(Some(2157)).await;
+    let rejection_replies: Vec<&str> = msgs_final[3..].iter().map(|(_, t)| t.as_str()).collect();
+    assert!(
+        rejection_replies.contains(&STICKER_WITHOUT_THUMBNAIL_REPLY),
+        "无缩略图动态贴纸必须回复固定中文提示: {rejection_replies:?}"
+    );
+    assert!(
+        rejection_replies.contains(&"不支持的图片格式，仅支持 PNG、JPEG、WebP、GIF"),
+        "伪装缩略图必须经魔数核验拒绝: {rejection_replies:?}"
+    );
+
+    let downloaded_ids: Vec<String> = io
+        .download_calls()
+        .into_iter()
+        .map(|(_, id, _)| id)
+        .collect();
+    assert_eq!(
+        downloaded_ids,
+        vec![
+            "stk_static_file".to_owned(),
+            "stk_anim_thumb".to_owned(),
+            "stk_video_thumb".to_owned(),
+            "stk_bad_thumb".to_owned(),
+        ],
+        "绝不能下载原始 .tgs/.webm 或群组贴纸"
+    );
+
+    let _ = gw_stop.send(());
+    bounded(gw_task).await.unwrap().unwrap();
+
+    // 校验台账与会话树持久化 BLOBS
+    let ledger = Ledger::open_and_prune(
+        harness.layout.clone(),
+        Utc::now(),
+        TELEGRAM_REDELIVERY_WINDOW,
+    )
+    .await
+    .unwrap();
+    let session_id = ledger
+        .bound_session(&chat_key)
+        .await
+        .expect("贴纸会话应已绑定");
+    assert!(
+        ledger
+            .inbound_record(&inbound_id_from_update_id(2151))
+            .await
+            .is_some()
+    );
+    assert!(
+        ledger
+            .inbound_record(&inbound_id_from_update_id(2152))
+            .await
+            .is_some()
+    );
+    assert!(
+        ledger
+            .inbound_record(&inbound_id_from_update_id(2153))
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        ledger
+            .inbound_record(&inbound_id_from_update_id(2154))
+            .await,
+        None,
+        "无缩略图贴纸不得写入台账"
+    );
+    assert_eq!(
+        ledger
+            .inbound_record(&inbound_id_from_update_id(2155))
+            .await,
+        None,
+        "魔数核验失败的缩略图不得写入台账"
+    );
+
+    let client = LocalClient::new(harness.layout.clone());
+    let mut observed = client.observe(session_id);
+    let user_messages = bounded(async {
+        let mut msgs = Vec::new();
+        while msgs.len() < 3 {
+            match observed.next().await {
+                Some(LocalUpdate::Entry { entry }) => {
+                    if let ConversationEntry::Input { input, .. } = *entry {
+                        msgs.push(input.message().clone());
+                    }
+                }
+                Some(_) => {}
+                None => panic!("会话观察流在收齐 3 条贴纸用户消息前意外结束"),
+            }
+        }
+        msgs
+    })
+    .await;
+    drop(observed);
+    assert_eq!(user_messages.len(), 3, "应持久化 3 轮贴纸用户消息");
+    assert_eq!(
+        user_messages[0].parts[0].semantic,
+        MessageSemantic::Image {
+            image: ImageRef::from_bytes(&static_webp).unwrap(),
+        }
+    );
+    assert_eq!(
+        user_messages[0].parts[1].semantic,
+        MessageSemantic::Text {
+            text: "[Telegram 贴纸 😊]".into(),
+        }
+    );
+    assert_eq!(
+        user_messages[1].parts[0].semantic,
+        MessageSemantic::Image {
+            image: ImageRef::from_bytes(&anim_thumb_webp).unwrap(),
+        }
+    );
+    assert_eq!(
+        user_messages[1].parts[1].semantic,
+        MessageSemantic::Text {
+            text: "[Telegram 动态贴纸缩略图 🎉]".into(),
+        }
+    );
+    assert_eq!(
+        user_messages[2].parts[0].semantic,
+        MessageSemantic::Image {
+            image: ImageRef::from_bytes(&video_thumb_jpeg).unwrap(),
+        }
+    );
+    assert_eq!(
+        user_messages[2].parts[1].semantic,
+        MessageSemantic::Text {
+            text: "[Telegram 视频贴纸缩略图]".into(),
+        }
+    );
+
+    harness.shutdown().await;
+}
+
 // 场景 14：未授权发送者或群组聊天发来图片消息时立即静默确认，零下载、零台账、零草稿会话。
 #[tokio::test]
 async fn ignores_unauthorized_or_group_image_messages_silently_with_zero_downloads() {
@@ -4236,7 +4677,7 @@ async fn ignores_unauthorized_or_group_image_messages_silently_with_zero_downloa
     ]);
 
     let replies = io.wait_message_count(1).await;
-    assert_eq!(replies[0].1, HELP_REPLY);
+    assert_eq!(replies[0].1, help_reply());
     io.wait_offset(Some(2205)).await;
     assert!(
         io.download_calls().is_empty(),
@@ -5332,7 +5773,7 @@ async fn early_closes_album_preserving_fifo_before_text_or_new_isolates_chats_an
 
 // 场景 20（相册测试 4）：整组拒绝：
 // - 9 张相册（静默到期闭合）与 10 张相册（第 10 张立即闭合）均按超过 8 张整组拒绝、零下载、只回 1 条提示；
-// - 混有视频/贴纸的相册整组拒绝 1 次、零下载、回复 UNSUPPORTED_MEDIA_REPLY。
+// - 混有视频/音频的相册整组拒绝 1 次、零下载、回复 UNSUPPORTED_MEDIA_REPLY。
 #[tokio::test(start_paused = true)]
 async fn rejects_9_and_10_image_albums_and_mixed_unsupported_albums_once_with_zero_downloads() {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
@@ -5405,7 +5846,7 @@ async fn rejects_9_and_10_image_albums_and_mixed_unsupported_albums_once_with_ze
     );
     io.wait_offset(Some(3321)).await;
 
-    // 3. 混有图片 + 视频 + 贴纸的相册：收集期内不逐条报错，600ms 闭合后整组拒绝 1 次并回复 UNSUPPORTED_MEDIA_REPLY
+    // 3. 混有图片 + 视频 + 音频的相册：收集期内不逐条报错，600ms 闭合后整组拒绝 1 次并回复 UNSUPPORTED_MEDIA_REPLY
     io.push_updates(vec![
         private_album_photo_update(
             3331,
@@ -5427,7 +5868,7 @@ async fn rejects_9_and_10_image_albums_and_mixed_unsupported_albums_once_with_ze
             PRIVATE_CHAT_ID,
             ALLOWED_UID,
             "album-mixed",
-            "sticker",
+            "audio",
         ),
     ]);
     let poll_target = io.observed_offsets.lock().unwrap().len() + 1;
@@ -5450,7 +5891,7 @@ async fn rejects_9_and_10_image_albums_and_mixed_unsupported_albums_once_with_ze
 
     assert!(
         io.download_calls().is_empty(),
-        "9 张、10 张超限与混入视频/贴纸的相册均须在静态快筛拦截，零文件下载"
+        "9 张、10 张超限与混入视频/音频的相册均须在静态快筛拦截，零文件下载"
     );
 
     let _ = gw_stop.send(());
@@ -8331,4 +8772,372 @@ async fn initialize_rejects_v1_and_corrupt_ledger_without_mutation_and_recovers_
     let _ = gw_stop_tx.send(());
     bounded(gw_task).await.unwrap().unwrap();
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_syncs_private_chat_command_menu_without_blocking_polling_and_resyncs_on_remount() {
+    let (dir, config_dir, layout, _listener) = setup_hosted_im_env(&[ALLOWED_UID]).await;
+    let io1 = Arc::new(FakeTelegramIo::default());
+    let (sync_entered_rx, release_sync_tx) = io1.install_set_my_commands_gate();
+    let io2 = Arc::new(FakeTelegramIo::default());
+    let io_slot = Arc::new(StdMutex::new(Arc::clone(&io1)));
+
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let reg = hosted_im_registration(config_dir, layout.clone(), Arc::clone(&io_slot));
+    let serve_layout = layout.clone();
+    let home = Some(dir.path().to_path_buf());
+    let daemon_task = tokio::spawn(async move {
+        lattice_server::serve_for_test_with_components(
+            serve_layout,
+            home,
+            Duration::from_secs(30),
+            stop_rx,
+            vec![reg],
+        )
+        .await
+    });
+
+    let client = LocalClient::new(layout.clone());
+    let status = wait_client_ready(&client).await;
+    assert_eq!(
+        status.components,
+        vec![lattice_ipc::ComponentStatus {
+            name: "im".into(),
+            state: lattice_ipc::ComponentState::Mounted {
+                configuration_error: None,
+            },
+        }]
+    );
+
+    // 确认 setMyCommands 已在启动后进入在途状态，且在被闸门阻塞期间不阻塞 getUpdates 与 /help 响应。
+    bounded(sync_entered_rx)
+        .await
+        .expect("启动后应立即并发发起 setMyCommands");
+    io1.push_updates(vec![private_text_update(
+        48101,
+        PRIVATE_CHAT_ID,
+        ALLOWED_UID,
+        "/help",
+    )]);
+    let replies = io1.wait_message_count(1).await;
+    assert_eq!(
+        replies[0].1.lines().collect::<Vec<_>>(),
+        vec![
+            "/new — 清除当前会话绑定，下一条消息新建会话",
+            "/cancel — 取消当前绑定会话正在执行的轮次",
+            "/status — 查看当前绑定会话的状态与设置",
+            "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/help — 显示命令说明",
+        ],
+        "setMyCommands 在途阻塞期间，/help 仍应立即返回统一命令说明"
+    );
+    io1.wait_offset(Some(48102)).await;
+
+    release_sync_tx.send(()).unwrap();
+    let expected_commands = visible_bot_commands();
+    let calls1 = io1.set_my_commands_snapshot();
+    assert_eq!(
+        calls1.len(),
+        1,
+        "首次启动成功同步后应仅调用 1 次 setMyCommands"
+    );
+    assert_eq!(calls1[0].1, expected_commands);
+    assert_eq!(calls1[0].2, TelegramBotCommandScope::AllPrivateChats);
+
+    // 热重载重新挂载新实例后，应再次向 Telegram 同步命令菜单。
+    *io_slot.lock().unwrap() = Arc::clone(&io2);
+    let mount = bounded(client.im_reload()).await.unwrap();
+    assert_eq!(mount, lattice_ipc::ImMountResult::Mounted);
+    let calls2 = io2.wait_set_my_commands_count(1).await;
+    assert_eq!(calls2.len(), 1, "重新挂载新实例应发起 1 次 setMyCommands");
+    assert_eq!(calls2[0].1, expected_commands);
+    assert_eq!(calls2[0].2, TelegramBotCommandScope::AllPrivateChats);
+
+    stop_tx.send(()).await.unwrap();
+    let exit = bounded(daemon_task).await.unwrap().unwrap();
+    assert!(exit.failure.is_none());
+}
+
+#[tokio::test]
+async fn corrupt_ledger_skips_command_menu_sync() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let im_state_dir = harness.layout.lattice_root().join("im");
+    std::fs::create_dir_all(&im_state_dir).unwrap();
+    std::fs::set_permissions(&im_state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger_path = im_state_dir.join("ledger");
+    std::fs::write(&ledger_path, b"{corrupt ledger").unwrap();
+    std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let io = Arc::new(FakeTelegramIo::default());
+    let (_gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+    let err = bounded(gw_task)
+        .await
+        .expect("台账损坏不应 panic")
+        .expect_err("台账损坏必须返回 Ledger 错误");
+    assert!(matches!(err, crate::ImGatewayError::Ledger(_)));
+    assert!(
+        io.set_my_commands_snapshot().is_empty(),
+        "台账打开失败时不得发起任何 setMyCommands 请求"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_menu_sync_retries_transient_and_rate_limit_with_exponential_backoff() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let io = Arc::new(FakeTelegramIo::default());
+
+    let scripted_errors = [
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "503 Service Unavailable".into(),
+            },
+            Duration::from_millis(200),
+        ),
+        (
+            TelegramApiError::RateLimited {
+                retry_after: None,
+                diagnostic: "429 without retry_after".into(),
+            },
+            Duration::from_millis(400),
+        ),
+        (
+            TelegramApiError::RateLimited {
+                retry_after: Some(Duration::from_secs(45)),
+                diagnostic: "429 with retry_after=45s".into(),
+            },
+            Duration::from_secs(45),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(1_600),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(3_200),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(6_400),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(12_800),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(25_600),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502 capped".into(),
+            },
+            Duration::from_secs(30),
+        ),
+    ];
+    for (err, _) in &scripted_errors {
+        io.push_set_my_commands_error(err.clone());
+    }
+
+    let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+    let mut prev_ts = io.wait_set_my_commands_count(1).await[0].0;
+
+    for (idx, (_, expected_wait)) in scripted_errors.iter().enumerate() {
+        let count_so_far = idx + 1;
+        tokio::time::advance(*expected_wait - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            io.set_my_commands_snapshot().len(),
+            count_so_far,
+            "第 {count_so_far} 次失败后的退避时长 {expected_wait:?} 未届满前不得提前重试"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let calls = io.wait_set_my_commands_count(count_so_far + 1).await;
+        let next_ts = calls[count_so_far].0;
+        assert_eq!(
+            next_ts.duration_since(prev_ts),
+            *expected_wait,
+            "第 {count_so_far} 次失败后的实际等待间隔应严格等于 {expected_wait:?}"
+        );
+        prev_ts = next_ts;
+    }
+
+    // 第 10 次调用返回 Ok(()) 后任务应立即结束，不再继续重试。
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        io.set_my_commands_snapshot().len(),
+        scripted_errors.len() + 1,
+        "setMyCommands 成功一次后应结束任务，不再继续发送请求"
+    );
+
+    let _ = gw_stop.send(());
+    bounded(gw_task).await.unwrap().unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_menu_sync_stops_on_non_retryable_errors_logs_redacted_warning_and_keeps_gateway_running()
+ {
+    const HARNESS_SECRET: &str = "999888:INTEGRATION_BOT_SECRET";
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+
+    let cases = [
+        (
+            400u16,
+            TelegramApiError::Rejected {
+                status: 400,
+                diagnostic: format!("Telegram 返回 HTTP 400：Bad Request {HARNESS_SECRET}"),
+            },
+        ),
+        (
+            401u16,
+            TelegramApiError::UnauthorizedOrInvalid {
+                status: 401,
+                diagnostic: format!("Telegram 返回 HTTP 401：Unauthorized {HARNESS_SECRET}"),
+            },
+        ),
+        (
+            403u16,
+            TelegramApiError::Rejected {
+                status: 403,
+                diagnostic: format!("Telegram 返回 HTTP 403：Forbidden {HARNESS_SECRET}"),
+            },
+        ),
+        (
+            404u16,
+            TelegramApiError::UnauthorizedOrInvalid {
+                status: 404,
+                diagnostic: format!("Telegram 返回 HTTP 404：Not Found {HARNESS_SECRET}"),
+            },
+        ),
+    ];
+
+    for (idx, (status, err)) in cases.into_iter().enumerate() {
+        let logs = CapturedTracingLogs::default();
+        let _log_guard = logs.install_thread_default();
+
+        let io = Arc::new(FakeTelegramIo::default());
+        io.push_set_my_commands_error(err);
+
+        let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+        logs.wait_contains("停止同步命令菜单").await;
+
+        let snapshot = logs.snapshot();
+        assert!(
+            snapshot.contains(&format!("status={status}")),
+            "HTTP {status} 告警日志应记录状态码: {snapshot}"
+        );
+        assert!(
+            !snapshot.contains(HARNESS_SECRET),
+            "HTTP {status} 告警日志绝不得泄露机器人凭据: {snapshot}"
+        );
+        assert!(
+            snapshot.contains("[REDACTED]"),
+            "HTTP {status} 告警日志中的凭据应替换为 [REDACTED]: {snapshot}"
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            io.set_my_commands_snapshot().len(),
+            1,
+            "HTTP {status} 属于不可重试错误，只应调用 1 次 setMyCommands"
+        );
+
+        let update_id = 48200 + i64::try_from(idx).unwrap();
+        io.push_updates(vec![private_text_update(
+            update_id,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "/help",
+        )]);
+        let replies = io.wait_message_count(1).await;
+        assert_eq!(
+            replies[0].1,
+            help_reply(),
+            "HTTP {status} 停止菜单同步后，网关必须继续正常处理私聊命令"
+        );
+
+        let _ = gw_stop.send(());
+        bounded(gw_task).await.unwrap().unwrap();
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn command_menu_sync_interrupts_inflight_and_backoff_on_stop_and_backend_stopping() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+
+    // 1. 在途 setMyCommands 被阻塞时收到组件 stop：立即中断并完成排空，不等待远端返回。
+    {
+        let io = Arc::new(FakeTelegramIo::default());
+        let (entered_rx, _hold_release_tx) = io.install_set_my_commands_gate();
+        let (gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+        let probe = bounded(probe_rx).await.unwrap();
+        bounded(entered_rx).await.unwrap();
+
+        let _ = gw_stop.send(());
+        bounded(gw_task).await.unwrap().unwrap();
+        assert!(
+            probe.is_runtime_dropped(),
+            "组件 stop 退出后不应滞留 GatewayRuntime 强引用"
+        );
+    }
+
+    // 2. 处于 3600 秒 429 retry_after 退避等待时收到组件 stop：立即退出且不再重试。
+    {
+        let io = Arc::new(FakeTelegramIo::default());
+        io.push_set_my_commands_error(TelegramApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(3600)),
+            diagnostic: "429 long wait".into(),
+        });
+        let (gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+        let probe = bounded(probe_rx).await.unwrap();
+        let _ = io.wait_set_my_commands_count(1).await;
+        tokio::task::yield_now().await;
+
+        let _ = gw_stop.send(());
+        bounded(gw_task).await.unwrap().unwrap();
+        assert!(probe.is_runtime_dropped());
+        assert_eq!(
+            io.set_my_commands_snapshot().len(),
+            1,
+            "退避期间收到组件 stop 不得触发第二次 setMyCommands"
+        );
+    }
+
+    // 3. 处于 3600 秒退避等待时收到后台整体停机信号：立即中断并排空退出。
+    {
+        let io = Arc::new(FakeTelegramIo::default());
+        io.push_set_my_commands_error(TelegramApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(3600)),
+            diagnostic: "429 long wait on backend stopping".into(),
+        });
+        let (_gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+        let probe = bounded(probe_rx).await.unwrap();
+        let _ = io.wait_set_my_commands_count(1).await;
+        tokio::task::yield_now().await;
+
+        harness.shutdown().await;
+        bounded(gw_task).await.unwrap().unwrap();
+        assert!(
+            probe.is_runtime_dropped(),
+            "后台停机退出后不应滞留 GatewayRuntime 强引用"
+        );
+        assert_eq!(io.set_my_commands_snapshot().len(), 1);
+    }
 }

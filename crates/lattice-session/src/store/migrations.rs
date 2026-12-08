@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub(super) const MIN_UPGRADE_VERSION: u32 = 11;
 
-/// 转换只持有六张业务 JSON 表；图片字节由升级框架逐条改写版本头。
+/// 转换持有七张规范 JSON 表（含 v13 起新增的 `blob_meta`）；图片原始字节由升级框架逐条改写版本头。
 pub(super) struct JsonStoreSnapshot {
     pub sessions: BTreeMap<String, serde_json::Value>,
     pub session_settings: BTreeMap<String, serde_json::Value>,
@@ -14,9 +14,11 @@ pub(super) struct JsonStoreSnapshot {
     pub configs: BTreeMap<String, serde_json::Value>,
     pub turn_index: BTreeMap<String, serde_json::Value>,
     pub invocation_index: BTreeMap<String, serde_json::Value>,
+    pub blob_meta: BTreeMap<String, serde_json::Value>,
 }
 
-pub(super) type MigrationFn = fn(&mut JsonStoreSnapshot) -> std::result::Result<(), String>;
+pub(super) type MigrationFn =
+    fn(&mut JsonStoreSnapshot, &upgrade::MigrationContext<'_>) -> std::result::Result<(), String>;
 
 #[derive(Clone, Copy)]
 pub(super) enum VersionTransition {
@@ -34,13 +36,23 @@ pub(super) struct VersionStep {
     pub transition: VersionTransition,
 }
 
-pub(super) const REGISTRY: &[VersionStep] = &[VersionStep {
-    from: 11,
-    to: 12,
-    transition: VersionTransition::Migrate(migrate_v11_to_v12),
-}];
+pub(super) const REGISTRY: &[VersionStep] = &[
+    VersionStep {
+        from: 11,
+        to: 12,
+        transition: VersionTransition::Migrate(migrate_v11_to_v12),
+    },
+    VersionStep {
+        from: 12,
+        to: 13,
+        transition: VersionTransition::Migrate(migrate_v12_to_v13),
+    },
+];
 
-fn migrate_v11_to_v12(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(), String> {
+fn migrate_v11_to_v12(
+    snapshot: &mut JsonStoreSnapshot,
+    _ctx: &upgrade::MigrationContext<'_>,
+) -> std::result::Result<(), String> {
     for node in snapshot.nodes.values_mut() {
         let node = node.as_object_mut().ok_or("nodes 记录不是 JSON 对象")?;
         match node.get("kind").and_then(serde_json::Value::as_str) {
@@ -79,6 +91,14 @@ fn migrate_v11_to_v12(snapshot: &mut JsonStoreSnapshot) -> std::result::Result<(
             }
         }
     }
+    Ok(())
+}
+
+fn migrate_v12_to_v13(
+    snapshot: &mut JsonStoreSnapshot,
+    ctx: &upgrade::MigrationContext<'_>,
+) -> std::result::Result<(), String> {
+    snapshot.blob_meta = ctx.scan_blobs_meta()?;
     Ok(())
 }
 

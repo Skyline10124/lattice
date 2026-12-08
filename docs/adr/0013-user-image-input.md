@@ -55,6 +55,7 @@ status: accepted
    - Telegram 私聊同时支持压缩照片（`message.photo` 最高分辨率项）与未压缩图片文件（`message.document` 且 `mime_type` 为四种受支持图片类型，下载后统一按文件头魔数核验）；
    - Telegram 相册多图（共享同一 `media_group_id` 的多条消息）支持收集合并为同一轮提交。
 3. 2026-11-16：维护者批准本 ADR（#415、#416）。
+4. 2026-12-04，在 #441 中确定：为消除打开会话库时全表扫描 `blobs` 导致 redb 读缓存常驻近 `1 GiB` 及冷打开耗时随历史图片线性增长的问题，新增第 9 张派生元数据表 `blob_meta`（会话库格式升至 `13` 并按 ADR 0015 登记 `v12 -> v13` 转换），`SessionStore::open` 只加载核验 `blob_meta` 并以 O(1) 校验 `blobs.len() == blob_meta.len()`、不再读取 `blobs` 数据页；`blobs` 原始字节的版本头、魔数、长度与 SHA-256 改在 `SessionRead::with_blob` 读取图片时核验；同时将 `lattice-session` 的 redb 页缓存上限设为 `32 MiB`。
 
 ## 决策
 
@@ -98,19 +99,20 @@ pub enum InputModality {
 
 - 经本地 IPC 提交时，上述单项上限与第 3 节的 IPC 单帧上限 `MAX_FRAME`（`16 MiB`）取交集生效：文本含大量需要 JSON 转义的字符时，不保证图片 `10 MiB` 与文本 `2 MiB` 能同时取满。进程内 `Service::submit` 不经 Unix socket 分帧，直接按上表四个常量与第 5 节的本地请求体预算核验。
 
-### 2. 会话库 v10 内容寻址 `blobs` 表
+### 2. 会话库内容寻址 `blobs` 与 `blob_meta` 表
 
 ```mermaid
 flowchart LR
-    Node["NODES 表<br/>Node::UserMessage"] -->|ImageRef.sha256| Blobs["BLOBS 表<br/>hex(sha256) -> 4B VERSION + 原始图片字节"]
-    Open["SessionStore::open"] -->|流式逐条校验，只留 BlobMeta| Records["内存 Records<br/>BTreeMap&lt;[u8; 32], BlobMeta&gt;"]
-    Send["模型请求发送"] -->|SessionRead 按需借用 &[u8]| Blobs
+    Node["NODES 表<br/>Node::Input / ContextOp"] -->|ImageRef.sha256| Meta["BLOB_META 表<br/>hex(sha256) -> 4B VERSION + JSON { media_type, byte_length }"]
+    Node -->|发送模型请求时按需读取| Blobs["BLOBS 表<br/>hex(sha256) -> 4B VERSION + 原始图片字节"]
+    Open["SessionStore::open"] -->|仅扫小表 + O(1) 核对 blobs.len()| Meta
+    Send["模型请求发送"] -->|SessionRead::with_blob 借用并核验 &[u8]| Blobs
 ```
 
-- **表定义与升版。** `lattice-session` 新增第 8 张 redb 表 `BLOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("blobs")`。键为 64 字符小写十六进制 SHA-256，值为 4 字节大端 `VERSION` 头加原始图片字节（不做二次 JSON 包装）。会话库 `VERSION` 从 `9` 升至 `10`，旧版本会话库按现有规则返回 `StoreError::UnsupportedVersion`。
-- **零常驻字节与流式打开校验。** 内存中的 `Records` 只保存 `BTreeMap<[u8; 32], BlobMeta { media_type: ImageMediaType, byte_length: u64 }>`，不驻留图片 `Vec<u8>`。`SessionStore::open` 遍历 `BLOBS` 表时，借用 redb 的只读切片逐条核验版本头、键格式、实际字节 SHA-256 与键一致、`0 < len <= MAX_IMAGE_BYTES` 且 `ImageMediaType::sniff` 通过，随后立即释放切片；节点校验确认所有 `Node::UserMessage` 中 `ImageRef` 的 `(sha256, media_type, byte_length)` 在 `BlobMeta` 表中均存在且完全一致。
-- **接受写入与幂等找回。** 接受事务在同一写事务中按 `sha256` 去重写入缺失的 `BLOBS` 条目，再写入只含 `ImageRef` 的 `Node::UserMessage`。因此 `ConversationEntry` 视图推送、会话分页读取与 `session log` 都不读取 `BLOBS` 表。`turn_input` 与重复 `TurnId` 的冲突判定改为比较规范化后的完整有序 `Vec<MessagePart>`：同一 `TurnId` 若文本或图片序列（顺序、数量、摘要）不一致，返回 `Conflict`。
-- **保留策略。** 与 `CONFIGS` 表相同，`BLOBS` 为内容寻址只追加表，`delete_draft` 与 `rewind` 不回收其中的条目。
+- **表定义与演化。** `lattice-session` 在 v10 新增第 8 张表 `BLOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("blobs")`（键为 64 字符小写十六进制 SHA-256，值为 4 字节大端 `VERSION` 头加原始图片字节，不做二次 JSON 包装）；v13（#441）进一步新增第 9 张派生元数据表 `BLOB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("blob_meta")`（同键，值为 4 字节大端 `VERSION` 头加规范 JSON `{ "byte_length": u64, "media_type": ... }`），并按 ADR 0015 登记 `v12 -> v13` 转换（流式扫描旧 `blobs` 派生 `blob_meta`）。
+- **零图片页扫描打开与 `32 MiB` 页缓存上限。** 内存中的 `Records` 只保存 `BTreeMap<[u8; 32], BlobMeta { media_type: ImageMediaType, byte_length: u64 }>`，不驻留图片 `Vec<u8>`。`SessionStore::open` 只遍历 `BLOB_META` 核验键格式、版本头、规范 JSON 与 `0 < byte_length <= MAX_IMAGE_BYTES`，并检查 `BLOBS` 表存在且 `blobs.len() == blob_meta.len()`，**不读取任何 `BLOBS` 数据页**；节点校验确认全部分支上 `Node::Input` 与 `Node::ContextOp`（`ReplaceInput`）中 `ImageRef` 的 `(sha256, media_type, byte_length)` 在 `BLOB_META` 中均存在且完全一致。单张图片的 4 字节版本头、`0 < len <= MAX_IMAGE_BYTES`、`ImageMediaType::sniff` 魔数、实际 SHA-256 与键一致及与 `BLOB_META` 一致性，在 `SessionRead::with_blob` 读取图片时核验。同时，`lattice-session` 将 redb 页缓存上限设为 `32 MiB`（`Builder::set_cache_size(32 * 1024 * 1024)`），防止打开或长期运行期间图片大页占满默认 `1 GiB` 读缓存。
+- **接受写入与幂等找回。** 写事务先查 `BLOB_META` 按 `sha256` 去重，缺失时在同一写事务中同步写入 `BLOB_META` 与 `BLOBS` 条目，再写入只含 `ImageRef` 的节点（`ReplaceInput` 核对既有图片也只查 `BLOB_META`）。因此 `ConversationEntry` 视图推送、会话分页读取与 `session log` 都不读取 `BLOBS` 表。`turn_input` 与重复 `TurnId` 的冲突判定比较规范化后的完整有序 `Vec<MessagePart>`：同一 `TurnId` 若文本或图片序列（顺序、数量、摘要）不一致，返回 `Conflict`。
+- **保留策略。** 与 `CONFIGS` 表相同，`BLOBS` 与 `BLOB_META` 均为内容寻址只追加表，`delete_draft` 与 `rewind` 不回收其中的条目。
 
 ### 3. IPC 保序提交与读取前帧预算校验
 
@@ -329,7 +331,7 @@ sequenceDiagram
 | 概念 | 状态持有者 | 规则执行者 | 只使用结果的组件 |
 | --- | --- | --- | --- |
 | 图片媒体类型、引用与单轮上限 | `MessageSemantic::Image` 中的 `ImageRef` | `lattice-conversation`（`ImageMediaType::sniff`、上限与保序规范化） | 会话库、IPC、协议层、CLI、TUI、IM |
-| 已接受图片的原始字节 | 会话库 `lattice.redb` 的 `BLOBS` 表（按 SHA-256 内容寻址） | `lattice-session`（流式打开校验、去重写入、只读切片借用） | `lattice-server` 发送步骤 |
+| 已接受图片的原始字节与元数据 | 会话库 `lattice.redb` 的 `BLOBS` 表与派生表 `BLOB_META`（按 SHA-256 内容寻址） | `lattice-session`（打开时核验 `BLOB_META` 与表行数、`32 MiB` 页缓存上限、同事务去重写入、`with_blob` 读时核验并借用切片） | `lattice-server` 发送步骤 |
 | IPC 提交帧编码长度 | 无状态 | `lattice-ipc::encoded_submit_len(&PlannedTurnRequest)` | `lattice-local`、`lattice-cli`、`lattice-tui` |
 | 模型输入模态能力 | `models.dev` 快照与 `providers.toml` 的 `input` 配置 | `lattice-llm`（元数据合并与 `ResolvedRequest::check_request`） | `lattice-server`、`lattice models`、TUI `/model` 列表 |
 | 模型请求协议编码与 `32 MiB` 本地预算 | 无状态 | `lattice-llm` 的同源流式协议编码器与 `ResolvedRequest::check_request` | `lattice-server` 准入与每步发送 |
@@ -342,7 +344,7 @@ sequenceDiagram
 | 方案 | 否决理由 |
 | --- | --- |
 | 图片字节直接内联在 `NODES` 表的 `Node::UserMessage` 中 | 打开会话库、读取 `session log`、按轮分页与推送 `ConversationEntry` 时都会解码并复制整包图片字节；拆入内容寻址 `BLOBS` 表后，视图与节点只传 48 字节量级的 `ImageRef` |
-| `SessionStore::open` 把 `BLOBS` 表全部读入内存 `Records` | 随历史会话增长，后台启动内存随历史图片总和线性膨胀；改为打开时逐条流式核验、只驻留 `BlobMeta` |
+| `SessionStore::open` 把 `BLOBS` 表全部读入内存 `Records`，或在打开时遍历 `BLOBS` 数据页做全量 SHA-256 校验 | redb 将键值内联在同一伙伴叶子页中，打开时即使只借用切片遍历 `BLOBS` 也会把全部历史图片页读入读缓存（默认上限 `1 GiB`）并导致冷打开耗时随历史图片线性增长（#441）；v13 改为打开时只读 `BLOB_META` 派生表并 O(1) 核对 `blobs.len()`，图片字节校验下沉到 `with_blob`，同时将 redb 缓存上限设为 `32 MiB` |
 | IPC 提交拆成 `text: String` 加 `images: Vec<...>` 两个平行字段 | 丢失“文字 A → 图 1 → 文字 B → 图 2”的交错位置关系，模型无法按位置对应上下文 |
 | 只按图片 base64 长度加文本原始字节估算 `16 MiB` IPC 帧上限 | 漏算文本的 JSON 转义（例如 `10 MiB` 图片加 `2 MiB` 双引号文本编码后约 `17.33 MiB`），单项合法却在写帧时失败；改为对 `PlannedTurnRequest` 做同构 JSON 精确计长 |
 | 在协调层另写一套累计文本与图片长度的公式预检模型请求大小 | 会漏算 `tools` schema、`ToolCall`、`ToolResult`、`Reasoning` 不透明回放状态与协议 `features`；改为复用 `lattice-llm` 同一套流式协议序列化器配合 `SizingEncoder` 计长 |

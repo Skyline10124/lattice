@@ -48,7 +48,17 @@ impl ImageReader for SessionImageReader {
         consume: &mut dyn FnMut(&[u8]) -> Result<(), LlmError>,
     ) -> Result<(), LlmError> {
         self.read
-            .with_blob(&image.sha256, |bytes| consume(bytes))
+            .with_blob(&image.sha256, |bytes| {
+                if bytes.len() as u64 != image.byte_length
+                    || lattice_conversation::ImageMediaType::sniff(bytes) != Some(image.media_type)
+                {
+                    return Err(LlmError::Other(format!(
+                        "会话库图片 {} 的载荷与引用元数据不一致",
+                        short_digest(&image.sha256)
+                    )));
+                }
+                consume(bytes)
+            })
             .map_err(|err| {
                 LlmError::Other(format!(
                     "读取会话库图片 {} 失败：{err}",

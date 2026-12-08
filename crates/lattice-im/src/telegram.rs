@@ -5,9 +5,12 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::identity::{ChatKey, InboundId, SenderKey};
+use crate::{
+    command::VISIBLE_COMMANDS,
+    identity::{ChatKey, InboundId, SenderKey},
+};
 
 /// Telegram 平台身份键前缀。
 pub(crate) const TELEGRAM_PLATFORM_PREFIX: &str = "tg";
@@ -82,19 +85,29 @@ pub(crate) enum TelegramUpdatePayload {
     Ignored,
 }
 
+/// 入站不支持媒体消息的具体原因，用于选择对应的中文回复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsupportedMediaKind {
+    /// 通用不受支持媒体或空消息（如转码动图、视频、语音、音频、非图片文档等）。
+    General,
+    /// 动态或视频贴纸未提供静态缩略图。
+    StickerWithoutThumbnail,
+}
+
 /// 解析后的 Telegram `message` 正文分类。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TelegramMessageContent {
     /// 纯文本消息。
     Text(String),
-    /// 压缩图片（`photo` 最高分辨率项）或声明 MIME 属于四种受支持图片格式的未压缩 `document`。
+    /// 压缩图片（`photo` 最高分辨率项）、声明 MIME 属于四种受支持图片格式的未压缩 `document`，
+    /// 以及静态贴纸原图或动态/视频贴纸的静态缩略图。
     Image {
         file_id: String,
         file_size: Option<u64>,
         caption: Option<String>,
     },
-    /// 贴纸、转码动图、视频、语音、音频、非图片文档或空消息等不受支持内容。
-    Unsupported,
+    /// 转码动图、视频、语音、音频、非图片文档、无静态缩略图的动态/视频贴纸或空消息等不受支持内容。
+    Unsupported(UnsupportedMediaKind),
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +138,8 @@ pub(crate) struct RawMessage {
     #[serde(default)]
     pub(crate) photo: Option<Vec<RawPhotoSize>>,
     #[serde(default)]
+    pub(crate) sticker: Option<RawSticker>,
+    #[serde(default)]
     pub(crate) document: Option<RawDocument>,
     #[serde(default)]
     pub(crate) animation: Option<RawAnimation>,
@@ -139,6 +154,21 @@ pub(crate) struct RawPhotoSize {
     pub(crate) file_id: String,
     #[serde(default)]
     pub(crate) file_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RawSticker {
+    pub(crate) file_id: String,
+    #[serde(default)]
+    pub(crate) file_size: Option<u64>,
+    #[serde(default)]
+    pub(crate) is_animated: bool,
+    #[serde(default)]
+    pub(crate) is_video: bool,
+    #[serde(default)]
+    pub(crate) thumbnail: Option<RawPhotoSize>,
+    #[serde(default)]
+    pub(crate) emoji: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +226,67 @@ fn is_gif_mime(mime: &str) -> bool {
     normalize_mime_essence(mime) == "image/gif"
 }
 
+const MAX_STICKER_EMOJI_CHARS: usize = 16;
+
+fn sanitize_sticker_emoji(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > MAX_STICKER_EMOJI_CHARS
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn format_sticker_caption(kind_label: &str, emoji: Option<&str>) -> String {
+    match sanitize_sticker_emoji(emoji) {
+        Some(clean) => format!("[{kind_label} {clean}]"),
+        None => format!("[{kind_label}]"),
+    }
+}
+
+fn parse_sticker_content(sticker: RawSticker) -> TelegramMessageContent {
+    if sticker.is_video {
+        let Some(thumb) = sticker.thumbnail else {
+            return TelegramMessageContent::Unsupported(
+                UnsupportedMediaKind::StickerWithoutThumbnail,
+            );
+        };
+        TelegramMessageContent::Image {
+            file_id: thumb.file_id,
+            file_size: thumb.file_size,
+            caption: Some(format_sticker_caption(
+                "Telegram 视频贴纸缩略图",
+                sticker.emoji.as_deref(),
+            )),
+        }
+    } else if sticker.is_animated {
+        let Some(thumb) = sticker.thumbnail else {
+            return TelegramMessageContent::Unsupported(
+                UnsupportedMediaKind::StickerWithoutThumbnail,
+            );
+        };
+        TelegramMessageContent::Image {
+            file_id: thumb.file_id,
+            file_size: thumb.file_size,
+            caption: Some(format_sticker_caption(
+                "Telegram 动态贴纸缩略图",
+                sticker.emoji.as_deref(),
+            )),
+        }
+    } else {
+        TelegramMessageContent::Image {
+            file_id: sticker.file_id,
+            file_size: sticker.file_size,
+            caption: Some(format_sticker_caption(
+                "Telegram 贴纸",
+                sticker.emoji.as_deref(),
+            )),
+        }
+    }
+}
+
 impl RawTelegramUpdate {
     /// 将 Telegram 原始更新结构转换为使用 `tg:` 身份键的网关更新。
     pub(crate) fn into_domain(self) -> TelegramUpdate {
@@ -212,6 +303,8 @@ impl RawTelegramUpdate {
                     file_size: photo.file_size,
                     caption: msg.caption,
                 }
+            } else if let Some(sticker) = msg.sticker {
+                parse_sticker_content(sticker)
             } else if msg
                 .animation
                 .as_ref()
@@ -219,7 +312,7 @@ impl RawTelegramUpdate {
             {
                 // Telegram 对服务端转码为 MP4 的动图会同时填充 animation 与 document，必须先于 document 拦截；
                 // 若未压缩 GIF 的 animation.mime_type 归一化后为 image/gif，则放行至后续 document 分支并经魔数核验。
-                TelegramMessageContent::Unsupported
+                TelegramMessageContent::Unsupported(UnsupportedMediaKind::General)
             } else if let Some(doc) = msg.document {
                 if doc
                     .mime_type
@@ -232,12 +325,12 @@ impl RawTelegramUpdate {
                         caption: msg.caption,
                     }
                 } else {
-                    TelegramMessageContent::Unsupported
+                    TelegramMessageContent::Unsupported(UnsupportedMediaKind::General)
                 }
             } else if let Some(text) = msg.text {
                 TelegramMessageContent::Text(text)
             } else {
-                TelegramMessageContent::Unsupported
+                TelegramMessageContent::Unsupported(UnsupportedMediaKind::General)
             };
 
             TelegramUpdatePayload::Message {
@@ -387,10 +480,43 @@ pub(crate) struct TelegramPollBatch {
     pub(crate) had_raw_updates: bool,
 }
 
+/// Telegram `setMyCommands` 注册的单条命令项（对应 Bot API `BotCommand`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TelegramBotCommand {
+    pub(crate) command: &'static str,
+    pub(crate) description: &'static str,
+}
+
+/// Telegram `setMyCommands` 的命令作用域（对应 Bot API `BotCommandScope`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum TelegramBotCommandScope {
+    /// 仅对所有私聊生效（`{"type": "all_private_chats"}`）。
+    AllPrivateChats,
+}
+
+/// 由平台无关的 [`VISIBLE_COMMANDS`] 投影出需注册到 Telegram 私聊菜单的命令列表。
+pub(crate) fn visible_bot_commands() -> Vec<TelegramBotCommand> {
+    VISIBLE_COMMANDS
+        .iter()
+        .map(|spec| TelegramBotCommand {
+            command: spec.name,
+            description: spec.description,
+        })
+        .collect()
+}
+
 /// `lattice-im` 中唯一的抽象接口：隔离 Telegram HTTPS 收发以便用真实 `Service` 做确定性集成测试。
 #[async_trait::async_trait]
 pub(crate) trait TelegramIo: Send + Sync {
     async fn get_updates(&self, timeout_secs: u32) -> Result<TelegramPollBatch, TelegramApiError>;
+
+    /// 向 Telegram Bot API 注册指定作用域的命令菜单（`setMyCommands`）。
+    async fn set_my_commands(
+        &self,
+        commands: &[TelegramBotCommand],
+        scope: TelegramBotCommandScope,
+    ) -> Result<(), TelegramApiError>;
 
     /// 通知平台模块这批入站身份键已完成本地确认，推进平台内部连续前缀 `offset`。
     fn acknowledge(&self, inbound_ids: &[InboundId]);
@@ -567,7 +693,7 @@ mod tests {
                     is_private: true,
                     sender: Some(SenderKey::from_platform_id("tg", "42")),
                     media_group_id: None,
-                    content: TelegramMessageContent::Unsupported,
+                    content: TelegramMessageContent::Unsupported(UnsupportedMediaKind::General),
                 },
                 "非 image/gif 的 animation（{anim_mime:?}）必须先于 document（{anim_doc_mime}）拦截为 Unsupported"
             );
@@ -614,7 +740,169 @@ mod tests {
             );
         }
 
-        // 非图片文档（PDF、SVG、缺省 MIME）、贴纸与空 photo 数组均归入 Unsupported
+        // 静态贴纸（带 emoji，且包含 Bot API 兼容旧字段 thumb 与附加字段）：取原图 file_id 与中性上下文说明
+        let static_sticker_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+            "update_id": 505,
+            "message": {
+                "message_id": 15,
+                "from": {"id": 42},
+                "chat": {"id": 42, "type": "private"},
+                "sticker": {
+                    "file_id": "stk_static_1",
+                    "file_unique_id": "u_stk_1",
+                    "type": "regular",
+                    "width": 512,
+                    "height": 512,
+                    "is_animated": false,
+                    "is_video": false,
+                    "thumbnail": {"file_id": "stk_static_thumb", "file_size": 1200},
+                    "thumb": {"file_id": "stk_static_thumb", "file_size": 1200},
+                    "emoji": "😂",
+                    "set_name": "demo_pack",
+                    "file_size": 24576
+                }
+            }
+        }))
+        .expect("构造静态贴纸更新应成功");
+        assert_eq!(
+            static_sticker_update.into_domain().payload,
+            TelegramUpdatePayload::Message {
+                chat: ChatKey::from_platform_id("tg", "42"),
+                is_private: true,
+                sender: Some(SenderKey::from_platform_id("tg", "42")),
+                media_group_id: None,
+                content: TelegramMessageContent::Image {
+                    file_id: "stk_static_1".into(),
+                    file_size: Some(24576),
+                    caption: Some("[Telegram 贴纸 😂]".into()),
+                },
+            },
+            "静态贴纸应取原图 file_id 并附带贴纸与 emoji 上下文"
+        );
+
+        // 静态贴纸缺少 emoji 或 emoji 含控制字符/过长时：退化为无 emoji 的中性标签
+        for bad_emoji in [
+            None,
+            Some("   "),
+            Some("😂\n注入"),
+            Some("12345678901234567"),
+        ] {
+            let mut sticker_obj = serde_json::json!({
+                "file_id": "stk_static_plain",
+                "width": 512,
+                "height": 512
+            });
+            if let Some(emoji) = bad_emoji {
+                sticker_obj["emoji"] = serde_json::json!(emoji);
+            }
+            let raw: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+                "update_id": 505,
+                "message": {
+                    "chat": {"id": 42, "type": "private"},
+                    "from": {"id": 42},
+                    "sticker": sticker_obj
+                }
+            }))
+            .expect("构造静态贴纸更新应成功");
+            assert_eq!(
+                raw.into_domain().payload,
+                TelegramUpdatePayload::Message {
+                    chat: ChatKey::from_platform_id("tg", "42"),
+                    is_private: true,
+                    sender: Some(SenderKey::from_platform_id("tg", "42")),
+                    media_group_id: None,
+                    content: TelegramMessageContent::Image {
+                        file_id: "stk_static_plain".into(),
+                        file_size: None,
+                        caption: Some("[Telegram 贴纸]".into()),
+                    },
+                },
+                "emoji 为 {bad_emoji:?} 时应安全退化为 [Telegram 贴纸]"
+            );
+        }
+
+        // 动态贴纸（is_animated）与视频贴纸（is_video）带 thumbnail 时：改取静态缩略图
+        for (is_animated, is_video, emoji, expected_caption) in [
+            (true, false, Some("🎉"), "[Telegram 动态贴纸缩略图 🎉]"),
+            (true, false, None, "[Telegram 动态贴纸缩略图]"),
+            (false, true, Some("🔥"), "[Telegram 视频贴纸缩略图 🔥]"),
+            (false, true, None, "[Telegram 视频贴纸缩略图]"),
+        ] {
+            let mut sticker_obj = serde_json::json!({
+                "file_id": "stk_non_static_raw",
+                "file_size": 99999,
+                "is_animated": is_animated,
+                "is_video": is_video,
+                "thumbnail": {
+                    "file_id": "stk_thumb_1",
+                    "file_size": 3456
+                },
+                "thumb": {
+                    "file_id": "stk_thumb_1",
+                    "file_size": 3456
+                }
+            });
+            if let Some(e) = emoji {
+                sticker_obj["emoji"] = serde_json::json!(e);
+            }
+            let raw: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+                "update_id": 506,
+                "message": {
+                    "chat": {"id": 42, "type": "private"},
+                    "from": {"id": 42},
+                    "sticker": sticker_obj
+                }
+            }))
+            .expect("构造带缩略图的动态或视频贴纸更新应成功");
+            assert_eq!(
+                raw.into_domain().payload,
+                TelegramUpdatePayload::Message {
+                    chat: ChatKey::from_platform_id("tg", "42"),
+                    is_private: true,
+                    sender: Some(SenderKey::from_platform_id("tg", "42")),
+                    media_group_id: None,
+                    content: TelegramMessageContent::Image {
+                        file_id: "stk_thumb_1".into(),
+                        file_size: Some(3456),
+                        caption: Some(expected_caption.into()),
+                    },
+                },
+                "is_animated={is_animated}, is_video={is_video} 带 thumbnail 时应取缩略图"
+            );
+        }
+
+        // 动态/视频贴纸缺少 thumbnail 时：归入 Unsupported(StickerWithoutThumbnail)
+        for (is_animated, is_video) in [(true, false), (false, true)] {
+            let raw: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
+                "update_id": 507,
+                "message": {
+                    "chat": {"id": 42, "type": "private"},
+                    "from": {"id": 42},
+                    "sticker": {
+                        "file_id": "stk_no_thumb",
+                        "is_animated": is_animated,
+                        "is_video": is_video,
+                        "emoji": "😅"
+                    }
+                }
+            }))
+            .expect("构造无缩略图贴纸更新应成功");
+            assert_eq!(
+                raw.into_domain().payload,
+                TelegramUpdatePayload::Message {
+                    chat: ChatKey::from_platform_id("tg", "42"),
+                    is_private: true,
+                    sender: Some(SenderKey::from_platform_id("tg", "42")),
+                    media_group_id: None,
+                    content: TelegramMessageContent::Unsupported(
+                        UnsupportedMediaKind::StickerWithoutThumbnail
+                    ),
+                },
+                "无 thumbnail 的动态或视频贴纸必须标记为 StickerWithoutThumbnail"
+            );
+        }
+
+        // 非图片文档（PDF、SVG、缺省 MIME）、语音与空 photo 数组均归入通用 Unsupported
         let unsupported_payloads = [
             serde_json::json!({
                 "update_id": 505,
@@ -646,7 +934,7 @@ mod tests {
                 "message": {
                     "chat": {"id": 42, "type": "private"},
                     "from": {"id": 42},
-                    "sticker": {"file_id": "stk_1", "width": 512, "height": 512}
+                    "voice": {"file_id": "voice_1", "duration": 3}
                 }
             }),
             serde_json::json!({
@@ -665,8 +953,8 @@ mod tests {
                 TelegramUpdatePayload::Message { content, .. } => {
                     assert_eq!(
                         content,
-                        TelegramMessageContent::Unsupported,
-                        "样本 {sample} 必须归入 Unsupported"
+                        TelegramMessageContent::Unsupported(UnsupportedMediaKind::General),
+                        "样本 {sample} 必须归入通用 Unsupported"
                     );
                 }
                 other => panic!("应解析为 Message 变体，实际: {other:?}"),

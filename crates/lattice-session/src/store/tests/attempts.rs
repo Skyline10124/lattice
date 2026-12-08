@@ -30,7 +30,7 @@ fn replay_origin_records_no_endpoint() {
     assert_eq!(
         &session[..4],
         &VERSION.to_be_bytes(),
-        "会话记录格式版本为 12"
+        "会话记录格式版本为 13"
     );
     assert_no_endpoint("会话记录", &String::from_utf8_lossy(&session[4..]));
     let mut origins = 0;
@@ -39,7 +39,7 @@ fn replay_origin_records_no_endpoint() {
         assert_eq!(
             &bytes[..4],
             &VERSION.to_be_bytes(),
-            "节点 {id:?} 格式版本为 12"
+            "节点 {id:?} 格式版本为 13"
         );
         let text = String::from_utf8_lossy(&bytes[4..]).into_owned();
         origins += text.matches("\"origin\"").count();
