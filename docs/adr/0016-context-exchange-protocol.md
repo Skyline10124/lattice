@@ -218,7 +218,9 @@ lattice-act → 后台:  done { Succeeded { content } | Failed { error } }
 
 ```text
 act 的结局:
-    if 某个子调用经对账仍不确定:      Indeterminate                    # 停止批次
+    if arguments 不是只含字符串字段 script 的对象:
+                                      Failed(invalid_arguments)        # 不启动 lattice-act
+    elif 某个子调用经对账仍不确定:    Indeterminate                    # 停止批次
     elif 取消标志已触发:              Cancelled
     elif 本轮 deadline 已到:          Deadline
     elif lattice-act 超出内存上限:    Failed(memory_limit_exceeded)
@@ -268,7 +270,7 @@ sequenceDiagram
 
 - 回执中的字段逐项转为 LATTICE 自己的类型保存，不保存协议原文；CXP 升版不因此升会话库格式。
 - 后台先提交 `Dispatched`，再发 `execute`；提交 `Settled` 之后，才把结果交回脚本。两次写入都是必要收尾，不受 Turn deadline 约束；写入失败按[事务失败](../architecture/session/concurrency.md#事务与一致性)处理，执行器随即结束 `act`，不再分发。
-- 每次 `act` 至多 256 个子调用。第 257 次不分发、不记录，脚本在该处以 `subcall_limit_exceeded` 失败。
+- 每次 `act` 至多 256 个子调用。第 257 次不分发、不记录，脚本在该处中止，`act` 以 `script_error` 失败，消息写明超出子调用上限。
 - 每次 `execute`：`remaining_ms` 为本轮 deadline 的剩余时间；`output_limit` 为 `MAX_OUTPUT_LIMIT`；`catalog_digest` 为开轮时冻结的值。
 - 节点以 `rejected` 回复 `CatalogMismatch` 或 `InvalidRequest` 时，子调用记为 Failed，确定未执行；回复 `DuplicateInvocation` 时按下面的对账规则收敛。
 - 执行器不重发子调用。
@@ -411,7 +413,9 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `lattice-cxp`（新） | CXP v2 的线格式：帧编解码，五个操作的消息，结局、回执与回执摘要的构造和截断，操作声明与类型，技能索引条目，`catalog_digest`，形状校验与上限常量，`CXP_VERSION`。另含 `act` 管道的消息类型，它们不属于 CXP，不计入版本 | 只依赖 `serde`、`serde_json` 与 `sha2`，不依赖其他 lattice crate |
 | `lattice-act`（新，二进制） | Starlark 解释器与全局环境、静态检查、说明渲染、管道读写、计数分配器与 seccomp 白名单 | `lattice-cxp`、`starlark` 与 `regex` |
 | `lattice-server` | CXP 执行器，取代 `NoTools` 成为生产执行器：`nodes.toml`、开轮、连接与对账、子调用分发、启动 `lattice-act` 与结局 | 增加 `lattice-cxp` |
-| `lattice-session` | 槽位的两种新结局与子调用记录，格式升版与转换 | 不变 |
+| `lattice-conversation` | 结果载荷的两种新结局 Cancelled 与 Deadline，`IndeterminateCause` 删除 `Cancelled`；子调用记录的值类型，供会话库与投影共用 | 不变 |
+| `lattice-session` | 槽位保存子调用记录，停止批次与停止原因的推导，格式升版与转换 | 不变 |
+| `lattice-context`、`lattice-llm` | 投影：有子调用记录的槽位投影为 `{content, effects}`，两条新的固定文案；ContextOp 不改写 effects，上下文大小计入 effects | 不变 |
 | lancet | `lancet-node` 改用 `lattice-cxp`（lancet ADR 0004） | 以 git 依赖固定到 lattice 的某个提交 |
 
 门禁：
@@ -436,6 +440,8 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 - 按槽位推送视图：先整条推，测出问题再优化。
 - 会话中途单独更换挂载：挂载随工作区映射变化，从下一轮起生效。
 - 合并两个仓库。
+- 批次中无效调用（含本轮目录之外的工具名）的反馈与继续，以及统一的模型反馈文案：#220。
+- Turn deadline 的粒度与模型输出上限的数值：#222。
 
 ## 归属
 
@@ -486,11 +492,13 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | --- | --- |
 | `lattice-cxp`、`lattice-act`（新） | 见第 12 节 |
 | `lattice-server` | CXP 执行器；删除 `NoTools`；`TurnTools::execute` 增加子调用记录接口；协调层提交子调用记录，并为全部结局写终态 |
-| `lattice-session` | 槽位结局与子调用记录、`stops_batch` 与停止原因的推导、格式升版与转换 |
-| 模型投影 | 有子调用记录的槽位投影为 `{content, effects}`；新增两条固定文案 |
+| `lattice-conversation` | 结果载荷增加 Cancelled 与 Deadline，`IndeterminateCause` 删除 `Cancelled`；子调用记录的值类型 |
+| `lattice-session` | 槽位保存子调用记录、`stops_batch` 与停止原因的推导、格式升版与转换 |
+| `lattice-context`、`lattice-llm` | 有子调用记录的槽位投影为 `{content, effects}`；新增两条固定文案；上下文大小计入 effects |
 | `lattice-ipc` | Step 条目中槽位的形状变化，协议版本递增 |
 | `lattice-tui` | 子调用行与新结局的显示 |
 | `xtask` | 第 12 节的门禁 |
+| `install.sh` 与发布包 | 增加 `lattice-act`，与 `lattice`、`lattice-daemon` 装在同一目录 |
 | 测试 | 假执行器的 `Cancelled` 与 `Deadline` 改为写终态，相关场景的断言随之修改；新增测试专用的假 CXP v2 节点 |
 | lancet | 见 lancet ADR 0004 |
 
