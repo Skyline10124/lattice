@@ -8585,6 +8585,196 @@ async fn recovers_accepted_turn_after_transient_observe_and_outcome_failures_wit
 }
 
 #[tokio::test]
+async fn initialize_rejects_v1_and_corrupt_ledger_without_mutation_and_recovers_after_upgrade() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let chat = chat_key_from_id(PRIVATE_CHAT_ID);
+    let session = new_session_id();
+    let turn_accepted = new_turn_id();
+    let turn_registered_missing = new_turn_id();
+
+    // 在真实会话库中写入已绑定的会话与一轮已完成的 Accepted 轮次，验证升级后恢复链路完整可用。
+    harness
+        .service
+        .configure(ConfigureRequest {
+            session: ConfigureSession::New(session),
+            workspace: harness.workspace.clone(),
+            agent: Some(lattice_ipc::AgentName::parse("local-test").unwrap()),
+            model: None,
+            effort: None,
+        })
+        .await
+        .unwrap();
+    let mut accepted_turn = harness
+        .service
+        .submit(TurnRequest::single(
+            turn_accepted,
+            session,
+            harness.workspace.clone(),
+            Channel::parse("im/telegram:7001").unwrap(),
+            vec![UserInputPart::Text {
+                text: "升级前已接受的轮次".into(),
+            }],
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (mut sock, _) = bounded(harness.listener.accept()).await.unwrap();
+    let _ = read_http_request(&mut sock).await;
+    write_sse_complete(&mut sock, None, "升级后补发的回复", None).await;
+    drop(sock);
+    let _ = bounded(accepted_turn.outcome()).await.unwrap();
+
+    // 1. 写入 v1 台账（含绑定 + 遗留 Accepted 与未命中后台的 Registered）
+    let chat_str = chat.to_string();
+    let v1_json = serde_json::json!({
+        "version": 1,
+        "bindings": {
+            chat_str.as_str(): session.to_string(),
+        },
+        "inbound": {
+            "tg:100": {
+                "phase": "accepted",
+                "chat": chat_str.as_str(),
+                "session": session.to_string(),
+                "turn": turn_accepted.to_string(),
+            },
+            "tg:101": {
+                "phase": "registered",
+                "chat": chat_str.as_str(),
+                "session": session.to_string(),
+                "turn": turn_registered_missing.to_string(),
+            }
+        }
+    });
+    let v1_bytes = serde_json::to_vec_pretty(&v1_json).unwrap();
+    let lattice_dir = PrivateDirectory::open_or_create(harness.layout.lattice_root()).unwrap();
+    let im_dir = lattice_dir.child(OsStr::new("im"), true).unwrap().unwrap();
+    im_dir.replace(OsStr::new("ledger"), &v1_bytes).unwrap();
+    let ledger_path = harness.layout.lattice_root().join("im/ledger");
+
+    // 2. v1 台账在 initialize() 阶段同步拒绝，不发网络请求、不改写原文件
+    let prepared_v1 = match prepare_im_gateway(
+        &harness.config_dir,
+        harness.layout.clone(),
+        harness.service.clone(),
+    ) {
+        ImBuildOutcome::Prepared(gw) => gw,
+        other => panic!("构造网关应返回 Prepared，实际：{other:?}"),
+    };
+    let Err(v1_err) = prepared_v1.initialize().await else {
+        panic!("v1 台账在 initialize 阶段必须同步报错");
+    };
+    assert_eq!(
+        v1_err.to_string(),
+        "im/ledger：台账格式过旧，请执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`"
+    );
+    assert_eq!(
+        std::fs::read(&ledger_path).unwrap(),
+        v1_bytes,
+        "v1 拒开不得改写原台账文件"
+    );
+
+    // 3. 损坏台账在 initialize() 阶段同步报损坏，不改写原文件
+    let corrupt_bytes = b"{not-json";
+    im_dir.replace(OsStr::new("ledger"), corrupt_bytes).unwrap();
+    let prepared_corrupt = match prepare_im_gateway(
+        &harness.config_dir,
+        harness.layout.clone(),
+        harness.service.clone(),
+    ) {
+        ImBuildOutcome::Prepared(gw) => gw,
+        other => panic!("构造网关应返回 Prepared，实际：{other:?}"),
+    };
+    let Err(corrupt_err) = prepared_corrupt.initialize().await else {
+        panic!("损坏台账在 initialize 阶段必须同步报错");
+    };
+    assert_eq!(
+        corrupt_err.to_string(),
+        "im/ledger：台账内容损坏（JSON 语法、字段或键约束校验失败）"
+    );
+    assert_eq!(
+        std::fs::read(&ledger_path).unwrap(),
+        corrupt_bytes,
+        "损坏台账拒开不得改写原台账文件"
+    );
+
+    // 4. 恢复 v1 并显式升级到 v2：副本为 0600 且与原文逐字节一致，升级后 initialize() + run_with_io 保留绑定并完成两条遗留恢复
+    im_dir.replace(OsStr::new("ledger"), &v1_bytes).unwrap();
+    let upgrade = crate::upgrade_ledger(&harness.layout).expect("显式升级 v1 台账应成功");
+    let expected_backup = harness.layout.lattice_root().join("im/ledger.v1.bak");
+    match upgrade {
+        lattice_ipc::StoreUpgradeResult::Upgraded { report } => {
+            assert_eq!(report.from_version, 1);
+            assert_eq!(report.to_version, 2);
+            assert_eq!(report.backup_path, expected_backup);
+        }
+        other => panic!("预期 Upgraded，实际：{other:?}"),
+    }
+    assert_eq!(std::fs::read(&expected_backup).unwrap(), v1_bytes);
+    assert_eq!(
+        std::fs::symlink_metadata(&expected_backup)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let prepared_v2 = match prepare_im_gateway(
+        &harness.config_dir,
+        harness.layout.clone(),
+        harness.service.clone(),
+    ) {
+        ImBuildOutcome::Prepared(gw) => gw,
+        other => panic!("升级后构造网关应返回 Prepared，实际：{other:?}"),
+    };
+    let initialized = prepared_v2
+        .initialize()
+        .await
+        .expect("升级到 v2 后 initialize() 必须成功");
+    let io = Arc::new(FakeTelegramIo::default());
+    let (gw_stop_tx, gw_stop_rx) = oneshot::channel::<()>();
+    let io_run = Arc::clone(&io);
+    let gw_task = tokio::spawn(async move {
+        initialized
+            .run_with_io(io_run, async move {
+                let _ = gw_stop_rx.await;
+            })
+            .await
+    });
+
+    // 验证两条遗留记录（Accepted 与 NotFound Registered）均完成补发，且 /status 证明 chat->session 绑定保留。
+    let recovered = io.wait_message_count(2).await;
+    let texts: Vec<&str> = recovered.iter().map(|(_, t)| t.as_str()).collect();
+    assert!(
+        texts.contains(&"升级后补发的回复"),
+        "升级后必须补发原 Accepted 轮次回复：{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("该消息未被执行")),
+        "升级后必须恢复原 Registered 轮次并补发未执行说明：{texts:?}"
+    );
+
+    io.push_updates(vec![private_text_update(
+        200,
+        PRIVATE_CHAT_ID,
+        ALLOWED_UID,
+        "/status",
+    )]);
+    let after_status = io.wait_message_count(3).await;
+    assert!(
+        after_status[2].1.contains(&session.to_string()),
+        "升级后原有对话会话绑定必须完整保留，实际 /status 回复：{}",
+        after_status[2].1
+    );
+
+    let _ = gw_stop_tx.send(());
+    bounded(gw_task).await.unwrap().unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn startup_syncs_private_chat_command_menu_without_blocking_polling_and_resyncs_on_remount() {
     let (dir, config_dir, layout, _listener) = setup_hosted_im_env(&[ALLOWED_UID]).await;
     let io1 = Arc::new(FakeTelegramIo::default());

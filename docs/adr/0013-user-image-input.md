@@ -296,7 +296,7 @@ sequenceDiagram
    - 下载遇到 `429`（遵守 `retry_after`）、`5xx` 或传输瞬断时，在监听停机信号的前提下有界退避重试（最多重试 3 次）；若被停机中断则直接退出且不确认平台；若重试耗尽或遇 `400`/`404` 不可恢复错误，确认全部关联 `InboundId` 并回复下载失败提示，不阻塞后续 `offset`。
    - 核验每张下载结果非空、整组累计原始字节 `<= 10 MiB`，且前 12 字节通过 `ImageMediaType::sniff`；任一项未通过时整组拒绝、确认全部关联 `InboundId` 并回复一次原因。
 3. **台账 v2 原子登记与进程内提交**：
-   - `<state-root>/lattice/im/ledger` 的 `LEDGER_VERSION` 从 `1` 升至 `2`（旧版本文件按版本不支持报错拒绝打开，不覆盖原文件），新增入站记录变体 `Merged { chat, session, turn, delivered_at }`：
+   - `<state-root>/lattice/im/ledger` 的 `LEDGER_VERSION` 从 `1` 升至 `2`（旧版本文件打开时不自动迁移、不覆盖原文件；#474 补充了显式 `v1 -> v2` 迁移路径，经 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart|install` 备份后原地升级，详见[IM 台账格式升级与迁移](../architecture/im.md#im-台账格式升级与迁移)），新增入站记录变体 `Merged { chat, session, turn, delivered_at }`：
      - 单条消息登记 `InboundId -> Registered { chat, session, turn }`；
      - 多图相册在**同一次台账原子替换**中，将最小 `update_id` 对应的首条 `InboundId` 登记为 `Registered { chat, session, turn }`（无绑定时同时写入 `chat -> session`），将其余同组 `InboundId` 登记为 `Merged { chat, session, turn, delivered_at: now }`；
      - 台账落盘成功后，一次性确认本条或本组全部 `InboundId`。台账仍只存身份键、相位与时间戳，不写入图片字节或说明文字。

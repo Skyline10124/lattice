@@ -4,7 +4,7 @@
 //! `lattice daemon` 子命令组分派与状态输出渲染。
 
 mod install;
-mod store_upgrade;
+pub(crate) mod store_upgrade;
 
 use std::{io::Write, process::ExitCode};
 

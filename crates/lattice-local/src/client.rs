@@ -8,11 +8,11 @@ use std::{path::PathBuf, time::Duration};
 use lattice_ipc::{
     Acceptance, AuthKey, AuthRemoval, AuthStatus, ConfigureReply, ConfigureRequest, ContextOpReply,
     ContextOpRequest, DaemonStatus, FeedReply, FeedRequest, HISTORY_TURNS, ImAuthRemoveReply,
-    ImAuthSetReply, ImAuthStatus, ImMountResult, InspectReply, LocalError, LocalErrorKind,
-    LocalHistory, ModelCandidateQuery, ModelCandidates, NodeId, RecoveryCause, Request, Response,
-    Result, RevocationStatus, SessionHead, SessionId, SessionListRow, SessionLog, SessionRecord,
-    SessionUsage, TriggerRequest, TurnDetail, TurnId, TurnLookup, TurnRequest, ViewUpdate, ipc,
-    require_chatgpt,
+    ImAuthSetReply, ImAuthStatus, ImLedgerUpgradeReply, ImMountResult, InspectReply, LocalError,
+    LocalErrorKind, LocalHistory, ModelCandidateQuery, ModelCandidates, NodeId, RecoveryCause,
+    Request, Response, Result, RevocationStatus, SessionHead, SessionId, SessionListRow,
+    SessionLog, SessionRecord, SessionUsage, TriggerRequest, TurnDetail, TurnId, TurnLookup,
+    TurnRequest, ViewUpdate, ipc, require_chatgpt,
 };
 use lattice_store::StateLayout;
 use tokio::net::UnixStream;
@@ -114,6 +114,22 @@ impl LocalClient {
     pub async fn upgrade_store(&self) -> Result<lattice_ipc::StoreUpgradeResult> {
         match self.call(Request::UpgradeStore {}).await? {
             Response::UpgradeStore(result) => Ok(result),
+            _ => Err(protocol()),
+        }
+    }
+
+    /// 查询 IM 台账格式；不自动升级，若后台正在升级台账或重载 IM 则串行等待。
+    pub async fn im_ledger_format(&self) -> Result<lattice_ipc::StoreFormatStatus> {
+        match self.call(Request::ImLedgerFormat {}).await? {
+            Response::ImLedgerFormat(status) => Ok(status),
+            _ => Err(protocol()),
+        }
+    }
+
+    /// 单次请求升级 IM 台账（并在成功时附带重新挂载结果），不重试，也不自动重新查询。
+    pub async fn upgrade_im_ledger(&self) -> Result<ImLedgerUpgradeReply> {
+        match self.call(Request::UpgradeImLedger {}).await? {
+            Response::UpgradeImLedger(reply) => Ok(reply),
             _ => Err(protocol()),
         }
     }

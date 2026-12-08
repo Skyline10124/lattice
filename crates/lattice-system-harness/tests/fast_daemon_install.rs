@@ -517,7 +517,7 @@ impl CompatiblePeerFixture {
 
         let handle = std::thread::spawn(move || -> Result<(), String> {
             let operations = if expect_store_format {
-                vec!["status", "store_format"]
+                vec!["status", "store_format", "im_ledger_format"]
             } else {
                 vec!["status"]
             };
@@ -582,10 +582,14 @@ impl CompatiblePeerFixture {
                 if request != serde_json::json!({"operation": operation}) {
                     return Err(format!("预期 {operation} 请求，实际：{request}"));
                 }
-                let response = if operation == "store_format" {
-                    serde_json::json!({"response":"store_format", "value":{"status":"not_initialized"}})
-                } else {
-                    serde_json::json!({
+                let response = match operation {
+                    "store_format" => {
+                        serde_json::json!({"response":"store_format", "value":{"status":"not_initialized"}})
+                    }
+                    "im_ledger_format" => {
+                        serde_json::json!({"response":"im_ledger_format", "value":{"status":"not_initialized"}})
+                    }
+                    _ => serde_json::json!({
                         "response": "status",
                         "value": {
                             "epoch": "epoch-diff-build",
@@ -597,7 +601,7 @@ impl CompatiblePeerFixture {
                             "unconfirmed_operations": 0,
                             "components": [],
                         },
-                    })
+                    }),
                 };
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "message_id": 0,
@@ -2682,4 +2686,165 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
 #[test]
 fn fast_daemon_store_upgrade_from_v12_fixture() {
     check_daemon_store_upgrade_fixture(12);
+}
+
+#[test]
+fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
+    let spec = ScenarioSpec::direct_local("fast-daemon-restart-im-ledger-upgrade");
+    let world = ScenarioWorld::new(&spec.name).expect("创建场景世界");
+    let budget = world.budget(&spec);
+    let mut evidence = ScenarioEvidence::new(&world, &spec.name, std::iter::empty::<String>())
+        .expect("创建场景证据");
+
+    world.set_env("SSL_CERT_FILE", "/nonexistent-cert");
+    world.set_env("SSL_CERT_DIR", "/nonexistent-dir");
+
+    let result: Result<(), String> = (|| {
+        let rig = InstallRig::setup(&world, "restart-im-ledger", true)?;
+        world
+            .start_daemon()
+            .map_err(|e| format!("启动场景后台失败：{e}"))?;
+
+        // 配置 IM 平台与凭据
+        let im_cfg_dir = world.home().join(".lattice/im");
+        fs::create_dir_all(&im_cfg_dir).map_err(|e| format!("创建 IM 配置目录失败：{e}"))?;
+        fs::set_permissions(
+            world.home().join(".lattice"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::set_permissions(&im_cfg_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let escaped_ws = world
+            .project_dir()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+        let cfg = format!(
+            "[telegram]\nallowed_senders = [42]\nworkspace = \"{escaped_ws}\"\nagent = \"assistant\"\n"
+        );
+        let cfg_path = im_cfg_dir.join("config.toml");
+        fs::write(&cfg_path, cfg).map_err(|e| e.to_string())?;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+
+        let driver = LatticeDriver::from_env().map_err(|e| e.to_string())?;
+        let set_tok = driver
+            .run_with_stdin(
+                &world,
+                &LatticeCommand {
+                    args: vec!["im".into(), "auth".into(), "set".into(), "telegram".into()],
+                    timeout: Some(budget.cap_timeout(spec.step_timeout())),
+                },
+                b"123456:FAKE_RESTART_IM_TOKEN\n",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_exit_code(&set_tok, 0).map_err(|e| e.to_string())?;
+
+        // 写入 v1 IM 台账并设置 0700 / 0600 权限
+        let im_state_dir = world.session_store_dir().join("im");
+        fs::create_dir_all(&im_state_dir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&im_state_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let ledger_path = im_state_dir.join("ledger");
+        let backup_path = im_state_dir.join("ledger.v1.bak");
+        let v1_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "bindings": { "tg:42": "01960000000070008000000000000099" },
+            "inbound": {}
+        }))
+        .map_err(|e| e.to_string())?;
+        let write_v1 = || -> Result<(), String> {
+            let _ = fs::remove_file(&backup_path);
+            fs::write(&ledger_path, &v1_bytes).map_err(|e| e.to_string())?;
+            fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())
+        };
+
+        // 1. 仅 IM 台账为 v1（无会话库）：`daemon restart --upgrade-store` 退出 0 并自动重挂 IM
+        write_v1()?;
+        rig.clear_systemctl_log();
+        let out_ok = rig.run_lattice(
+            &world,
+            &["daemon", "restart", "--upgrade-store"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command(
+            "仅 IM 台账 v1 时执行 daemon restart --upgrade-store",
+            &out_ok,
+        );
+        assert_exit_code(&out_ok, 0).map_err(|e| e.to_string())?;
+        assert_full_output(
+            &out_ok.stdout,
+            &format!(
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                backup_path.display()
+            ),
+            "stdout",
+        )?;
+        assert_full_output(&out_ok.stderr, "", "stderr")?;
+        if fs::read(&backup_path).map_err(|e| e.to_string())? != v1_bytes {
+            return Err("daemon restart 应保存逐字节一致的 ledger.v1.bak".into());
+        }
+        let status_ok = rig.run_lattice(
+            &world,
+            &["daemon", "status"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        assert_exit_code(&status_ok, 0).map_err(|e| e.to_string())?;
+        assert_stdout_has_line(&status_ok, "  im：已挂载")?;
+
+        // 2. 双存储独立推进：同时放置 v10 会话库（无法升级）与 v1 IM 台账 -> 会话库报错退出 1，但 IM 台账仍完成升级并挂载
+        write_v1()?;
+        let store_path = world.session_store_dir().join("lattice.redb");
+        support::write_meta_only_store(&store_path, 10)?;
+        rig.clear_systemctl_log();
+        let out_dual = rig.run_lattice(
+            &world,
+            &["daemon", "restart", "--upgrade-store"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command(
+            "会话库 v10 受阻且 IM 台账 v1 可升时执行 daemon restart --upgrade-store",
+            &out_dual,
+        );
+        assert_exit_code(&out_dual, 1).map_err(|e| e.to_string())?;
+        assert_full_output(
+            &out_dual.stdout,
+            &format!(
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                backup_path.display()
+            ),
+            "stdout",
+        )?;
+        assert_full_output(
+            &out_dual.stderr,
+            &format!(
+                "错误：会话库格式过旧，无法升级\n会话库保持原样，但当前版本的 LATTICE 无法读取已有会话\n若要开始使用新的会话库，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次新建会话时，LATTICE 会自动创建新的会话库\n",
+                store_path.display()
+            ),
+            "stderr",
+        )?;
+        let upgraded_ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if upgraded_ledger["version"] != 2 {
+            return Err(format!(
+                "会话库受阻时 IM 台账仍应升级到 v2，实际：{upgraded_ledger}"
+            ));
+        }
+        let status_dual = rig.run_lattice(
+            &world,
+            &["daemon", "status"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        assert_exit_code(&status_dual, 0).map_err(|e| e.to_string())?;
+        assert_stdout_has_line(&status_dual, "  im：已挂载")?;
+
+        world
+            .stop_daemon()
+            .map_err(|e| format!("停止场景后台失败：{e:?}"))?;
+        Ok(())
+    })();
+    evidence.finish_report(result.err()).unwrap();
 }

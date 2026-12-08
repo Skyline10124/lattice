@@ -1631,3 +1631,381 @@ async fn component_never_launches_after_backend_stopping_takes_effect() {
     let exit = handle.await.unwrap().unwrap();
     assert!(exit.failure.is_none());
 }
+
+#[tokio::test]
+async fn with_init_failure_panic_and_stopping_never_expose_mounted_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StateLayout::in_state_root(dir.path());
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_cl = phase.clone();
+    let run_invoked = Arc::new(AtomicUsize::new(0));
+    let run_invoked_cl = run_invoked.clone();
+    let init_blocked = Arc::new(Notify::new());
+    let init_blocked_cl = init_blocked.clone();
+    let (init_release_tx, init_release_rx) = oneshot::channel::<()>();
+    let init_release = Arc::new(Mutex::new(Some(init_release_rx)));
+    let init_release_cl = init_release.clone();
+
+    let reg = ComponentRegistration::new("im", move |_service| {
+        let p = phase_cl.fetch_add(1, Ordering::SeqCst);
+        let run_cl = run_invoked_cl.clone();
+        let blocked_cl = init_blocked_cl.clone();
+        let release_cl = init_release_cl.clone();
+        ComponentBuildOutcome::Component(PreparedComponent::with_init(move || async move {
+            match p {
+                0 => Err("im/ledger：台账格式过旧，请执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`".to_owned()),
+                1 => panic!("INIT_PANIC_SECRET_TOKEN_SHOULD_NOT_LEAK"),
+                _ => {
+                    blocked_cl.notify_one();
+                    let rx = release_cl.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(move |stop: super::ComponentStop| async move {
+                        run_cl.fetch_add(1, Ordering::SeqCst);
+                        stop.await;
+                        Ok(())
+                    })
+                }
+            }
+        }))
+    });
+    let remount_handle = reg.remount_handle();
+
+    let serve_layout = layout.clone();
+    let home = Some(dir.path().to_path_buf());
+    let mut handle = tokio::spawn(async move {
+        serve_for_test_with_components(
+            serve_layout,
+            home,
+            Duration::from_secs(60),
+            stop_rx,
+            vec![reg],
+        )
+        .await
+    });
+
+    let client = LocalClient::new(layout);
+    wait_ready(&client).await;
+    remount_handle.wait_idle_for_test().await;
+
+    // 阶段 0：初始挂载 init 返回 Err，状态直接为 Unmounted，从未进入 Mounted
+    let status0 = client.status().await.unwrap();
+    assert_eq!(
+        status0.components,
+        vec![ComponentStatus {
+            name: "im".into(),
+            state: ComponentState::Unmounted {
+                reason: "im/ledger：台账格式过旧，请执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`".into(),
+            },
+        }]
+    );
+
+    // 阶段 1：im_reload 时 init 发生 panic，同步返回 Unmounted 且不暴露原始 panic 载荷
+    let reload1 = client.im_reload().await.unwrap();
+    assert_eq!(
+        reload1,
+        ImMountResult::Unmounted {
+            reason: "组件任务发生 panic".into(),
+        }
+    );
+    assert_eq!(
+        client.status().await.unwrap().components,
+        vec![ComponentStatus {
+            name: "im".into(),
+            state: ComponentState::Unmounted {
+                reason: "组件任务发生 panic".into(),
+            },
+        }]
+    );
+
+    // 阶段 2：init 阻塞期间触发停机，第 3 步严格以 10 秒封顶中止 init 且绝不启动 run
+    let client_reload = client.clone();
+    let reload2_task = tokio::spawn(async move { client_reload.im_reload().await });
+    init_blocked.notified().await;
+
+    tokio::time::pause();
+    let stop_started = tokio::time::Instant::now();
+    stop_tx.send(()).await.unwrap();
+    tokio::task::yield_now().await;
+
+    let reload2_err = reload2_task.await.unwrap().unwrap_err();
+    assert_eq!(reload2_err.kind, LocalErrorKind::Stopping);
+
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !handle.is_finished(),
+        "未满 10 秒时停机第 3 步必须等待在途 init 完成"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(stop_started.elapsed(), Duration::from_secs(10));
+    tokio::time::resume();
+
+    let exit = tokio::time::timeout(Duration::from_millis(500), &mut handle)
+        .await
+        .expect("第 3 步满 10 秒后必须中止阻塞的 init 并完成退场")
+        .unwrap()
+        .unwrap();
+    let _ = init_release_tx.send(());
+    assert!(exit.failure.is_none());
+    assert_eq!(
+        run_invoked.load(Ordering::SeqCst),
+        0,
+        "init 失败、panic 或停机中止后绝不得启动运行实例"
+    );
+}
+
+#[tokio::test]
+async fn component_storage_upgrade_serializes_remount_waits_in_drain_and_counts_unknown() {
+    use lattice_ipc::{
+        ImLedgerUpgradeReply, StoreFormatStatus, StoreUpgradePlan, StoreUpgradeReport,
+        StoreUpgradeResult,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StateLayout::in_state_root(dir.path());
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+
+    let upgraded_flag = Arc::new(AtomicBool::new(false));
+    let upgrade_calls = Arc::new(AtomicUsize::new(0));
+    let upgrade_entered = Arc::new(Notify::new());
+    let (upgrade_release_tx, upgrade_release_rx) = std::sync::mpsc::channel::<()>();
+    let upgrade_release = Arc::new(Mutex::new(Some(upgrade_release_rx)));
+    let return_unknown = Arc::new(AtomicBool::new(false));
+    let build_observed_upgraded = Arc::new(AtomicBool::new(false));
+
+    let upgraded_for_build = upgraded_flag.clone();
+    let observed_for_build = build_observed_upgraded.clone();
+    let upgraded_for_query = upgraded_flag.clone();
+    let upgraded_for_upg = upgraded_flag.clone();
+    let calls_for_upg = upgrade_calls.clone();
+    let entered_for_upg = upgrade_entered.clone();
+    let release_for_upg = upgrade_release.clone();
+    let unknown_for_upg = return_unknown.clone();
+
+    let backup_path = dir.path().join("lattice/im/ledger.v1.bak");
+    let backup_q = backup_path.clone();
+    let backup_u = backup_path.clone();
+
+    let reg = ComponentRegistration::new("im", move |_service| {
+        let is_upgraded = upgraded_for_build.load(Ordering::SeqCst);
+        observed_for_build.store(is_upgraded, Ordering::SeqCst);
+        ComponentBuildOutcome::Component(PreparedComponent::with_init(move || async move {
+            if !is_upgraded {
+                return Err("im/ledger：台账格式过旧".into());
+            }
+            Ok(move |stop: super::ComponentStop| async move {
+                stop.await;
+                Ok(())
+            })
+        }))
+    })
+    .with_storage(
+        move || {
+            if upgraded_for_query.load(Ordering::SeqCst) {
+                Ok(StoreFormatStatus::Current { version: 2 })
+            } else {
+                Ok(StoreFormatStatus::UpgradeAvailable {
+                    plan: StoreUpgradePlan {
+                        from_version: 1,
+                        to_version: 2,
+                        backup_path: backup_q.clone(),
+                        old_backups: Vec::new(),
+                    },
+                })
+            }
+        },
+        move || {
+            let n = calls_for_upg.fetch_add(1, Ordering::SeqCst);
+            entered_for_upg.notify_one();
+            if n == 0
+                && let Some(rx) = release_for_upg.lock().unwrap().take()
+            {
+                let _ = rx.recv();
+            }
+            if unknown_for_upg.load(Ordering::SeqCst) {
+                return Ok(StoreUpgradeResult::CommitOutcomeUnknown {
+                    from_version: 1,
+                    to_version: 2,
+                    backup_path: backup_u.clone(),
+                    reason: "模拟重同步失败".into(),
+                    store: None,
+                });
+            }
+            upgraded_for_upg.store(true, Ordering::SeqCst);
+            Ok(StoreUpgradeResult::Upgraded {
+                report: StoreUpgradeReport {
+                    from_version: 1,
+                    to_version: 2,
+                    backup_path: backup_u.clone(),
+                    removed_old_backups: Vec::new(),
+                    cleanup_warnings: Vec::new(),
+                },
+            })
+        },
+    );
+    let remount_handle = reg.remount_handle();
+
+    let serve_layout = layout.clone();
+    let home = Some(dir.path().to_path_buf());
+    let handle = tokio::spawn(async move {
+        serve_for_test_with_components(
+            serve_layout,
+            home,
+            Duration::from_secs(60),
+            stop_rx,
+            vec![reg],
+        )
+        .await
+    });
+
+    let client = LocalClient::new(layout);
+    wait_ready(&client).await;
+    remount_handle.wait_idle_for_test().await;
+
+    // 1. 初始查询为 UpgradeAvailable，组件状态为 Unmounted
+    assert!(matches!(
+        client.im_ledger_format().await.unwrap(),
+        StoreFormatStatus::UpgradeAvailable { .. }
+    ));
+
+    // 2. 启动升级并在阻塞钩子中卡住：验证并发升级被拒绝，并发 im_reload 串行等待至升级完成后再执行
+    let c1 = client.clone();
+    let upg_task = tokio::spawn(async move { c1.upgrade_im_ledger().await });
+    upgrade_entered.notified().await;
+
+    let dup_err = client
+        .upgrade_im_ledger()
+        .await
+        .expect_err("并发 UpgradeImLedger 必须被拒绝");
+    assert_eq!(dup_err.kind, LocalErrorKind::StoreUnavailable);
+    assert_eq!(dup_err.message, "IM 台账正在升级，请稍后重试");
+
+    let c2 = client.clone();
+    let concurrent_reload = tokio::spawn(async move { c2.im_reload().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !concurrent_reload.is_finished(),
+        "升级持有 op_lock 期间，并发 im_reload 必须串行等待"
+    );
+
+    // 放行升级：返回 Upgraded + Some(Mounted)，随后并发 reload 也看到已升级的 v2 并返回 Mounted
+    upgrade_release_tx.send(()).unwrap();
+    let reply: ImLedgerUpgradeReply = upg_task.await.unwrap().unwrap();
+    assert!(matches!(reply.result, StoreUpgradeResult::Upgraded { .. }));
+    assert_eq!(reply.mount, Some(ImMountResult::Mounted));
+    assert_eq!(
+        concurrent_reload.await.unwrap().unwrap(),
+        ImMountResult::Mounted
+    );
+    assert!(build_observed_upgraded.load(Ordering::SeqCst));
+    assert_eq!(
+        client.im_ledger_format().await.unwrap(),
+        StoreFormatStatus::Current { version: 2 }
+    );
+
+    // 3. 再次调用升级模拟 CommitOutcomeUnknown：不重挂（mount=None）且 unconfirmed_operations 加 1
+    return_unknown.store(true, Ordering::SeqCst);
+    let unknown_reply = client.upgrade_im_ledger().await.unwrap();
+    assert!(matches!(
+        unknown_reply.result,
+        StoreUpgradeResult::CommitOutcomeUnknown { .. }
+    ));
+    assert_eq!(unknown_reply.mount, None);
+    let st = client.status().await.unwrap();
+    assert_eq!(st.unconfirmed_operations, 1);
+
+    stop_tx.send(()).await.unwrap();
+    let exit = handle.await.unwrap().unwrap();
+    assert!(exit.failure.is_none());
+}
+
+#[tokio::test]
+async fn stop_drain_waits_for_active_im_ledger_upgrade_before_finishing() {
+    use lattice_ipc::{StoreFormatStatus, StoreUpgradeReport, StoreUpgradeResult};
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StateLayout::in_state_root(dir.path());
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+
+    let entered_cl = entered.clone();
+    let release_cl = release.clone();
+    let backup = dir.path().join("lattice/im/ledger.v1.bak");
+
+    let reg = ComponentRegistration::new("im", |_service| ComponentBuildOutcome::Disabled)
+        .with_storage(
+            || Ok(StoreFormatStatus::NotInitialized),
+            move || {
+                entered_cl.notify_one();
+                if let Some(rx) = release_cl.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(StoreUpgradeResult::Upgraded {
+                    report: StoreUpgradeReport {
+                        from_version: 1,
+                        to_version: 2,
+                        backup_path: backup.clone(),
+                        removed_old_backups: Vec::new(),
+                        cleanup_warnings: Vec::new(),
+                    },
+                })
+            },
+        );
+    let remount_handle = reg.remount_handle();
+
+    let serve_layout = layout.clone();
+    let home = Some(dir.path().to_path_buf());
+    let mut handle = tokio::spawn(async move {
+        serve_for_test_with_components(
+            serve_layout,
+            home,
+            Duration::from_secs(60),
+            stop_rx,
+            vec![reg],
+        )
+        .await
+    });
+
+    let client = LocalClient::new(layout);
+    wait_ready(&client).await;
+    remount_handle.wait_idle_for_test().await;
+
+    let c1 = client.clone();
+    let upg_task = tokio::spawn(async move { c1.upgrade_im_ledger().await });
+    entered.notified().await;
+
+    // 停机期间排空必须等待在途 IM 台账磁盘升级完成，且停机完成后不重挂（mount=None）
+    stop_tx.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !handle.is_finished(),
+        "在途 IM 台账升级未完成前，后台排空不得提前结束"
+    );
+
+    release_tx.send(()).unwrap();
+    let reply = upg_task.await.unwrap().unwrap();
+    assert!(matches!(reply.result, StoreUpgradeResult::Upgraded { .. }));
+    assert_eq!(
+        reply.mount, None,
+        "后台已进入停机，升级落盘后不得再启动新 IM 实例"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(2), &mut handle)
+        .await
+        .expect("升级结束后排空应立即完成")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.drain, super::DrainOutcome::Completed);
+    assert!(exit.failure.is_none());
+}
