@@ -85,7 +85,9 @@ CLI 的 `lattice session` 子命令为 `send`、`feed`、`context-op`、`trigger
 
 输出写明身份的 `submit` 之后，这次提交以一条回执结束（进程被杀除外）。回执的 `result` 为 `accepted`（带接受的这一轮）、`rejected`（带拒绝的错误）、`not_accepted` 或 `unknown`（结果不明，可带错误）；`recovered` 表示结果来自按 TurnId 查询。后台的拒绝（包括 `configure` 与提交的配置错误）是 `rejected`。`rejected` 的错误为 BadRequest（含配置拒绝）、NotFound 或 Conflict 时退出 2，为其他种类（如 Busy、Stopping）时退出 1；`configure` 被拒与提交被拒按同一规则。`not_accepted` 表示确定未被接受，有三种来源：按 TurnId 查询为 NotFound，取消发生在请求写出之前、请求没有发出，或前置 `configure` 结果为 `unknown`、提交未发出。`error` 记录只用于不属于这次提交的错误，例如生成身份之前的使用错误、观察时后台回复的错误；`sending` 要写完整的 SessionId，`--session` 的前缀在生成身份之前解析，解析失败也是 `error` 记录。回执为 `not_accepted` 或 `unknown` 时退出 1。
 
-`session turn` 的详情（含 `--json`）给出 `TurnSummary`，并按步骤序号列出该 Turn 的全部 Step 节点：节点序号、`progress` 及其给出的结束方式与原因，每次尝试的 `progress` 及其给出的终态与原因，以及各槽位的 `progress` 及其给出的结果。它不按路径读取对话。命令行按 TurnId 读取一个 Turn 的全部 Step 只有这一个入口；观察中的 Step 节点随视图推送，见[观察与重连](recovery.md#观察与重连)。输出不含冻结配置中的秘密。不带 `--follow` 而请求仍在准入时，`session turn` 输出一行在途说明，`--json` 时输出 `{"status":"in_flight","turn_id":…}`，都退出 0。
+人类可读跟随输出按节点与请求序号补齐持久停止正文，前后请求正文间空一行；每次停止正文输出后刷新 stdout，并在 stderr 输出一次 `提示：第 {n} 次请求已中断，回复不完整`，序号从 1 开始。`--json` 沿用上述记录，停止正文由 `entry.step.attempts[*].end.partial_text` 承载。
+
+`session turn` 的详情（含 `--json`）给出 `TurnSummary`，并按步骤序号列出该 Turn 的全部 Step 节点：节点序号、`progress` 及其给出的结束方式与原因，每次尝试的 `progress` 及其给出的终态与原因，以及各槽位的 `progress` 及其给出的结果。停止尝试携带 `partial_text`；有非空停止正文时，人类可读详情在原有 `  attempt <序号>: <JSON>` 行后追加四空格缩进的 `第 {n} 次请求已中断，回复不完整：<JSON 字符串>` 子行，正文中的换行按 JSON 转义。它不按路径读取对话。命令行按 TurnId 读取一个 Turn 的全部 Step 只有这一个入口；观察中的 Step 节点随视图推送，见[观察与重连](recovery.md#观察与重连)。输出不含冻结配置中的秘密。不带 `--follow` 而请求仍在准入时，`session turn` 输出一行在途说明，`--json` 时输出 `{"status":"in_flight","turn_id":…}`，都退出 0。
 
 `session turn --follow` 所跟的一轮有 Owner 执行时一定在当前位置（执行中 `rewind` 与同会话的新提交都返回 Busy），视图开头就给得到它的条目。这一轮已结束（已关闭，或未关闭而没有 Owner）时，若视图开头给出的条目里有它带 `TurnSummary` 的最后一步，照常输出这一轮的记录；否则（之后又跑了 10 轮以上，退回到这一轮中途，或最后一步已不在当前路径上）只给结局，不给回复正文：按 `session turn` 的详情输出（`--json` 时是同样的一行），退出码按最新结局。
 
@@ -105,6 +107,6 @@ LocalTurn 交付提交与取消的回执。普通退出使用 `detach` 取得最
 
 当前位置为根、`Input` 或 `ContextOp`（尚未到达该分支上任何 `Step 0`）时，仅汇总其祖先路径上已存在的轮次；若祖先路径无任何 `Step`，`turns` 为空、`path_total` 为空和，`session_total` 仍包含已有分支；路径止于 `Reserved` Step 0 时保留该轮，没有尝试的空和由 `attempts=0` 表达。Sent 与执行者消失后留下的尝试同样参与汇总。
 
-会话库严格打开并校验成功后，身份解析与用量读取只读取 Session 记录、身份键和会话节点的扁平轻量计量投影，零缓冲跳过 `input`、`op`、`reply`、`slots` 与 `config_digest` 等正文或配置载荷。需要打开会话库时，仍按[存储合同](../storage.md#身份版本与打开)执行全库解码与校验。
+会话库严格打开并校验成功后，身份解析与用量读取只读取 Session 记录、身份键和会话节点的扁平轻量计量投影，零缓冲跳过 `input`、`op`、`reply`、`partial_text`、`slots` 与 `config_digest` 等正文或配置载荷。需要打开会话库时，仍按[存储合同](../storage.md#身份版本与打开)执行全库解码与校验。
 
 `lattice session usage <SESSION_ID>` 的文本表首列在 `NODE` 表头下显示 `@<start_node>`，随后逐轮列出 `TURN`、模型、五项计数、尝试数与费用，末尾两行为“当前路径合计”和“全会话合计”，分别对应 JSON 的 `path_total` 与 `session_total`。逐轮明细只列当前路径，所以 `session_total` 可能大于逐轮之和。单项计数没有任何尝试报告时显示 `-`，已知零显示 `0`，溢出的小计附 `(overflow)`；金额格只按[费用估算](../llm/usage.md#费用估算)显示确切、估算或未知，不附 `(partial)`。全局 `--json` 输出上述一个结构化对象；读取成功退出 0，身份解析和错误分类沿用其他会话查询。

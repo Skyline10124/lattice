@@ -435,7 +435,7 @@ pub(crate) fn compose_final_reply(outcome: &InProcessTurnOutcome, redactor: &ImR
             } else {
                 format!("［本轮已取消：{detail}］")
             };
-            append_outcome_note(body, &note)
+            append_stopped_outcome_note(outcome, &note)
         }
         PublicTurnOutcome::Failed => {
             let formatted = extract_raw_outcome_detail(outcome)
@@ -449,9 +449,29 @@ pub(crate) fn compose_final_reply(outcome: &InProcessTurnOutcome, redactor: &ImR
             } else {
                 format!("［本轮执行失败：{formatted}］")
             };
-            append_outcome_note(body, &note)
+            append_stopped_outcome_note(outcome, &note)
         }
     }
+}
+
+fn append_stopped_outcome_note(outcome: &InProcessTurnOutcome, note: &str) -> String {
+    if outcome.assistant_text.is_empty()
+        && let Some(step) = outcome.detail.steps.last()
+        && let Some(partial) = step
+            .attempts
+            .iter()
+            .rev()
+            .find_map(|attempt| match &attempt.end {
+                lattice_ipc::AttemptEndDetail::Stopped {
+                    partial_text: Some(text),
+                    ..
+                } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+    {
+        return format!("{partial}\n\n［回复已中断，内容不完整］\n{note}");
+    }
+    append_outcome_note(&outcome.assistant_text, note)
 }
 
 fn extract_raw_outcome_detail(outcome: &InProcessTurnOutcome) -> Option<&str> {
@@ -1391,5 +1411,99 @@ mod tests {
             send_task.await.expect("send_text_reliably 不得 panic"),
             Err(SendInterrupted)
         );
+    }
+    #[test]
+    fn stopped_partials_use_only_last_step_last_nonempty_attempt_and_preserve_notes() {
+        let redactor = ImRedactor::new([ImToken::parse("secret-tok-partial").unwrap()]);
+        let id = new_turn_id();
+        let step = |ordinal, partials: Vec<Option<&str>>| -> lattice_ipc::StepDetail {
+            serde_json::from_value(serde_json::json!({
+                "node":ordinal + 2,"key":{"turn_id":id,"ordinal":ordinal},
+                "progress":{"progress":"closed","end":{"end":"stop","cause":{"cause":"cancelled"}}},
+                "end":{"end":"stop","cause":{"cause":"cancelled"}},"slots":[],"updated_at":"2026-10-17T00:00:01Z",
+                "attempts":partials.into_iter().enumerate().map(|(n, partial)| serde_json::json!({
+                    "attempt":n,"origin":{"protocol":"chat-completions","provider_id":"openai"},
+                    "usage":null,"usage_kind":"partial","cost":null,"retry_delay_ms":null,
+                    "progress":{"progress":"ended","end":{"end":"stopped","cause":{"cause":"cancelled"},"partial_text":partial},"diagnostic":null},
+                    "end":{"end":"stopped","cause":{"cause":"cancelled"},"diagnostic":null,"partial_text":partial}
+                })).collect::<Vec<_>>()
+            })).unwrap()
+        };
+        for result in [PublicTurnOutcome::Cancelled, PublicTurnOutcome::Failed] {
+            let mut outcome = InProcessTurnOutcome {
+                detail: TurnDetail {
+                    turn_id: id,
+                    session_id: new_session_id(),
+                    start_node: NodeId(2),
+                    input_nodes: vec![NodeId(1)],
+                    agent_name: AgentName::parse("test").unwrap(),
+                    accepted_at: Utc::now(),
+                    ended_at: Utc::now(),
+                    summary: TurnSummary {
+                        outcome: result.clone(),
+                        notice: Some(Notice {
+                            level: NoticeLevel::Error,
+                            text: "原因 secret-tok-partial".into(),
+                        }),
+                        progress: StepProgress::Reserved,
+                    },
+                    usage: Box::new(UsageSummary::from_attempts([])),
+                    steps: vec![],
+                },
+                assistant_text: String::new(),
+                diagnostic: None,
+            };
+            let note = if result == PublicTurnOutcome::Cancelled {
+                "［本轮已取消：原因 [REDACTED]］"
+            } else {
+                "［本轮执行失败：原因 [REDACTED]］"
+            };
+            for (partials, expected) in [
+                (vec![Some("残片1")], "残片1"),
+                (vec![Some("残片1"), None], "残片1"),
+                (vec![Some("残片1"), Some("残片2")], "残片2"),
+            ] {
+                outcome.detail.steps = vec![step(0, partials)];
+                assert_eq!(
+                    compose_final_reply(&outcome, &redactor),
+                    format!("{expected}\n\n［回复已中断，内容不完整］\n{note}")
+                );
+            }
+            outcome.detail.steps.push(step(1, vec![None]));
+            assert_eq!(
+                compose_final_reply(&outcome, &redactor),
+                note,
+                "不得取前步正文"
+            );
+            let long = "综合工具结果：\n".repeat(600);
+            outcome.detail.steps[1] = step(1, vec![Some(&long)]);
+            for diagnostic in [
+                None,
+                Some(LocalError::new(
+                    LocalErrorKind::Internal,
+                    "原因 secret-tok-partial",
+                )),
+            ] {
+                outcome.diagnostic = diagnostic;
+                let reply = compose_final_reply(&outcome, &redactor);
+                assert_eq!(
+                    reply,
+                    format!("{long}\n\n［回复已中断，内容不完整］\n{note}")
+                );
+                let chunks = split_message_chunks(&reply);
+                assert!(chunks.len() > 1);
+                assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 4096));
+                assert_eq!(chunks.concat(), reply);
+                assert!(!reply.contains("secret-tok-partial"));
+            }
+            outcome.assistant_text = "完整回复".into();
+            assert_eq!(
+                compose_final_reply(&outcome, &redactor),
+                format!("完整回复\n\n{note}")
+            );
+            outcome.detail.summary.outcome = PublicTurnOutcome::Completed;
+            outcome.detail.summary.notice = None;
+            assert_eq!(compose_final_reply(&outcome, &redactor), "完整回复");
+        }
     }
 }

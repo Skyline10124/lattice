@@ -2224,3 +2224,35 @@ fn detach_store_hints_follow_each_error_as_separate_lines() {
         "复合交接报告应将每条提示紧贴各自错误，并保留取消和结局顺序"
     );
 }
+
+#[test]
+fn incomplete_attempt_notice_is_info_and_stays_in_transcript() {
+    let key = lattice_local::ModelAttemptKey {
+        turn_id: turn(1),
+        model_step_ordinal: 2,
+        attempt_ordinal: 0,
+    };
+    let notice = crate::connection::incomplete_attempt_status(key);
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.incomplete, Some(key));
+    assert!(notice.retry.is_none());
+    assert!(notice.closing.is_none());
+    assert_eq!(notice.text, "第 1 次请求已中断，回复不完整");
+    for forbidden in [
+        "。",
+        "你",
+        "您",
+        "我们",
+        "它",
+        "该",
+        "此",
+        "partial_text",
+        "Stopped",
+    ] {
+        assert!(!notice.text.contains(forbidden));
+    }
+    let mut app = test_app(true);
+    app.push_status(notice);
+    assert!(app.dock.message().is_none());
+    assert!(transcript(&app).contains("第 1 次请求已中断，回复不完整"));
+}

@@ -595,7 +595,7 @@ impl CompatiblePeerFixture {
                             "epoch": "epoch-diff-build",
                             "build_id": "000000000000",
                             "protocol_version": frontend_version,
-                            "store_format_version": 12,
+                            "store_format_version": 13,
                             "stopping": false,
                             "owners": 0,
                             "unconfirmed_operations": 0,
@@ -2380,8 +2380,8 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
             let rig = InstallRig::setup(&world, &format!("store-upgrade-v{from_version}"), true)?;
             let (_, daemon_version) = read_build_versions(&rig, &world, &budget, &mut evidence)?;
             let supported = daemon_version.store_format.expect("后台已声明会话库格式");
-            if supported < 13 {
-                return Err(format!("预期后台支持格式版本 >= 13，实际为 {supported}"));
+            if supported < 14 {
+                return Err(format!("预期后台支持格式版本 >= 14，实际为 {supported}"));
             }
             let store_dir = world.session_store_dir();
             let store_path = store_dir.join("lattice.redb");
@@ -2647,7 +2647,7 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                             .is_some_and(serde_json::Value::is_object)
                         {
                             return Err(format!(
-                                "v12 历史完成尝试应保留 finish_reason 对象：{attempt}"
+                                "v{from_version} 历史完成尝试应保留 finish_reason 对象：{attempt}"
                             ));
                         }
                     }
@@ -2668,6 +2668,43 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                     after_db.1
                 ));
             }
+            if from_version == 13 && action == "restart" {
+                world
+                    .write_agent_profile("upgrade", "local/upgrade")
+                    .map_err(|e| e.to_string())?;
+                let server =
+                    support::wire_fake_llm(&world, "upgrade", SseScript::plain("升级后新回复"));
+                let driver = LatticeDriver::from_env().map_err(|e| e.to_string())?;
+                let send = lattice_system_harness::SessionSendDriver::new(
+                    &driver, &world, &spec, "upgrade",
+                );
+                let next = send.send("升级后新会话").map_err(|e| e.to_string())?;
+                evidence.record_command("升级后同库新会话", &next.command);
+                if !next.command.is_clean_exit(0) || next.reply_text() != "升级后新回复" {
+                    return Err(format!("升级后新轮失败：{}", next.command.summary()));
+                }
+                world
+                    .restart_daemon()
+                    .map_err(|e| format!("新会话写入后重启后台失败：{e}"))?;
+                let reopened = send
+                    .run_command(&[
+                        "--json",
+                        "session",
+                        "turn",
+                        next.accepted_turn_id().ok_or("新轮未被接受")?,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                evidence.record_command("重开升级库读取新轮", &reopened);
+                if !reopened.is_clean_exit(0) {
+                    return Err("重开升级库查询失败".into());
+                }
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&reopened.stdout).map_err(|e| e.to_string())?;
+                if saved["summary"]["outcome"] != "completed" {
+                    return Err(format!("重开后新轮结局错误：{saved}"));
+                }
+                evidence.record_captures(server.captured_requests());
+            }
 
             world
                 .stop_daemon()
@@ -2686,6 +2723,11 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
 #[test]
 fn fast_daemon_store_upgrade_from_v12_fixture() {
     check_daemon_store_upgrade_fixture(12);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v13_fixture() {
+    check_daemon_store_upgrade_fixture(13);
 }
 
 #[test]

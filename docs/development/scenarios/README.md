@@ -26,12 +26,12 @@ status: active
 | [接受后断开前端](harness/detach-after-accept.md) | 后台接受的任务在前端退出后继续执行 |
 | [接受回执丢失后找回](harness/recover-lost-receipt.md) | 回执丢失时按 TurnId 得到确定结果，同一身份只被接受一次 |
 | [同会话排他与跨会话并发](harness/session-exclusion.md) | 同 Session 忙时拒绝新请求，不同 Session 可以并行 |
-| [视图、慢观察者与历史查询](harness/view-and-history.md) | 观察者最后持有的条目与关闭后重读的一致 |
+| [视图、慢观察者与历史查询](harness/view-and-history.md) | 观察者最后持有的条目与关闭后重读的一致；断流正文跨重试、重连与重启保留 |
 | [退回与分叉](harness/rewind-and-fork.md) | 从任意节点分叉，原分支保留，上下文是根到该节点的路径 |
 | [旧库拒绝](harness/legacy-store-rejection.md) | 存在旧版存储时会话库打开失败并指出路径 |
 | [取消接管后退出](harness/cancel-then-exit.md) | 后台接管的取消在前端退出后仍被处理 |
 | [停止后台与排空](harness/stop-and-drain.md) | IPC `stop`、`SIGTERM` 与 `SIGINT` 共用有界排空停机顺序，`lattice-daemon` 退出码与 `$NOTIFY_SOCKET` 就绪/停机通知 |
-| [安装用户级后台服务](harness/daemon-install.md) | `daemon install` 预检同目录 `lattice-daemon`、区分可执行路径与参数转义写出 `lattice.service`、顺序调用 `systemctl --user`、启动失败对端 pid 诊断与成功后的后台核对，以及 `daemon` 组中文帮助与 JSON 错误，以及 `restart` 与 `install` 按真实后台报告会话库格式、`v11 / v12 → v13` 真实升级保留历史会话 |
+| [安装用户级后台服务](harness/daemon-install.md) | `daemon install` 预检同目录 `lattice-daemon`、区分可执行路径与参数转义写出 `lattice.service`、顺序调用 `systemctl --user`、启动失败对端 pid 诊断与成功后的后台核对，以及 `daemon` 组中文帮助与 JSON 错误，以及 `restart` 与 `install` 按真实后台报告会话库格式、`v11 / v12 / v13 → v14` 真实升级保留历史会话，升级库可继续使用 |
 | [安装 nightly 二进制](harness/install-script.md) | `install.sh` 校验并安装同包二进制、重复升级、沿用 CLI 安装服务，以及下载与校验失败时保留原安装 |
 | [后台崩溃与执行者消失](harness/crash-and-vanished-executor.md) | Turn 推进的各提交点崩溃后，重开不经写入即可读到结局 |
 | [配置来源与运行时重读](harness/configuration-sources.md) | 后台按启动时的配置目录与 TLS 根读取配置，显式指定 agent 时刷新 profile 快照 |

@@ -1010,7 +1010,9 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
         "点击停止按钮应收到取消确认: {texts:?}"
     );
     assert!(
-        texts.iter().any(|t| t.contains("［本轮已取消")),
+        texts
+            .iter()
+            .any(|t| t.starts_with("生成一半\n\n［回复已中断，内容不完整］\n［本轮已取消")),
         "被取消轮次的最终回复应附带取消结局说明: {texts:?}"
     );
     drop(sock2);

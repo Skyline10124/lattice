@@ -3621,3 +3621,170 @@ fn apply_clipboard_invalid_image_pushes_error_and_no_session_pushes_warn() {
     );
     assert!(app.input == before, "推 Warn 后输入区应保持不变");
 }
+
+fn with_stopped_partials(mut entry: ConversationEntry, partials: &[&str]) -> ConversationEntry {
+    if let ConversationEntry::Step { step, .. } = &mut entry {
+        for (attempt, partial) in step.attempts.iter_mut().zip(partials) {
+            let mut value = serde_json::to_value(&*attempt).unwrap();
+            value["end"]["partial_text"] = json!(partial);
+            value["progress"]["end"]["partial_text"] = json!(partial);
+            *attempt = serde_json::from_value(value).unwrap();
+        }
+    }
+    entry
+}
+
+fn partial_block_texts(app: &App) -> Vec<String> {
+    app.blocks
+        .iter()
+        .map(|block| match block {
+            Block::Step { .. } => "STEP".into(),
+            Block::Assistant(text) => format!("残片:{text}"),
+            Block::HistoryAssistant(reply) => format!("完整:{}", reply.text),
+            Block::Status(status) => status.text.clone(),
+            _ => "其他".into(),
+        })
+        .collect()
+}
+
+#[test]
+fn stopped_partials_keep_group_and_ids_through_stream_retry_and_independent_status() {
+    for completed in [false, true] {
+        let id = lattice_local::new_turn_id();
+        let first = with_stopped_partials(
+            step(2, id, 0).retried("info", "retry").sent().entry(),
+            &["片段甲"],
+        );
+        let mut h = Harness::new(false);
+        let app = &mut h.app;
+        open_view(app, head(2, Some(id), true), vec![first.clone()]);
+        let prefix = vec![
+            "STEP",
+            "残片:片段甲",
+            "第 1 次请求已中断，回复不完整",
+            "第 1 次请求失败，100 ms 后重试：retry",
+        ];
+        assert_eq!(partial_block_texts(app), prefix);
+        assert!(app.dock.shows_input(), "不完整说明不得暂驻 Dock");
+        let ids = app
+            .blocks
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>();
+        app.push_status(crate::connection::handoff_status("连接说明"));
+        let connection_id = app.blocks.entries.last().unwrap().id;
+        app.apply_view(text(2, 1, 0, &[("片段乙", false)]));
+        let streamed_id = app.blocks.entries[4].id;
+        let mut expected = prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        expected.extend(["残片:片段乙".into(), "历史交接：连接说明".into()]);
+        assert_eq!(partial_block_texts(app), expected);
+        assert_eq!(
+            &app.blocks.entries[..4]
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            &ids
+        );
+        let last = if completed {
+            with_stopped_partials(
+                step(2, id, 0)
+                    .retried("info", "retry")
+                    .completed_attempt(1)
+                    .text("片段乙完成")
+                    .finished()
+                    .entry(),
+                &["片段甲"],
+            )
+        } else {
+            let mut value = serde_json::to_value(
+                step(2, id, 0)
+                    .retried("info", "retry")
+                    .retried("info", "unused")
+                    .stopped("failed")
+                    .entry(),
+            )
+            .unwrap();
+            value["retries"].as_array_mut().unwrap().truncate(1);
+            with_stopped_partials(
+                serde_json::from_value(value).unwrap(),
+                &["片段甲", "片段乙停止"],
+            )
+        };
+        for _ in 0..3 {
+            app.apply_view(entry_update(last.clone()));
+        }
+        expected.truncate(4);
+        expected.push(
+            if completed {
+                "完整:片段乙完成"
+            } else {
+                "残片:片段乙停止"
+            }
+            .into(),
+        );
+        if !completed {
+            expected.push("第 2 次请求已中断，回复不完整".into());
+        }
+        expected.push(
+            crate::connection::closing_status(
+                id,
+                match &last {
+                    ConversationEntry::Step { summary, .. } => summary.clone().unwrap(),
+                    _ => unreachable!(),
+                },
+            )
+            .text,
+        );
+        expected.push("历史交接：连接说明".into());
+        assert_eq!(partial_block_texts(app), expected, "连续更新不得残留旧块");
+        assert_eq!(app.blocks.entries[4].id, streamed_id);
+        assert_eq!(
+            &app.blocks.entries[..4]
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            &ids
+        );
+        assert_eq!(app.blocks.entries.last().unwrap().id, connection_id);
+        assert!(
+            matches!(&app.blocks[1], Block::Assistant(_)),
+            "停止正文没有评论锚点"
+        );
+        let expected_blocks = crate::session::entry_blocks(&last, true, None);
+        open_view(app, head(2, Some(id), false), vec![last.clone()]);
+        let start = app.blocks.node_start(NodeId(2)).unwrap();
+        assert_eq!(
+            app.blocks.entries[app.blocks.group(start)]
+                .iter()
+                .map(|entry| entry.block.clone())
+                .collect::<Vec<_>>(),
+            expected_blocks
+        );
+        let mut older = Harness::new(false);
+        open_view(
+            &mut older.app,
+            head(4, None, false),
+            vec![user(3, id, 2, "later")],
+        );
+        older.app.apply_older(
+            OlderRequest {
+                session_id: sid(),
+                before: NodeId(3),
+                epoch: older.app.epoch,
+            },
+            Ok(LocalHistory {
+                entries: vec![last],
+                has_more: false,
+            }),
+        );
+        let start = older.app.blocks.node_start(NodeId(2)).unwrap();
+        assert_eq!(
+            older.app.blocks.entries[older.app.blocks.group(start)]
+                .iter()
+                .map(|entry| entry.block.clone())
+                .collect::<Vec<_>>(),
+            expected_blocks
+        );
+    }
+}

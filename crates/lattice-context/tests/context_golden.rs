@@ -3674,7 +3674,7 @@ fn stopped_step_selection_empty_skipping_and_entrance_validation() {
         ],
     ] {
         let record = stopped_record(1, attempts);
-        let context = resolve(&[record.clone()]).unwrap();
+        let context = resolve(std::slice::from_ref(&record)).unwrap();
         assert!(context.project().is_empty());
         assert!(context.inspect().entries.is_empty());
         let mut cursor = ContextCursor::new();
@@ -3754,7 +3754,7 @@ fn stopped_step_selection_empty_skipping_and_entrance_validation() {
             vec![(text, cause), (Some("最后合法正文"), StopCause::Cancelled)],
         );
         assert!(matches!(
-            resolve(&[record.clone()]),
+            resolve(std::slice::from_ref(&record)),
             Err(ContextError::InvalidStep {
                 node: NodeId(1),
                 ..
@@ -3833,10 +3833,10 @@ fn stopped_step_edit_matrix_and_cursor_rollback_are_consistent() {
     use lattice_context::StopCause;
     let node = NodeId(1);
     let record = stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]);
-    let base = resolve(&[record.clone()]).unwrap();
+    let base = resolve(std::slice::from_ref(&record)).unwrap();
     let empty = resolve(&[stopped_record(1, vec![])]).unwrap();
     let op = |edits| ContextOp::new(ch("cli"), edits).unwrap();
-    let edits = vec![
+    let edits = [
         ContextEdit::omit_node(node),
         ContextEdit::replace_step(node, "替换正文").unwrap(),
         ContextEdit::StripReasoning { node },

@@ -48,7 +48,7 @@ Step、尝试和调用槽位都会经历几个阶段。节点为它们各保存�
 | Step | `Executing` | 停止，原因由各槽位的结果推出，推不出时为进程退出 |
 | Step | `Closed { end }` | `end`：继续、完成，或停止及实际原因 |
 | 尝试 | `Sent` | 停止，原因为进程退出 |
-| 尝试 | `Ended { end, diagnostic }` | `end`：完成，或停止及实际原因 |
+| 尝试 | `Ended { end, diagnostic }` | `end`：完成，或停止及实际原因、部分正文（见[尝试规则](acceptance.md#模型请求与执行预算)） |
 | 调用槽位 | `Registered` | NotExecuted |
 | 调用槽位 | `Started` | Indeterminate，没有取得结果 |
 | 调用槽位 | `Terminal { result }` | `result`：工具执行器给出的结局与载荷 |
@@ -81,9 +81,9 @@ Turn 没有单独保存的结局，也没有单独的结束节点。它的结局
 会话库对路径的读取分为两条职责独立的路径（[ADR 0014](../../adr/0014-model-context-domain.md)）：
 
 - **原始路径读路径**（面向人类与审计）：`view`、`history`、`entry`、`log`、`usage`、`turn_detail` 直接沿当前位置或指定父链读取原始历史节点，不经上下文归约。
-- **有效模型上下文读路径**（面向模型请求与 `inspect` 检查）：`effective_context`、`effective_context_with_pending` 与 `inspect_context` 沿根到指定节点的父链收集 `Input`、`ContextOp` 与已有完整回复的 `Step`，交由 `lattice_context::resolve` / `lattice_context::inspect` 归约为 `EffectiveContext` 或 `ContextInspection`，再经 `EffectiveContext::project()` 投影为发往模型网关的 `Vec<ConversationItem>`（每个存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹）。没有回复的 Step 不进入模型上下文，根节点 `0` 不含内容。要让模型上下文与当前视图换到其他分叉上的对话，先 `rewind` 到那里；历史查询按 `before` 的父链读取，不受当前位置限制，见[观察与重连](recovery.md#观察与重连)。
+- **有效模型上下文读路径**（面向模型请求与 `inspect` 检查）：`effective_context`、`effective_context_with_pending` 与 `inspect_context` 沿根到指定节点的父链收集 `Input`、`ContextOp`、已有完整回复或非空停止正文的 `Step`，交由 `lattice_context::resolve` / `lattice_context::inspect` 归约为 `EffectiveContext` 或 `ContextInspection`，再经 `EffectiveContext::project()` 投影为发往模型网关的 `Vec<ConversationItem>`（每个存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹）。停止步骤的选择与标记见[模型投影](conversation.md#回放与跨-provider-投影)；既无完整回复又无非空停止正文的 Step 不进入模型上下文，根节点 `0` 不含内容。要让模型上下文与当前视图换到其他分叉上的对话，先 `rewind` 到那里；历史查询按 `before` 的父链读取，不受当前位置限制，见[观察与重连](recovery.md#观察与重连)。
 
-`rewind N` 只有一种语义：把当前位置移到节点 N 本身，下一次提交的新节点以 N 为父。它只移动这个指针，不在树上写入节点：对树的操作不进入树的记录。改写某条用户输入就是退回到它的父节点再发送，改写第一条消息就是 `rewind 0`。退回到一个没有回复的 Step，与退回到它的父节点，发给模型的上下文相同。
+`rewind N` 只有一种语义：把当前位置移到节点 N 本身，下一次提交的新节点以 N 为父。它只移动这个指针，不在树上写入节点：对树的操作不进入树的记录。改写某条用户输入就是退回到它的父节点再发送，改写第一条消息就是 `rewind 0`。仅当 Step 既无完整回复又无非空 `partial_text` 时，退回到这个 Step 与退回到父节点的模型上下文相同。
 
 当前 agent 是会话设置中的 agent（`profile.agent_name`）；每一轮实际使用的 agent 记在它 `Step 0` 的 `turn_start.agent_name` 上。`rewind` 不改变会话设置，所以退回旧节点后当前 agent 不变，也包括退回根节点 `0`。通过 `configure` 指定 agent 会加载该 agent 的 profile 并更新会话设置。
 

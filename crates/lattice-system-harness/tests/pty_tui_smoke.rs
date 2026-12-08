@@ -1650,3 +1650,113 @@ fn pty_tui_parks_abnormal_finish_reason_warn_and_error_in_dock() {
     drop(tui);
     support::finish_recorded(evidence, result);
 }
+
+#[test]
+fn pty_stopped_attempt_partial_text_survives_retry_reconnect_and_reopen() {
+    use lattice_system_harness::{SessionSendDriver, SseScript};
+    let driver = driver();
+    let (world, mut spec) = support::direct_world(
+        "pty-stopped-partials",
+        "tui-smoke",
+        "[llm.retry]\nmax_retries = 1\ninitial_delay_ms = 1\nmax_delay_ms = 1\n",
+    );
+    spec.layer = ScenarioLayer::PtySmoke;
+    spec.step_timeout_secs = 120;
+    spec.total_timeout_secs = Some(300);
+    let budget = world.budget(&spec);
+    let timeout = || budget.cap_timeout(spec.step_timeout());
+    world.start_daemon().unwrap();
+    let (server, gate) = support::wire_gated_fake_llm(
+        &world,
+        "tui-smoke",
+        SseScript::Sequence {
+            scripts: vec![
+                SseScript::NativeEvents {
+                    events: vec![
+                        (
+                            None,
+                            serde_json::json!({"choices":[{"delta":{"content":"半截片段甲"}}]}),
+                        ),
+                        (
+                            None,
+                            serde_json::json!({"error":{"message":"retry interruption","type":"server_error","code":"server_error"}}),
+                        ),
+                    ],
+                },
+                SseScript::Disconnect {
+                    chunks_before_drop: vec!["半截片段乙".into()],
+                },
+            ],
+        },
+    );
+    let mut evidence = support::evidence(&world, &spec);
+    let mut tui = PtyTuiDriver::spawn(&driver, &world, "tui-smoke").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tui.wait_for_ready(timeout()).unwrap();
+        tui.send_line("部分回复保留").unwrap();
+        gate.wait_until_stalled(1, timeout()).unwrap();
+        gate.release_next(timeout()).unwrap();
+        gate.wait_until_stalled(2, timeout()).unwrap();
+        tui.wait_for(timeout(), |frame| {
+            frame.contains("半截片段甲") && frame.contains("第 1 次请求已中断，回复不完整")
+        })
+        .unwrap();
+        gate.release_next(timeout()).unwrap();
+        tui.wait_for(timeout(), |frame| {
+            frame.contains("半截片段乙")
+                && frame.contains("第 2 次请求已中断，回复不完整")
+                && frame.contains("ERROR")
+                && frame.contains("已就绪")
+        })
+        .unwrap();
+        tui.send_keys(b"\x1b").unwrap();
+        let complete = |frame: &str| {
+            [
+                "半截片段甲",
+                "半截片段乙",
+                "第 1 次请求已中断，回复不完整",
+                "第 2 次请求已中断，回复不完整",
+                "第 1 次请求失败",
+                "失败",
+            ]
+            .iter()
+            .all(|text| frame.contains(text))
+        };
+        // 等待 Esc 确实释放 Dock；旧帧已有完整正文，不能仅凭正文继续发送按键。
+        tui.wait_for(timeout(), |frame| {
+            complete(frame) && frame.contains("Enter 发送") && !frame.contains("Esc 关闭")
+        })
+        .unwrap();
+        evidence.record_pty(tui.output());
+        assert_eq!(server.captured_requests().len(), 2);
+        // 横幅保留一个 /reconnect；输入区出现第二个后才提交，清空后才检查重连画面。
+        tui.send_keys(b"/reconnect").unwrap();
+        tui.wait_for(timeout(), |frame| frame.matches("/reconnect").count() == 2)
+            .unwrap();
+        tui.send_keys(b"\r").unwrap();
+        tui.wait_for(timeout(), |frame| {
+            complete(frame)
+                && frame.matches("/reconnect").count() == 1
+                && frame.contains("Enter 发送")
+        })
+        .unwrap();
+        let send = SessionSendDriver::new(&driver, &world, &spec, "tui-smoke");
+        let listed = send.run_command(&["--json", "session", "list"]).unwrap();
+        let sessions: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        let sid = sessions[0]["session_id"].as_str().unwrap();
+        tui.send_line("/quit").unwrap();
+        tui.wait_for_exit(timeout()).unwrap();
+        world.restart_daemon().unwrap();
+        let mut reopened = PtyTuiDriver::reconnect(&driver, &world, sid).unwrap();
+        reopened.wait_for_ready(timeout()).unwrap();
+        reopened.wait_for(timeout(), complete).unwrap();
+        evidence.record_pty(reopened.output());
+        reopened.send_line("/quit").unwrap();
+        reopened.wait_for_exit(timeout()).unwrap();
+        assert_eq!(server.captured_requests().len(), 2);
+    }));
+    evidence.record_pty(tui.output());
+    evidence.record_captures(server.captured_requests());
+    drop(tui);
+    support::finish_recorded(evidence, result);
+}

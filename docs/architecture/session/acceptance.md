@@ -97,7 +97,7 @@ TOML 解析错误给出路径、行号与解析器的错误描述，不附源码
 
 ```text
 AttemptEnd = Completed { step, finish_reason }
-           | Stopped { cause, diagnostic }
+           | Stopped { cause, partial_text }
 
 cause = ProviderError { retryable }
       | Cancelled
@@ -112,16 +112,16 @@ cause = ProviderError { retryable }
 | 尝试结果 | 保存什么及下一动作 |
 | --- | --- |
 | `Stopped { ProviderError { retryable: true } }`，该步骤尝试预算未尽 | 同一事务写入终态与等待时长，等待后以下一尝试序号请求。等待时间取冻结的指数退避与 provider 建议等待（`retry-after-ms` 或 `retry-after`）中较长者；`max_delay_ms` 只限制指数退避，不限制建议等待。已收到多少流内容不影响重试资格，流在结束事件之前中断也可重试。事务提交后，视图推送这个 Step 的新值，条目中这次尝试带有重试提示，表示重试已经安排；下一次尝试开始时，条目中出现新的 `Sent` 尝试。等待期间收到取消或 Turn deadline 已到时停止发起新请求，按[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)以相应原因停止 |
-| `Stopped`，原因不可重试，或可重试但该步骤尝试预算已尽 | 写入终态，同一事务以 `Stop` 关闭 Step，Turn 随之关闭，`cause` 取自该尝试。这次失败没有重试提示，由 `TurnSummary` 的 notice 说明，同一次失败只有一条面向用户的说明 |
+| `Stopped`，原因不可重试，或可重试但该步骤尝试预算已尽 | 写入终态，同一事务以 `Stop` 关闭 Step，Turn 随之关闭，`cause` 取自该尝试。这次失败没有重试提示，失败原因由 `TurnSummary` 的 notice 统一说明，部分正文另有不完整标注 |
 | provider 建议等待超过 60 秒，或不短于 Turn 剩余时间 | 该尝试记为 `Stopped { ProviderError { retryable: false } }`，立即以 `Stop` 关闭，不等到 deadline，也不截短等待后重发；诊断保留 provider 的原因与建议等待，用户看到的是限流而不是超时 |
 | `Completed`，回复无工具调用 | 尝试终态、回复与 Step 的 `Finish` 关闭在同一事务写入，见[关闭 Step 与 Turn](steps.md#关闭-step-与-turn) |
 | `Completed`，回复含工具调用 | 尝试终态与完整回复、调用槽位在同一事务写入，进入[调用槽位](steps.md#调用槽位)的执行 |
 | 完整输出的批次校验失败 | 写入 `Stopped { InvalidBatch }`，整批拒绝、不重试，以 `Stop` 关闭 |
 | 进程突然退出，实际结果未保存 | 这次尝试停在 `Sent`，结论为 `Stopped { ProcessExit }`；Step 停在 `Requesting`，结论同为进程退出，此后没有写入，见[执行者消失后的 Turn](recovery.md#执行者消失后的-turn) |
 
-触发过重试的失败尝试留在 Step 节点里，连同为它安排的等待时长。带有等待时长的尝试就是安排过重试的尝试：Step 条目为每个这样的尝试带一条重试提示，Warn 级，文字取该尝试的诊断，并带上等待时长。视图与历史查询给出同一种条目，所以重新打开会话后看到的重试提示与实时一致。导致 Step 停止的那次尝试没有等待时长，不另给提示，由 Turn 结局的 notice 说明。
+触发过重试的失败尝试留在 Step 节点里，连同为它安排的等待时长。带有等待时长的尝试就是安排过重试的尝试：Step 条目为每个这样的尝试带一条重试提示，Warn 级，文字取该尝试的诊断，并带上等待时长。视图与历史查询给出同一种条目，所以重新打开会话后看到的重试提示与实时一致。导致 Step 停止的那次尝试没有等待时长，不另给重试提示，失败原因由 Turn 结局的 notice 说明。
 
-流式阶段没有副作用，工具只在完整回复后执行，所以重发一段半截回复只花费 token 与时间；半截文字不保存。实时观察者可能先看到一段部分文字，随后看到新尝试从头开始，前端按尝试边界处理。`Deadline`（Turn 墙钟上限）与 `OutputLimit`（单次回复字节上限）沿用现有门禁，只作为原因记录；它们的数值与粒度由 [#222](https://github.com/Skyline10124/lattice/issues/222) 另行裁决。
+停止尝试将已收到的纯文本正文保存为 `partial_text: Option<String>`，按 UTF-8 字节计最多 `2 MiB`；空串归一为 `None`，非空正文原样保留（包括空白与换行）。推理、未完成工具调用和回放签名不进入 `partial_text`；工具只在完整有效回复后执行。诊断保存在 `AttemptProgressDetail::Ended.diagnostic`，公开 `AttemptEndDetail::Stopped` 同时给出 `cause`、`diagnostic` 与 `partial_text`。进程突然退出而停在 `Sent` 的孤儿尝试读作 `partial_text: None`，不从内存补写。实时观察、重连与历史查询都从持久尝试读取部分正文，前端按尝试边界展示并标明不完整；模型投影见[回放与跨 provider 投影](conversation.md#回放与跨-provider-投影)。`Deadline`（Turn 墙钟上限）与 `OutputLimit`（单次回复字节上限）沿用现有门禁，只作为原因记录；它们的数值与粒度由 [#222](https://github.com/Skyline10124/lattice/issues/222) 另行裁决。
 
 模型步骤上限为 32，profile 不能放宽。每步尝试数由 profile 冻结，最多 11 次，重试不额外消耗模型步骤。达到步骤上限时保留此前已写入的节点，以步骤级原因 `Stop` 关闭 Turn。
 
