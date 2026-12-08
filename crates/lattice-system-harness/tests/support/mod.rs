@@ -741,11 +741,13 @@ pub(crate) fn turn_closed(view: &ViewState, turn_id: &str) -> bool {
     })
 }
 
-/// 经短生命周期子进程写出并设 `0755` 权限，避免多线程测试进程持有可写 fd 时，
+/// 经短生命周期 `tee` 子进程写出并设 `0755` 权限，避免多线程测试进程持有可写 fd 时，
 /// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
 pub(crate) fn write_executable_script(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let mut child = std::process::Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 0755 -- \"$1\"", "write-script"])
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut child = std::process::Command::new("tee")
+        .arg("--")
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -773,18 +775,16 @@ pub(crate) fn write_executable_script(path: &Path, contents: &[u8]) -> Result<()
     if let Some(err) = write_err {
         return Err(format!("向写入子进程传输 {} 失败：{err}", path.display()));
     }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置可执行脚本 {} 权限失败：{e}", path.display()))?;
     Ok(())
 }
 
-/// 经短生命周期子进程复制可执行文件并设 `0755` 权限，避免父测试进程持有目标可写 fd 时，
+/// 经短生命周期 `install` 子进程复制可执行文件并设 `0755` 权限，避免父测试进程持有目标可写 fd 时，
 /// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
 pub(crate) fn copy_executable(src: &Path, dst: &Path) -> Result<(), String> {
-    let output = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "cp -- \"$1\" \"$2\" && chmod 0755 -- \"$2\"",
-            "copy-executable",
-        ])
+    let output = std::process::Command::new("install")
+        .args(["-m", "0755", "--"])
         .arg(src)
         .arg(dst)
         .stdin(std::process::Stdio::null())

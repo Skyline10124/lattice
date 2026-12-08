@@ -2503,11 +2503,13 @@ fn main() {
         let _ = listener_child.wait();
     }
 
-    /// 经短生命周期子进程写出并设可执行位，避免多线程测试进程短暂持有可写 fd 时，
+    /// 经短生命周期 `tee` 子进程写出并设可执行位，避免多线程测试进程短暂持有可写 fd 时，
     /// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
     fn write_executable_script(path: &Path, contents: &[u8]) {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "cat > \"$1\" && chmod 0755 -- \"$1\"", "write-script"])
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut child = Command::new("tee")
+            .arg("--")
             .arg(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -2528,6 +2530,8 @@ fn main() {
         if let Some(err) = write_err {
             panic!("向假 CLI 脚本写入子进程传输内容失败：{err}");
         }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("设置假 CLI 脚本可执行权限");
     }
 
     #[test]

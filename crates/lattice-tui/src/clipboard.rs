@@ -267,13 +267,13 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// 经短生命周期子进程写出并设可执行位，避免多线程测试进程短暂持有可写 fd 时，
+    /// 经短生命周期 `tee` 子进程写出并设可执行位，避免多线程测试进程短暂持有可写 fd 时，
     /// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         let content = format!("#!/bin/sh\n{body}\n");
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "cat > \"$1\" && chmod 0755 -- \"$1\"", "write-script"])
+        let mut child = std::process::Command::new("tee")
+            .arg("--")
             .arg(&path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -296,6 +296,8 @@ mod tests {
         if let Some(err) = write_err {
             panic!("向测试剪贴板脚本写入子进程传输内容失败：{err}");
         }
+        std::fs::set_permissions(&path, Permissions::from_mode(0o755))
+            .expect("设置测试剪贴板脚本权限");
         path
     }
 
