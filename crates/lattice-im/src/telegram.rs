@@ -5,9 +5,12 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::identity::{ChatKey, InboundId, SenderKey};
+use crate::{
+    command::VISIBLE_COMMANDS,
+    identity::{ChatKey, InboundId, SenderKey},
+};
 
 /// Telegram 平台身份键前缀。
 pub(crate) const TELEGRAM_PLATFORM_PREFIX: &str = "tg";
@@ -477,10 +480,43 @@ pub(crate) struct TelegramPollBatch {
     pub(crate) had_raw_updates: bool,
 }
 
+/// Telegram `setMyCommands` 注册的单条命令项（对应 Bot API `BotCommand`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TelegramBotCommand {
+    pub(crate) command: &'static str,
+    pub(crate) description: &'static str,
+}
+
+/// Telegram `setMyCommands` 的命令作用域（对应 Bot API `BotCommandScope`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum TelegramBotCommandScope {
+    /// 仅对所有私聊生效（`{"type": "all_private_chats"}`）。
+    AllPrivateChats,
+}
+
+/// 由平台无关的 [`VISIBLE_COMMANDS`] 投影出需注册到 Telegram 私聊菜单的命令列表。
+pub(crate) fn visible_bot_commands() -> Vec<TelegramBotCommand> {
+    VISIBLE_COMMANDS
+        .iter()
+        .map(|spec| TelegramBotCommand {
+            command: spec.name,
+            description: spec.description,
+        })
+        .collect()
+}
+
 /// `lattice-im` 中唯一的抽象接口：隔离 Telegram HTTPS 收发以便用真实 `Service` 做确定性集成测试。
 #[async_trait::async_trait]
 pub(crate) trait TelegramIo: Send + Sync {
     async fn get_updates(&self, timeout_secs: u32) -> Result<TelegramPollBatch, TelegramApiError>;
+
+    /// 向 Telegram Bot API 注册指定作用域的命令菜单（`setMyCommands`）。
+    async fn set_my_commands(
+        &self,
+        commands: &[TelegramBotCommand],
+        scope: TelegramBotCommandScope,
+    ) -> Result<(), TelegramApiError>;
 
     /// 通知平台模块这批入站身份键已完成本地确认，推进平台内部连续前缀 `offset`。
     fn acknowledge(&self, inbound_ids: &[InboundId]);

@@ -27,10 +27,10 @@ use tokio::{
 use crate::{
     album::{AlbumCollector, BufferedAlbumItem, ClosedAlbum, LATE_ALBUM_FRAGMENT_REPLY},
     command::{
-        HELP_REPLY, ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY,
-        UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format, describe_local_error,
-        execute_cancel_command, execute_status_command, execute_usage_command,
-        is_authorized_private_message, is_not_found_or_uninitialized, parse_text_input,
+        ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY,
+        cancel_turn_and_format, describe_local_error, execute_cancel_command,
+        execute_status_command, execute_usage_command, help_reply, is_authorized_private_message,
+        is_not_found_or_uninitialized, parse_text_input,
     },
     config::TelegramGatewayConfig,
     identity::{ChatKey, InboundId, new_session_id, new_turn_id, telegram_channel},
@@ -39,11 +39,12 @@ use crate::{
     redact::ImRedactor,
     reply::{
         ActiveDrafts, ChatDraftThrottleMap, DraftLease, SendInterrupted, compose_final_reply,
-        drive_turn_drafts, send_text_reliably, wait_stop_signal,
+        drive_turn_drafts, send_text_reliably, sleep_or_stop, wait_stop_signal,
     },
     telegram::{
-        LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError, TelegramIo,
-        TelegramMessageContent, TelegramUpdate, TelegramUpdatePayload, UnsupportedMediaKind,
+        LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
+        TelegramBotCommandScope, TelegramIo, TelegramMessageContent, TelegramUpdate,
+        TelegramUpdatePayload, UnsupportedMediaKind, visible_bot_commands,
     },
     telegram_http::TelegramHttpClient,
 };
@@ -236,7 +237,13 @@ impl PreparedImGateway {
             }
         }
 
-        // 3. 不等待恢复任务结束，立即启动 getUpdates 长轮询主循环并纳入监督。
+        // 3. 在打开台账后并发派生 Telegram 私聊命令菜单同步任务，不阻塞恢复与长轮询。
+        let sync_rt = Arc::clone(&state);
+        join_set.spawn(lattice_server::scoped_component_future(async move {
+            sync_rt.sync_bot_commands_loop().await;
+        }));
+
+        // 4. 不等待恢复任务与命令菜单同步结束，立即启动 getUpdates 长轮询主循环并纳入监督。
         let poll_rt = Arc::clone(&state);
         let mut poll_task = tokio::spawn(lattice_server::scoped_component_future(async move {
             poll_rt.poll_updates_loop().await;
@@ -289,7 +296,7 @@ impl PreparedImGateway {
             }
         }
 
-        // 4. 等待轮询循环、全部动态子任务及收发适配器阻塞任务完整收尾。
+        // 5. 等待轮询循环、全部动态子任务及收发适配器阻塞任务完整收尾。
         if !poll_done
             && let Err(join_err) = (&mut poll_task).await
             && join_err.is_panic()
@@ -731,6 +738,81 @@ impl GatewayRuntime {
         })
     }
 
+    /// 启动后向 Telegram 同步私聊命令菜单（`setMyCommands`，作用域 `all_private_chats`）。
+    ///
+    /// - 成功一次即结束任务；
+    /// - 遇 `429`（完整遵守服务端 `retry_after`，缺省时走本地指数退避）或 `5xx`/网络瞬断，
+    ///   按与 `getUpdates` 一致的指数退避（初始 `200ms`，上限 `30s`）持续重试直至成功；
+    /// - 遇 `400`/`401`/`403`/`404` 等不可重试错误记录脱敏告警日志并立即结束，绝不中断网关运行；
+    /// - 收到停机信号立即中断返回。
+    async fn sync_bot_commands_loop(self: &Arc<Self>) {
+        let commands = visible_bot_commands();
+        let mut backoff = INITIAL_POLL_BACKOFF;
+        let mut stop = self.shutdown_rx.clone();
+
+        loop {
+            if self.is_stopping() {
+                return;
+            }
+            let sync_res = tokio::select! {
+                biased;
+                _ = wait_stop_signal(&mut stop) => return,
+                res = self
+                    .io
+                    .set_my_commands(&commands, TelegramBotCommandScope::AllPrivateChats) => res,
+            };
+
+            match sync_res {
+                Ok(()) => {
+                    tracing::debug!(count = commands.len(), "Telegram 私聊命令菜单同步完成");
+                    return;
+                }
+                Err(TelegramApiError::RateLimited {
+                    retry_after,
+                    diagnostic,
+                }) => {
+                    let wait = retry_after.unwrap_or(backoff);
+                    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                    let safe_diagnostic = self.redactor.sanitize_single_line(&diagnostic);
+                    tracing::warn!(
+                        wait_ms,
+                        diagnostic = %safe_diagnostic,
+                        "Telegram setMyCommands 触发限流，退避后重试"
+                    );
+                    if !sleep_or_stop(wait, &mut stop).await {
+                        return;
+                    }
+                    backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                }
+                Err(TelegramApiError::Retryable { diagnostic }) => {
+                    let wait_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                    let safe_diagnostic = self.redactor.sanitize_single_line(&diagnostic);
+                    tracing::warn!(
+                        wait_ms,
+                        diagnostic = %safe_diagnostic,
+                        "Telegram setMyCommands 失败，退避后重试"
+                    );
+                    if !sleep_or_stop(backoff, &mut stop).await {
+                        return;
+                    }
+                    backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                }
+                Err(
+                    TelegramApiError::Rejected { status, diagnostic }
+                    | TelegramApiError::UnauthorizedOrInvalid { status, diagnostic },
+                ) => {
+                    let safe_diagnostic = self.redactor.sanitize_single_line(&diagnostic);
+                    tracing::warn!(
+                        status,
+                        diagnostic = %safe_diagnostic,
+                        "Telegram setMyCommands 返回不可重试错误，停止同步命令菜单"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
     async fn poll_updates_loop(self: &Arc<Self>) {
         let mut backoff = INITIAL_POLL_BACKOFF;
         let mut stop = self.shutdown_rx.clone();
@@ -1043,7 +1125,7 @@ impl GatewayRuntime {
                                         let _ = send_text_reliably(
                                             rt.io.as_ref(),
                                             &chat,
-                                            HELP_REPLY,
+                                            help_reply(),
                                             rt.shutdown_rx.clone(),
                                         )
                                         .await;

@@ -1093,6 +1093,14 @@ mod tests {
             Ok(TelegramPollBatch::default())
         }
 
+        async fn set_my_commands(
+            &self,
+            _commands: &[crate::telegram::TelegramBotCommand],
+            _scope: crate::telegram::TelegramBotCommandScope,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
         fn acknowledge(&self, _inbound_ids: &[crate::identity::InboundId]) {}
 
         async fn send_message(&self, _chat: &ChatKey, text: &str) -> Result<(), TelegramApiError> {

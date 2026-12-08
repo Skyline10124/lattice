@@ -34,16 +34,17 @@ use tokio::{
 use crate::{
     ImBuildOutcome,
     command::{
-        HELP_REPLY, STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY,
-        cancel_turn_and_format,
+        STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format,
+        help_reply,
     },
     identity::{ChatKey, InboundId, new_session_id, new_turn_id},
     ledger::{InboundRecord, Ledger},
     prepare_im_gateway,
     telegram::{
         OffsetTracker, RawTelegramUpdate, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
-        TelegramDownloadError, TelegramIo, TelegramPollBatch, TelegramUpdate, chat_key_from_id,
-        inbound_id_from_update_id,
+        TelegramBotCommand, TelegramBotCommandScope, TelegramDownloadError, TelegramIo,
+        TelegramPollBatch, TelegramUpdate, chat_key_from_id, inbound_id_from_update_id,
+        visible_bot_commands,
     },
 };
 
@@ -60,6 +61,11 @@ async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
 /// 可编程的假 `TelegramIo`：记录每次 `getUpdates` 传入的 `offset`、全部草稿、全部消息与文件下载，并支持注入阻塞或报错。
 type MatchingSendGate = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
 type RecordedDownloadCall = (tokio::time::Instant, String, usize);
+type RecordedSetCommandsCall = (
+    tokio::time::Instant,
+    Vec<TelegramBotCommand>,
+    TelegramBotCommandScope,
+);
 type ScriptedDownloadMap =
     std::collections::BTreeMap<String, VecDeque<Result<Vec<u8>, TelegramDownloadError>>>;
 type BeforeAckHook = Box<dyn FnMut(&[InboundId]) + Send>;
@@ -96,6 +102,10 @@ struct FakeTelegramIo {
     download_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     poll_return_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     before_ack_hook: StdMutex<Option<BeforeAckHook>>,
+    set_my_commands_calls: StdMutex<Vec<RecordedSetCommandsCall>>,
+    set_my_commands_overrides: StdMutex<VecDeque<Result<(), TelegramApiError>>>,
+    set_my_commands_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    set_my_commands_notify: Notify,
 }
 
 impl Default for FakeTelegramIo {
@@ -130,6 +140,10 @@ impl Default for FakeTelegramIo {
             download_gate: StdMutex::new(None),
             poll_return_gate: StdMutex::new(None),
             before_ack_hook: StdMutex::new(None),
+            set_my_commands_calls: StdMutex::new(Vec::new()),
+            set_my_commands_overrides: StdMutex::new(VecDeque::new()),
+            set_my_commands_gate: StdMutex::new(None),
+            set_my_commands_notify: Notify::new(),
         }
     }
 }
@@ -145,6 +159,40 @@ impl FakeTelegramIo {
 
     fn push_send_error(&self, err: TelegramApiError) {
         self.send_overrides.lock().unwrap().push_back(Err(err));
+    }
+
+    fn push_set_my_commands_error(&self, err: TelegramApiError) {
+        self.set_my_commands_overrides
+            .lock()
+            .unwrap()
+            .push_back(Err(err));
+    }
+
+    fn install_set_my_commands_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.set_my_commands_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    fn set_my_commands_snapshot(&self) -> Vec<RecordedSetCommandsCall> {
+        self.set_my_commands_calls.lock().unwrap().clone()
+    }
+
+    async fn wait_set_my_commands_count(&self, count: usize) -> Vec<RecordedSetCommandsCall> {
+        bounded(async {
+            loop {
+                let notified = self.set_my_commands_notify.notified();
+                {
+                    let guard = self.set_my_commands_calls.lock().unwrap();
+                    if guard.len() >= count {
+                        return guard.clone();
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
     }
 
     fn push_poll_error(&self, err: TelegramApiError) {
@@ -416,6 +464,30 @@ impl TelegramIo for FakeTelegramIo {
             }
             notified.await;
         }
+    }
+
+    async fn set_my_commands(
+        &self,
+        commands: &[TelegramBotCommand],
+        scope: TelegramBotCommandScope,
+    ) -> Result<(), TelegramApiError> {
+        self.set_my_commands_calls.lock().unwrap().push((
+            tokio::time::Instant::now(),
+            commands.to_vec(),
+            scope,
+        ));
+        self.set_my_commands_notify.notify_waiters();
+
+        let maybe_gate = self.set_my_commands_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = maybe_gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+
+        if let Some(override_res) = self.set_my_commands_overrides.lock().unwrap().pop_front() {
+            return override_res;
+        }
+        Ok(())
     }
 
     fn acknowledge(&self, inbound_ids: &[InboundId]) {
@@ -1026,7 +1098,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     let reply_texts: Vec<&str> = initial_replies.iter().map(|(_, t)| t.as_str()).collect();
     assert!(reply_texts.contains(&UNSUPPORTED_MEDIA_REPLY));
     assert_eq!(
-        reply_texts.iter().filter(|&&t| t == HELP_REPLY).count(),
+        reply_texts.iter().filter(|&&t| t == help_reply()).count(),
         2,
         "/help 与 /start payload 必须返回完全相同的命令说明，且未授权/群组消息不发回复"
     );
@@ -2834,7 +2906,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
 
     let after_cmds = io.wait_message_count(3).await;
     assert_eq!(
-        after_cmds.iter().filter(|(_, t)| t == HELP_REPLY).count(),
+        after_cmds.iter().filter(|(_, t)| t == help_reply()).count(),
         1,
         "首次 /help 应回复 1 次"
     );
@@ -2901,7 +2973,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
     assert_eq!(
         after_redeliveries
             .iter()
-            .filter(|(_, t)| t == HELP_REPLY)
+            .filter(|(_, t)| t == help_reply())
             .count(),
         1,
         "连续重投两次后，已确认的 /help 仍只应回复 1 次（不得回复 3 次）: {after_redeliveries:?}"
@@ -2929,7 +3001,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
 
     let final_msgs = io.wait_message_count(7).await;
     assert_eq!(
-        final_msgs.iter().filter(|(_, t)| t == HELP_REPLY).count(),
+        final_msgs.iter().filter(|(_, t)| t == help_reply()).count(),
         1,
         "全流程结束时 /help 总回复数必须严格为 1"
     );
@@ -4605,7 +4677,7 @@ async fn ignores_unauthorized_or_group_image_messages_silently_with_zero_downloa
     ]);
 
     let replies = io.wait_message_count(1).await;
-    assert_eq!(replies[0].1, HELP_REPLY);
+    assert_eq!(replies[0].1, help_reply());
     io.wait_offset(Some(2205)).await;
     assert!(
         io.download_calls().is_empty(),
@@ -8510,4 +8582,372 @@ async fn recovers_accepted_turn_after_transient_observe_and_outcome_failures_wit
     let exit2 = bounded(daemon2).await.unwrap().unwrap();
     assert_eq!(exit2.drain, DrainOutcome::Completed);
     drop(exit2.instance);
+}
+
+#[tokio::test]
+async fn startup_syncs_private_chat_command_menu_without_blocking_polling_and_resyncs_on_remount() {
+    let (dir, config_dir, layout, _listener) = setup_hosted_im_env(&[ALLOWED_UID]).await;
+    let io1 = Arc::new(FakeTelegramIo::default());
+    let (sync_entered_rx, release_sync_tx) = io1.install_set_my_commands_gate();
+    let io2 = Arc::new(FakeTelegramIo::default());
+    let io_slot = Arc::new(StdMutex::new(Arc::clone(&io1)));
+
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let reg = hosted_im_registration(config_dir, layout.clone(), Arc::clone(&io_slot));
+    let serve_layout = layout.clone();
+    let home = Some(dir.path().to_path_buf());
+    let daemon_task = tokio::spawn(async move {
+        lattice_server::serve_for_test_with_components(
+            serve_layout,
+            home,
+            Duration::from_secs(30),
+            stop_rx,
+            vec![reg],
+        )
+        .await
+    });
+
+    let client = LocalClient::new(layout.clone());
+    let status = wait_client_ready(&client).await;
+    assert_eq!(
+        status.components,
+        vec![lattice_ipc::ComponentStatus {
+            name: "im".into(),
+            state: lattice_ipc::ComponentState::Mounted {
+                configuration_error: None,
+            },
+        }]
+    );
+
+    // 确认 setMyCommands 已在启动后进入在途状态，且在被闸门阻塞期间不阻塞 getUpdates 与 /help 响应。
+    bounded(sync_entered_rx)
+        .await
+        .expect("启动后应立即并发发起 setMyCommands");
+    io1.push_updates(vec![private_text_update(
+        48101,
+        PRIVATE_CHAT_ID,
+        ALLOWED_UID,
+        "/help",
+    )]);
+    let replies = io1.wait_message_count(1).await;
+    assert_eq!(
+        replies[0].1.lines().collect::<Vec<_>>(),
+        vec![
+            "/new — 清除当前会话绑定，下一条消息新建会话",
+            "/cancel — 取消当前绑定会话正在执行的轮次",
+            "/status — 查看当前绑定会话的状态与设置",
+            "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/help — 显示命令说明",
+        ],
+        "setMyCommands 在途阻塞期间，/help 仍应立即返回统一命令说明"
+    );
+    io1.wait_offset(Some(48102)).await;
+
+    release_sync_tx.send(()).unwrap();
+    let expected_commands = visible_bot_commands();
+    let calls1 = io1.set_my_commands_snapshot();
+    assert_eq!(
+        calls1.len(),
+        1,
+        "首次启动成功同步后应仅调用 1 次 setMyCommands"
+    );
+    assert_eq!(calls1[0].1, expected_commands);
+    assert_eq!(calls1[0].2, TelegramBotCommandScope::AllPrivateChats);
+
+    // 热重载重新挂载新实例后，应再次向 Telegram 同步命令菜单。
+    *io_slot.lock().unwrap() = Arc::clone(&io2);
+    let mount = bounded(client.im_reload()).await.unwrap();
+    assert_eq!(mount, lattice_ipc::ImMountResult::Mounted);
+    let calls2 = io2.wait_set_my_commands_count(1).await;
+    assert_eq!(calls2.len(), 1, "重新挂载新实例应发起 1 次 setMyCommands");
+    assert_eq!(calls2[0].1, expected_commands);
+    assert_eq!(calls2[0].2, TelegramBotCommandScope::AllPrivateChats);
+
+    stop_tx.send(()).await.unwrap();
+    let exit = bounded(daemon_task).await.unwrap().unwrap();
+    assert!(exit.failure.is_none());
+}
+
+#[tokio::test]
+async fn corrupt_ledger_skips_command_menu_sync() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let im_state_dir = harness.layout.lattice_root().join("im");
+    std::fs::create_dir_all(&im_state_dir).unwrap();
+    std::fs::set_permissions(&im_state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger_path = im_state_dir.join("ledger");
+    std::fs::write(&ledger_path, b"{corrupt ledger").unwrap();
+    std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let io = Arc::new(FakeTelegramIo::default());
+    let (_gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+    let err = bounded(gw_task)
+        .await
+        .expect("台账损坏不应 panic")
+        .expect_err("台账损坏必须返回 Ledger 错误");
+    assert!(matches!(err, crate::ImGatewayError::Ledger(_)));
+    assert!(
+        io.set_my_commands_snapshot().is_empty(),
+        "台账打开失败时不得发起任何 setMyCommands 请求"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_menu_sync_retries_transient_and_rate_limit_with_exponential_backoff() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let io = Arc::new(FakeTelegramIo::default());
+
+    let scripted_errors = [
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "503 Service Unavailable".into(),
+            },
+            Duration::from_millis(200),
+        ),
+        (
+            TelegramApiError::RateLimited {
+                retry_after: None,
+                diagnostic: "429 without retry_after".into(),
+            },
+            Duration::from_millis(400),
+        ),
+        (
+            TelegramApiError::RateLimited {
+                retry_after: Some(Duration::from_secs(45)),
+                diagnostic: "429 with retry_after=45s".into(),
+            },
+            Duration::from_secs(45),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(1_600),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(3_200),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(6_400),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(12_800),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502".into(),
+            },
+            Duration::from_millis(25_600),
+        ),
+        (
+            TelegramApiError::Retryable {
+                diagnostic: "502 capped".into(),
+            },
+            Duration::from_secs(30),
+        ),
+    ];
+    for (err, _) in &scripted_errors {
+        io.push_set_my_commands_error(err.clone());
+    }
+
+    let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+    let mut prev_ts = io.wait_set_my_commands_count(1).await[0].0;
+
+    for (idx, (_, expected_wait)) in scripted_errors.iter().enumerate() {
+        let count_so_far = idx + 1;
+        tokio::time::advance(*expected_wait - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            io.set_my_commands_snapshot().len(),
+            count_so_far,
+            "第 {count_so_far} 次失败后的退避时长 {expected_wait:?} 未届满前不得提前重试"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let calls = io.wait_set_my_commands_count(count_so_far + 1).await;
+        let next_ts = calls[count_so_far].0;
+        assert_eq!(
+            next_ts.duration_since(prev_ts),
+            *expected_wait,
+            "第 {count_so_far} 次失败后的实际等待间隔应严格等于 {expected_wait:?}"
+        );
+        prev_ts = next_ts;
+    }
+
+    // 第 10 次调用返回 Ok(()) 后任务应立即结束，不再继续重试。
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        io.set_my_commands_snapshot().len(),
+        scripted_errors.len() + 1,
+        "setMyCommands 成功一次后应结束任务，不再继续发送请求"
+    );
+
+    let _ = gw_stop.send(());
+    bounded(gw_task).await.unwrap().unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_menu_sync_stops_on_non_retryable_errors_logs_redacted_warning_and_keeps_gateway_running()
+ {
+    const HARNESS_SECRET: &str = "999888:INTEGRATION_BOT_SECRET";
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+
+    let cases = [
+        (
+            400u16,
+            TelegramApiError::Rejected {
+                status: 400,
+                diagnostic: format!("Telegram 返回 HTTP 400：Bad Request {HARNESS_SECRET}"),
+            },
+        ),
+        (
+            401u16,
+            TelegramApiError::UnauthorizedOrInvalid {
+                status: 401,
+                diagnostic: format!("Telegram 返回 HTTP 401：Unauthorized {HARNESS_SECRET}"),
+            },
+        ),
+        (
+            403u16,
+            TelegramApiError::Rejected {
+                status: 403,
+                diagnostic: format!("Telegram 返回 HTTP 403：Forbidden {HARNESS_SECRET}"),
+            },
+        ),
+        (
+            404u16,
+            TelegramApiError::UnauthorizedOrInvalid {
+                status: 404,
+                diagnostic: format!("Telegram 返回 HTTP 404：Not Found {HARNESS_SECRET}"),
+            },
+        ),
+    ];
+
+    for (idx, (status, err)) in cases.into_iter().enumerate() {
+        let logs = CapturedTracingLogs::default();
+        let _log_guard = logs.install_thread_default();
+
+        let io = Arc::new(FakeTelegramIo::default());
+        io.push_set_my_commands_error(err);
+
+        let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
+        logs.wait_contains("停止同步命令菜单").await;
+
+        let snapshot = logs.snapshot();
+        assert!(
+            snapshot.contains(&format!("status={status}")),
+            "HTTP {status} 告警日志应记录状态码: {snapshot}"
+        );
+        assert!(
+            !snapshot.contains(HARNESS_SECRET),
+            "HTTP {status} 告警日志绝不得泄露机器人凭据: {snapshot}"
+        );
+        assert!(
+            snapshot.contains("[REDACTED]"),
+            "HTTP {status} 告警日志中的凭据应替换为 [REDACTED]: {snapshot}"
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            io.set_my_commands_snapshot().len(),
+            1,
+            "HTTP {status} 属于不可重试错误，只应调用 1 次 setMyCommands"
+        );
+
+        let update_id = 48200 + i64::try_from(idx).unwrap();
+        io.push_updates(vec![private_text_update(
+            update_id,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "/help",
+        )]);
+        let replies = io.wait_message_count(1).await;
+        assert_eq!(
+            replies[0].1,
+            help_reply(),
+            "HTTP {status} 停止菜单同步后，网关必须继续正常处理私聊命令"
+        );
+
+        let _ = gw_stop.send(());
+        bounded(gw_task).await.unwrap().unwrap();
+    }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn command_menu_sync_interrupts_inflight_and_backoff_on_stop_and_backend_stopping() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+
+    // 1. 在途 setMyCommands 被阻塞时收到组件 stop：立即中断并完成排空，不等待远端返回。
+    {
+        let io = Arc::new(FakeTelegramIo::default());
+        let (entered_rx, _hold_release_tx) = io.install_set_my_commands_gate();
+        let (gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+        let probe = bounded(probe_rx).await.unwrap();
+        bounded(entered_rx).await.unwrap();
+
+        let _ = gw_stop.send(());
+        bounded(gw_task).await.unwrap().unwrap();
+        assert!(
+            probe.is_runtime_dropped(),
+            "组件 stop 退出后不应滞留 GatewayRuntime 强引用"
+        );
+    }
+
+    // 2. 处于 3600 秒 429 retry_after 退避等待时收到组件 stop：立即退出且不再重试。
+    {
+        let io = Arc::new(FakeTelegramIo::default());
+        io.push_set_my_commands_error(TelegramApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(3600)),
+            diagnostic: "429 long wait".into(),
+        });
+        let (gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+        let probe = bounded(probe_rx).await.unwrap();
+        let _ = io.wait_set_my_commands_count(1).await;
+        tokio::task::yield_now().await;
+
+        let _ = gw_stop.send(());
+        bounded(gw_task).await.unwrap().unwrap();
+        assert!(probe.is_runtime_dropped());
+        assert_eq!(
+            io.set_my_commands_snapshot().len(),
+            1,
+            "退避期间收到组件 stop 不得触发第二次 setMyCommands"
+        );
+    }
+
+    // 3. 处于 3600 秒退避等待时收到后台整体停机信号：立即中断并排空退出。
+    {
+        let io = Arc::new(FakeTelegramIo::default());
+        io.push_set_my_commands_error(TelegramApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(3600)),
+            diagnostic: "429 long wait on backend stopping".into(),
+        });
+        let (_gw_stop, gw_task, probe_rx) = harness.spawn_gateway_with_probe(Arc::clone(&io));
+        let probe = bounded(probe_rx).await.unwrap();
+        let _ = io.wait_set_my_commands_count(1).await;
+        tokio::task::yield_now().await;
+
+        harness.shutdown().await;
+        bounded(gw_task).await.unwrap().unwrap();
+        assert!(
+            probe.is_runtime_dropped(),
+            "后台停机退出后不应滞留 GatewayRuntime 强引用"
+        );
+        assert_eq!(io.set_my_commands_snapshot().len(), 1);
+    }
 }

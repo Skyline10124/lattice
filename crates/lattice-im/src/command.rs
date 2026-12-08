@@ -3,7 +3,7 @@
 
 //! 发送者白名单与私聊过滤、命令识别以及不落账只读/取消命令执行。
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::OnceLock};
 
 use lattice_ipc::{ConflictReason, LocalError, LocalErrorKind, SessionId, StoreDiagnostic, TurnId};
 use lattice_server::Service;
@@ -21,13 +21,57 @@ pub(crate) const UNSUPPORTED_MEDIA_REPLY: &str =
 /// 动态或视频贴纸未提供静态缩略图时的固定中文提示。
 pub(crate) const STICKER_WITHOUT_THUMBNAIL_REPLY: &str = "错误：贴纸未提供静态缩略图，无法提交";
 
-/// `/help` 与 `/start` 共用的固定五行中文命令说明。
-pub(crate) const HELP_REPLY: &str = "\
-/new — 清除当前会话绑定，下一条消息新建会话
-/cancel — 取消当前绑定会话正在执行的轮次
-/status — 查看当前绑定会话的状态与设置
-/usage — 查看当前绑定会话的用量与费用摘要
-/help — 显示本命令说明";
+/// 对用户公开展示的内置斜杠命令元信息（不含仅作开场与深链接入口的 `/start`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisibleCommandSpec {
+    /// 对应的内置命令枚举变体。
+    pub(crate) command: ImCommand,
+    /// 不含前导 `/` 的命令名（仅含小写 ASCII 字母、数字与下划线）。
+    pub(crate) name: &'static str,
+    /// 命令的中文说明（同时用于 `/help` 回复与平台命令菜单）。
+    pub(crate) description: &'static str,
+}
+
+/// 面向用户公开的内置命令表（单一真相源，统一驱动精确匹配、`/help` 回复与 Telegram 私聊命令菜单）。
+pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 5] = [
+    VisibleCommandSpec {
+        command: ImCommand::New,
+        name: "new",
+        description: "清除当前会话绑定，下一条消息新建会话",
+    },
+    VisibleCommandSpec {
+        command: ImCommand::Cancel,
+        name: "cancel",
+        description: "取消当前绑定会话正在执行的轮次",
+    },
+    VisibleCommandSpec {
+        command: ImCommand::Status,
+        name: "status",
+        description: "查看当前绑定会话的状态与设置",
+    },
+    VisibleCommandSpec {
+        command: ImCommand::Usage,
+        name: "usage",
+        description: "查看当前绑定会话的用量与费用摘要",
+    },
+    VisibleCommandSpec {
+        command: ImCommand::Help,
+        name: "help",
+        description: "显示命令说明",
+    },
+];
+
+/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的固定五行中文命令说明。
+pub(crate) fn help_reply() -> &'static str {
+    static REPLY: OnceLock<String> = OnceLock::new();
+    REPLY.get_or_init(|| {
+        VISIBLE_COMMANDS
+            .iter()
+            .map(|spec| format!("/{} — {}", spec.name, spec.description))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
 
 /// IM 网关识别的内置斜杠命令。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,22 +115,22 @@ pub(crate) fn is_authorized_private_message(
 /// `/start` 允许后跟空白分隔的深链接参数并忽略参数；其余命令仅在整条文本精确匹配时生效，
 /// 表外所有文本（如 `/unknown`、`/model`、`/new extra`）均按普通消息提交给模型。
 pub(crate) fn parse_text_input(text: &str) -> ParsedInput {
-    match text {
-        "/new" => ParsedInput::Command(ImCommand::New),
-        "/cancel" => ParsedInput::Command(ImCommand::Cancel),
-        "/status" => ParsedInput::Command(ImCommand::Status),
-        "/usage" => ParsedInput::Command(ImCommand::Usage),
-        "/help" => ParsedInput::Command(ImCommand::Help),
-        "/start" => ParsedInput::Command(ImCommand::Start),
-        _ => {
-            if let Some(rest) = text.strip_prefix("/start")
-                && rest.chars().next().is_some_and(char::is_whitespace)
-            {
-                return ParsedInput::Command(ImCommand::Start);
-            }
-            ParsedInput::Message
+    let Some(rest) = text.strip_prefix('/') else {
+        return ParsedInput::Message;
+    };
+    for spec in VISIBLE_COMMANDS {
+        if rest == spec.name {
+            return ParsedInput::Command(spec.command);
         }
     }
+    if rest == "start"
+        || rest
+            .strip_prefix("start")
+            .is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace))
+    {
+        return ParsedInput::Command(ImCommand::Start);
+    }
+    ParsedInput::Message
 }
 
 /// 判定后台错误是否表示目标会话或轮次在持久库中不存在（含会话库尚未首次初始化）。
@@ -443,11 +487,67 @@ mod tests {
             );
         }
 
+        let rendered_help = help_reply();
+        let expected_lines = [
+            "/new — 清除当前会话绑定，下一条消息新建会话",
+            "/cancel — 取消当前绑定会话正在执行的轮次",
+            "/status — 查看当前绑定会话的状态与设置",
+            "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/help — 显示命令说明",
+        ];
         assert_eq!(
-            HELP_REPLY.lines().count(),
-            5,
-            "/help 与 /start 回复应包含 5 条内置命令说明"
+            rendered_help.lines().collect::<Vec<_>>(),
+            expected_lines,
+            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成为 5 条内置命令说明"
         );
+    }
+
+    #[test]
+    fn visible_commands_exclude_start_and_satisfy_telegram_bot_command_rules() {
+        let names: Vec<&str> = VISIBLE_COMMANDS.iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            names,
+            vec!["new", "cancel", "status", "usage", "help"],
+            "可见命令表顺序与集合必须固定且不包含 start"
+        );
+        let mut seen = BTreeSet::new();
+        for spec in VISIBLE_COMMANDS {
+            assert_ne!(
+                spec.command,
+                ImCommand::Start,
+                "/start 仅作开场与深链接别名，不得注册进可见命令表"
+            );
+            assert!(seen.insert(spec.name), "可见命令名不得重复：{}", spec.name);
+            assert!(
+                (1..=32).contains(&spec.name.len()),
+                "Telegram BotCommand.command 长度须为 1..=32：{}",
+                spec.name
+            );
+            assert!(
+                spec.name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "Telegram BotCommand.command 仅允许小写英文字母、数字与下划线：{}",
+                spec.name
+            );
+            let desc_chars = spec.description.chars().count();
+            assert!(
+                (1..=256).contains(&desc_chars),
+                "Telegram BotCommand.description 长度须为 1..=256：{}",
+                spec.description
+            );
+            assert_eq!(
+                spec.description.trim(),
+                spec.description,
+                "命令说明首尾不应含多余空白：{}",
+                spec.description
+            );
+            assert!(
+                !spec.description.chars().any(char::is_control),
+                "命令说明不应含控制字符：{}",
+                spec.description
+            );
+        }
     }
 
     #[test]
