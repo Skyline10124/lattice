@@ -14,8 +14,12 @@ use crate::{
     usage,
 };
 
-/// 不受支持的媒体或空消息（如贴纸、转码动图、视频、语音、音频、非图片文档等）的固定中文提示。
-pub(crate) const UNSUPPORTED_MEDIA_REPLY: &str = "只支持文本和图片消息（PNG、JPEG、WebP、GIF）";
+/// 不受支持的媒体或空消息（如转码动图、视频、语音、音频、非图片文档等）的固定中文提示。
+pub(crate) const UNSUPPORTED_MEDIA_REPLY: &str =
+    "错误：只支持文本、图片（PNG、JPEG、WebP、GIF）和贴纸消息";
+
+/// 动态或视频贴纸未提供静态缩略图时的固定中文提示。
+pub(crate) const STICKER_WITHOUT_THUMBNAIL_REPLY: &str = "错误：贴纸未提供静态缩略图，无法提交";
 
 /// 对用户公开展示的内置斜杠命令元信息（不含仅作开场与深链接入口的 `/start`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,18 +61,15 @@ pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 5] = [
     },
 ];
 
-const HELP_REPLY_FOOTER: &str = "直接发送文字或图片（可附说明文字）即向当前会话提交一轮对话。";
-
-/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的固定六行中文命令说明。
+/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的固定五行中文命令说明。
 pub(crate) fn help_reply() -> &'static str {
     static REPLY: OnceLock<String> = OnceLock::new();
     REPLY.get_or_init(|| {
-        let mut lines = Vec::with_capacity(VISIBLE_COMMANDS.len() + 1);
-        for spec in VISIBLE_COMMANDS {
-            lines.push(format!("/{} — {}", spec.name, spec.description));
-        }
-        lines.push(HELP_REPLY_FOOTER.to_owned());
-        lines.join("\n")
+        VISIBLE_COMMANDS
+            .iter()
+            .map(|spec| format!("/{} — {}", spec.name, spec.description))
+            .collect::<Vec<_>>()
+            .join("\n")
     })
 }
 
@@ -493,12 +494,11 @@ mod tests {
             "/status — 查看当前绑定会话的状态与设置",
             "/usage — 查看当前绑定会话的用量与费用摘要",
             "/help — 显示命令说明",
-            "直接发送文字或图片（可附说明文字）即向当前会话提交一轮对话。",
         ];
         assert_eq!(
             rendered_help.lines().collect::<Vec<_>>(),
             expected_lines,
-            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成为 5 条命令加 1 条直接发送说明"
+            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成为 5 条内置命令说明"
         );
     }
 

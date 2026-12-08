@@ -27,9 +27,9 @@ use tokio::{
 use crate::{
     album::{AlbumCollector, BufferedAlbumItem, ClosedAlbum, LATE_ALBUM_FRAGMENT_REPLY},
     command::{
-        ImCommand, ParsedInput, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format,
-        describe_local_error, execute_cancel_command, execute_status_command,
-        execute_usage_command, help_reply, is_authorized_private_message,
+        ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY,
+        cancel_turn_and_format, describe_local_error, execute_cancel_command,
+        execute_status_command, execute_usage_command, help_reply, is_authorized_private_message,
         is_not_found_or_uninitialized, parse_text_input,
     },
     config::TelegramGatewayConfig,
@@ -44,7 +44,7 @@ use crate::{
     telegram::{
         LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
         TelegramBotCommandScope, TelegramIo, TelegramMessageContent, TelegramUpdate,
-        TelegramUpdatePayload, visible_bot_commands,
+        TelegramUpdatePayload, UnsupportedMediaKind, visible_bot_commands,
     },
     telegram_http::TelegramHttpClient,
 };
@@ -1014,7 +1014,7 @@ impl GatewayRuntime {
                     (
                         Some(group_id),
                         content @ (TelegramMessageContent::Image { .. }
-                        | TelegramMessageContent::Unsupported),
+                        | TelegramMessageContent::Unsupported(_)),
                     ) => {
                         if self.ledger.inbound_record(&inbound_id).await.is_some() {
                             self.ack_update(&inbound_id);
@@ -1049,7 +1049,9 @@ impl GatewayRuntime {
                                 file_size,
                                 caption,
                             } => IncomingMediaItem::image(file_id, file_size, caption),
-                            TelegramMessageContent::Unsupported => IncomingMediaItem::unsupported(),
+                            TelegramMessageContent::Unsupported(_) => {
+                                IncomingMediaItem::unsupported()
+                            }
                             TelegramMessageContent::Text(_) => {
                                 unreachable!("外层模式已限定为图片或不受支持媒体")
                             }
@@ -1082,15 +1084,21 @@ impl GatewayRuntime {
                             self.enqueue_closed_album(closed);
                         }
                         match content {
-                            TelegramMessageContent::Unsupported => {
+                            TelegramMessageContent::Unsupported(kind) => {
                                 // 不受支持的独立媒体或空消息：不写台账、不建会话，立即确认后回复提示。
+                                let reply_text = match kind {
+                                    UnsupportedMediaKind::General => UNSUPPORTED_MEDIA_REPLY,
+                                    UnsupportedMediaKind::StickerWithoutThumbnail => {
+                                        STICKER_WITHOUT_THUMBNAIL_REPLY
+                                    }
+                                };
                                 self.ack_update(&inbound_id);
                                 let rt = Arc::clone(self);
                                 self.spawn_tracked(async move {
                                     let _ = send_text_reliably(
                                         rt.io.as_ref(),
                                         &chat,
-                                        UNSUPPORTED_MEDIA_REPLY,
+                                        reply_text,
                                         rt.shutdown_rx.clone(),
                                     )
                                     .await;
