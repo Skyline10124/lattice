@@ -128,6 +128,8 @@ SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄
 | `RecordDecl` | 记录类型声明：参数或返回值中用到的具名结构及其字段，例如 `entry { name: string, is_dir: bool, is_link: bool }` | 渲染说明中的记录类；脚本中的记录是可点取字段的 `struct`，字段名在静态检查时核对 |
 | `Ty` | 参数、记录字段与返回值可用的值类型 | 静态检查，以及 JSON 值与 Starlark 值之间的转换 |
 
+`docs` 是可省略的说明文字。lancet 取自 API 工具 WIT 声明中的文档注释；参数没有单独的说明，写在操作的说明里。LATTICE 把它渲染为存根中的文档字符串，模型据此知道方法做什么、参数怎么用。
+
 - 每个操作作用于恰好一个句柄：`handle_kind` 声明它作用的句柄种类，`execute` 的 `handle` 给出这一次作用的句柄名，脚本中写作 `<挂载>.<句柄>.<方法>(…)`（第 4 节）。参数与返回值只含普通值。
 - 类型集合沿用 lancet 的封闭类型，去掉句柄类型；句柄种类是节点自定的字符串。
 - `catalog_digest` 覆盖操作声明、记录类型、环境简述与当前授权，不覆盖技能索引与私有路径。
