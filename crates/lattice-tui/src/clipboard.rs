@@ -267,12 +267,44 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    /// 经短生命周期子进程写出并设可执行位，避免多线程测试进程短暂持有可写 fd 时，
+    /// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("写入测试剪贴板脚本");
-        std::fs::set_permissions(&path, Permissions::from_mode(0o755))
-            .expect("设置测试剪贴板脚本权限");
+        let content = format!("#!/bin/sh\n{body}\n");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 -- \"$1\"", "write-script"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动测试剪贴板脚本写入子进程");
+        let write_err = {
+            let mut stdin = child.stdin.take().expect("测试写入子进程 stdin 应为管道");
+            std::io::Write::write_all(&mut stdin, content.as_bytes()).err()
+        };
+        let output = child
+            .wait_with_output()
+            .expect("等待测试剪贴板脚本写入子进程");
+        assert!(
+            output.status.success(),
+            "写入测试剪贴板脚本失败（{}）：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        if let Some(err) = write_err {
+            panic!("向测试剪贴板脚本写入子进程传输内容失败：{err}");
+        }
         path
+    }
+
+    fn describe_result(result: &Result<Content, ClipboardError>) -> String {
+        match result {
+            Ok(Content::Image(bytes)) => format!("Ok(Image({} bytes))", bytes.len()),
+            Ok(Content::Text(text)) => format!("Ok(Text({} bytes))", text.len()),
+            Err(err) => format!("Err({err:?})"),
+        }
     }
 
     #[tokio::test]
@@ -291,10 +323,12 @@ if [ "$*" = "--no-newline --type image/png" ]; then
 fi
 exit 2"#,
         );
-        let Ok(Content::Image(bytes)) =
-            read(Backend::Wayland, &script, Duration::from_secs(1)).await
-        else {
-            panic!("Wayland 应按优先级读取到图片");
+        let bytes = match read(Backend::Wayland, &script, Duration::from_secs(1)).await {
+            Ok(Content::Image(bytes)) => bytes,
+            other => panic!(
+                "Wayland 应按优先级读取到图片，实际：{}",
+                describe_result(&other)
+            ),
         };
         assert!(
             bytes == b"\x89PNG\r\n\x1a\npng-payload",
@@ -318,9 +352,12 @@ if [ "$*" = "-selection clipboard -t image/png -o" ]; then
 fi
 exit 2"#,
         );
-        let Ok(Content::Image(bytes)) = read(Backend::X11, &script, Duration::from_secs(1)).await
-        else {
-            panic!("X11 应按剪贴板参数读取到图片");
+        let bytes = match read(Backend::X11, &script, Duration::from_secs(1)).await {
+            Ok(Content::Image(bytes)) => bytes,
+            other => panic!(
+                "X11 应按剪贴板参数读取到图片，实际：{}",
+                describe_result(&other)
+            ),
         };
         assert!(
             bytes == b"\x89PNG\r\n\x1a\nx11-payload",
@@ -345,9 +382,12 @@ if [ "$*" = "--no-newline --type text/plain;charset=UTF-8" ]; then
 fi
 exit 2"#,
         );
-        let Ok(Content::Text(text)) = read(Backend::Wayland, &script, Duration::from_secs(1)).await
-        else {
-            panic!("没有图片类型时应读取到文字");
+        let text = match read(Backend::Wayland, &script, Duration::from_secs(1)).await {
+            Ok(Content::Text(text)) => text,
+            other => panic!(
+                "没有图片类型时应读取到文字，实际：{}",
+                describe_result(&other)
+            ),
         };
         assert!(
             text == "剪贴板文字内容",
@@ -374,7 +414,8 @@ exit 2"#,
         let result = read(Backend::Wayland, &script, Duration::from_secs(1)).await;
         assert!(
             matches!(&result, Err(ClipboardError::Failed(detail)) if detail.contains("UTF-8")),
-            "无效 UTF-8 文字应返回写明 UTF-8 的 Failed"
+            "无效 UTF-8 文字应返回写明 UTF-8 的 Failed，实际：{}",
+            describe_result(&result)
         );
     }
 
@@ -398,7 +439,8 @@ exit 2"#,
         let result = read(Backend::Wayland, &script, timeout).await;
         assert!(
             matches!(result, Err(ClipboardError::TooLarge)),
-            "持续输出超过上限时应返回 TooLarge"
+            "持续输出超过上限时应返回 TooLarge，实际：{}",
+            describe_result(&result)
         );
         assert!(
             started.elapsed() < timeout,
@@ -415,7 +457,8 @@ exit 2"#,
         let result = read(Backend::Wayland, &script, Duration::from_secs(1)).await;
         assert!(
             matches!(&result, Err(ClipboardError::Failed(detail)) if detail.contains("超时")),
-            "超时子进程应返回写明超时的 Failed"
+            "超时子进程应返回写明超时的 Failed，实际：{}",
+            describe_result(&result)
         );
         assert!(
             started.elapsed() < Duration::from_secs(3),
@@ -431,7 +474,8 @@ exit 2"#,
         let result = read(Backend::Wayland, &missing, Duration::from_secs(1)).await;
         assert!(
             matches!(result, Err(ClipboardError::Missing(Backend::Wayland))),
-            "程序不存在时应返回 Missing(Backend::Wayland)"
+            "程序不存在时应返回 Missing(Backend::Wayland)，实际：{}",
+            describe_result(&result)
         );
     }
 
