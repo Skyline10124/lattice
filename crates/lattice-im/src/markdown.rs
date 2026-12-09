@@ -602,11 +602,22 @@ impl MarkdownBuilder {
         }
     }
 
+    /// 紧凑列表项的直接子段落与列表项标记同行，不另起一块；引用等容器里的段落仍按块处理。
+    fn is_tight_item_paragraph<'a>(&self, paragraph: Node<'a>) -> bool {
+        self.item_stack.last().is_some_and(|item| item.tight)
+            && paragraph.parent().is_some_and(|parent| {
+                matches!(
+                    parent.data().value,
+                    NodeValue::Item(_) | NodeValue::TaskItem(_)
+                )
+            })
+    }
+
     fn render_block<'a>(&mut self, node: Node<'a>) {
         match &node.data().value {
             NodeValue::Document => self.render_blocks(node),
             NodeValue::Paragraph => {
-                if self.item_stack.last().is_some_and(|item| item.tight) {
+                if self.is_tight_item_paragraph(node) {
                     if self.item_stack.last().is_some_and(|item| item.has_block)
                         && self.pending_sep == PendingSep::None
                         && !self.text.ends_with('\n')
@@ -749,11 +760,11 @@ impl MarkdownBuilder {
             tight,
             has_block: false,
         });
+        self.render_blocks(node);
         if task_checked.is_some() {
-            self.flush_sep();
+            // 复选框随首段正文输出；整项没有任何输出时也要保留复选框。
             self.flush_item_prefix();
         }
-        self.render_blocks(node);
         self.item_stack.pop();
         self.pending_sep = PendingSep::Line;
     }
