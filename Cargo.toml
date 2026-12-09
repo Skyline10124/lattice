@@ -87,7 +87,7 @@ dirs = "6"
 anyhow = "1"
 base64 = "0.22"
 ratatui = "0.30"
-pulldown-cmark = { version = "0.13.4", default-features = false }
+comrak = { version = "1.4", default-features = false }
 syntect = { version = "5.3", default-features = false }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 

@@ -17,7 +17,7 @@ ratatui        = { workspace = true }
 # 上游修复后移除这个 feature。
 crossterm      = { workspace = true, features = ["event-stream", "use-dev-tty"] }
 unicode-width  = { workspace = true }
-pulldown-cmark = { workspace = true }
+comrak = { workspace = true }
 syntect        = { workspace = true }
 two-face       = { workspace = true }
 tempfile       = { workspace = true }

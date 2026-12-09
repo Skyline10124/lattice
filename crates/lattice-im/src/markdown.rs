@@ -6,7 +6,8 @@
 
 use std::cmp::Reverse;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use comrak::nodes::{ListType, Node, NodeValue, TableAlignment};
+use comrak::{Arena, Options, parse_document};
 use unicode_width::UnicodeWidthStr;
 
 use crate::telegram::{TelegramEntityKind, TelegramMessageEntity};
@@ -19,9 +20,14 @@ pub(crate) const MAX_TELEGRAM_ENTITIES_PER_MESSAGE: usize = 100;
 
 const MAX_CODE_LANGUAGE_BYTES: usize = 64;
 
-const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_STRIKETHROUGH);
+fn markdown_options() -> Options<'static> {
+    let mut options = Options::default();
+    options.extension.table = true;
+    options.extension.tasklist = true;
+    options.extension.strikethrough = true;
+    options.extension.cjk_friendly_emphasis = true;
+    options
+}
 
 /// 渲染后的 Telegram 富文本消息（`entities` 偏移与长度以 `text` 的 UTF-16 码元计）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,10 +66,12 @@ pub(crate) fn render_markdown_to_telegram(source: &str) -> FormattedText {
         return FormattedText::default();
     }
 
+    let arena = Arena::new();
+    let options = markdown_options();
+    let root = parse_document(&arena, source, &options);
+
     let mut builder = MarkdownBuilder::default();
-    for event in Parser::new_ext(source, MARKDOWN_OPTIONS) {
-        builder.push_event(event);
-    }
+    builder.render_blocks(root);
     let rendered = builder.finish();
 
     if rendered.text.trim().is_empty() && !source.trim().is_empty() {
@@ -376,26 +384,17 @@ struct ActiveInlineSpan {
     start_utf16: usize,
 }
 
-#[derive(Clone, Copy)]
-enum InlineTagMarker {
-    Opened,
-    Noop,
-}
-
 struct ListLevel {
     next_number: Option<u64>,
+    tight: bool,
     had_item: bool,
 }
 
 struct ItemState {
     indent: String,
     pending_marker: Option<String>,
+    tight: bool,
     has_block: bool,
-}
-
-struct CodeBlockBuffer {
-    language: Option<String>,
-    content: String,
 }
 
 #[derive(Default)]
@@ -405,11 +404,6 @@ struct TableCellBuilder {
 }
 
 impl TableCellBuilder {
-    fn clear(&mut self) {
-        self.out.clear();
-        self.pending_space = false;
-    }
-
     fn push_prose(&mut self, text: &str) {
         for ch in text.chars() {
             if ch.is_whitespace() {
@@ -448,36 +442,17 @@ impl TableCellBuilder {
         }
     }
 
-    fn finish(&mut self) -> String {
-        self.pending_space = false;
-        std::mem::take(&mut self.out)
+    fn finish(self) -> String {
+        self.out
     }
 }
 
-struct TableActiveLink {
-    raw_url: String,
-    safe_url: String,
-    label_start_byte: usize,
-}
-
-struct TableBuffer {
-    alignments: Vec<Alignment>,
-    rows: Vec<Vec<String>>,
-    current_row: Vec<String>,
-    current_cell: TableCellBuilder,
-    in_cell: bool,
-    active_link: Option<TableActiveLink>,
-    links: Vec<String>,
-}
-
-impl TableBuffer {
-    fn intern_link(&mut self, safe_url: String) -> usize {
-        if let Some(pos) = self.links.iter().position(|u| u == &safe_url) {
-            pos + 1
-        } else {
-            self.links.push(safe_url);
-            self.links.len()
-        }
+fn intern_table_link(links: &mut Vec<String>, safe_url: String) -> usize {
+    if let Some(pos) = links.iter().position(|u| u == &safe_url) {
+        pos + 1
+    } else {
+        links.push(safe_url);
+        links.len()
     }
 }
 
@@ -490,11 +465,8 @@ struct MarkdownBuilder {
     blockquote_depth: usize,
     blockquote_start: Option<usize>,
     active_inlines: Vec<ActiveInlineSpan>,
-    inline_markers: Vec<InlineTagMarker>,
     list_stack: Vec<ListLevel>,
     item_stack: Vec<ItemState>,
-    code_block: Option<CodeBlockBuffer>,
-    table: Option<TableBuffer>,
 }
 
 impl MarkdownBuilder {
@@ -557,28 +529,24 @@ impl MarkdownBuilder {
             .any(|span| matches!(span.kind, ActiveInlineKind::TextLink { .. }))
     }
 
-    fn open_inline(&mut self, kind: ActiveInlineKind) {
+    fn open_inline(&mut self, kind: ActiveInlineKind) -> bool {
         self.prepare_inline_output();
         if self
             .active_inlines
             .iter()
             .any(|span| span.kind.same_style_family(&kind))
         {
-            self.inline_markers.push(InlineTagMarker::Noop);
-            return;
+            return false;
         }
         self.active_inlines.push(ActiveInlineSpan {
             kind,
             start_utf16: self.utf16_len,
         });
-        self.inline_markers.push(InlineTagMarker::Opened);
+        true
     }
 
-    fn close_inline(&mut self) {
-        let Some(marker) = self.inline_markers.pop() else {
-            return;
-        };
-        if matches!(marker, InlineTagMarker::Noop) {
+    fn close_inline(&mut self, opened: bool) {
+        if !opened {
             return;
         }
         if let Some(span) = self.active_inlines.pop()
@@ -628,146 +596,235 @@ impl MarkdownBuilder {
         }
     }
 
-    fn push_event(&mut self, event: Event<'_>) {
-        if let Some(ref mut cb) = self.code_block {
-            match event {
-                Event::Text(t) => cb.content.push_str(&t),
-                Event::End(TagEnd::CodeBlock) => {
-                    let finished = self.code_block.take().expect("代码块缓冲应存在");
-                    self.finish_code_block(finished);
-                }
-                _ => {}
-            }
-            return;
+    fn render_blocks<'a>(&mut self, container: Node<'a>) {
+        for child in container.children() {
+            self.render_block(child);
         }
+    }
 
-        if let Some(ref mut table) = self.table {
-            match event {
-                Event::Start(Tag::TableHead | Tag::TableRow) => {
-                    table.current_row.clear();
-                }
-                Event::Start(Tag::TableCell) => {
-                    table.current_cell.clear();
-                    table.active_link = None;
-                    table.in_cell = true;
-                }
-                Event::End(TagEnd::TableCell) => {
-                    if table.in_cell {
-                        table.active_link = None;
-                        let cell = table.current_cell.finish();
-                        table.current_row.push(cell);
-                        table.in_cell = false;
-                    }
-                }
-                Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                    if !table.current_row.is_empty() {
-                        let row = std::mem::take(&mut table.current_row);
-                        table.rows.push(row);
-                    }
-                }
-                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                    if table.in_cell
-                        && table.active_link.is_none()
-                        && let Some(safe_url) = sanitize_telegram_url(&dest_url)
+    /// 紧凑列表项的直接子段落与列表项标记同行，不另起一块；引用等容器里的段落仍按块处理。
+    fn is_tight_item_paragraph<'a>(&self, paragraph: Node<'a>) -> bool {
+        self.item_stack.last().is_some_and(|item| item.tight)
+            && paragraph.parent().is_some_and(|parent| {
+                matches!(
+                    parent.data().value,
+                    NodeValue::Item(_) | NodeValue::TaskItem(_)
+                )
+            })
+    }
+
+    fn render_block<'a>(&mut self, node: Node<'a>) {
+        match &node.data().value {
+            NodeValue::Document => self.render_blocks(node),
+            NodeValue::Paragraph => {
+                if self.is_tight_item_paragraph(node) {
+                    if self.item_stack.last().is_some_and(|item| item.has_block)
+                        && self.pending_sep == PendingSep::None
+                        && !self.text.ends_with('\n')
                     {
-                        table.active_link = Some(TableActiveLink {
-                            raw_url: dest_url.into_string(),
-                            safe_url,
-                            label_start_byte: table.current_cell.out.len(),
+                        self.pending_sep = PendingSep::Line;
+                    }
+                    self.render_inlines(node);
+                } else {
+                    self.start_block_inside_context();
+                    self.render_inlines(node);
+                    self.end_block_inside_context();
+                }
+            }
+            NodeValue::Heading(_) => {
+                self.start_block_inside_context();
+                let opened = self.open_inline(ActiveInlineKind::Bold);
+                self.render_inlines(node);
+                self.close_inline(opened);
+                self.end_block_inside_context();
+            }
+            NodeValue::BlockQuote => {
+                if self.blockquote_depth == 0 {
+                    self.start_block_inside_context();
+                    self.blockquote_start = Some(self.utf16_len);
+                } else if !self.text.is_empty() {
+                    self.pending_sep = PendingSep::BlankLine;
+                }
+                self.blockquote_depth += 1;
+                self.render_blocks(node);
+                self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
+                if self.blockquote_depth == 0 {
+                    if let Some(start) = self.blockquote_start.take()
+                        && self.utf16_len > start
+                    {
+                        self.entities.push(TelegramMessageEntity {
+                            kind: TelegramEntityKind::Blockquote,
+                            offset: start,
+                            length: self.utf16_len - start,
+                            url: None,
+                            language: None,
                         });
                     }
+                    self.end_block_inside_context();
                 }
-                Event::End(TagEnd::Link | TagEnd::Image) => {
-                    if table.in_cell
-                        && let Some(link) = table.active_link.take()
-                    {
-                        let (label_empty, label_is_url) = {
-                            let label = table.current_cell.out[link.label_start_byte..].trim();
-                            let empty = label.is_empty();
-                            let is_url = !empty
-                                && (label == link.raw_url.trim()
-                                    || label.trim_end_matches('/')
-                                        == link.safe_url.trim_end_matches('/'));
-                            (empty, is_url)
-                        };
-                        if !label_is_url {
-                            let idx = table.intern_link(link.safe_url);
-                            if label_empty {
-                                table.current_cell.push_prose(&format!("[{idx}]"));
-                            } else {
-                                table.current_cell.push_prose(&format!(" [{idx}]"));
-                            }
-                        }
-                    }
-                }
-                Event::Code(c) | Event::InlineMath(c) | Event::DisplayMath(c) => {
-                    if table.in_cell {
-                        table.current_cell.push_code(&c);
-                    }
-                }
-                Event::Text(t) | Event::InlineHtml(t) | Event::Html(t) => {
-                    if table.in_cell {
-                        table.current_cell.push_prose(&t);
-                    }
-                }
-                Event::SoftBreak | Event::HardBreak => {
-                    if table.in_cell {
-                        table.current_cell.push_break();
-                    }
-                }
-                Event::End(TagEnd::Table) => {
-                    let finished = self.table.take().expect("表格缓冲应存在");
-                    self.finish_table(finished);
-                }
-                _ => {}
             }
-            return;
-        }
-
-        match event {
-            Event::Start(tag) => self.start_tag(tag),
-            Event::End(tag_end) => self.end_tag(tag_end),
-            Event::Text(t) => {
-                self.prepare_inline_output();
-                self.push_str(&t);
+            NodeValue::CodeBlock(cb) => {
+                let language = if cb.fenced {
+                    sanitize_code_language(&cb.info)
+                } else {
+                    None
+                };
+                self.emit_code_block(&cb.literal, language);
             }
-            Event::Code(c) => self.emit_inline_code(&c),
-            Event::SoftBreak | Event::HardBreak => {
-                self.prepare_inline_output();
-                self.push_char('\n');
+            NodeValue::List(list) => {
+                if self.list_stack.is_empty() {
+                    self.flush_sep();
+                } else {
+                    self.flush_item_prefix();
+                    self.pending_sep = PendingSep::Line;
+                }
+                let next_number = match list.list_type {
+                    ListType::Ordered => Some(list.start as u64),
+                    ListType::Bullet => None,
+                };
+                self.list_stack.push(ListLevel {
+                    next_number,
+                    tight: list.tight,
+                    had_item: false,
+                });
+                self.render_blocks(node);
+                self.list_stack.pop();
+                if self.list_stack.is_empty() {
+                    self.pending_sep = PendingSep::BlankLine;
+                } else {
+                    if let Some(parent_item) = self.item_stack.last_mut() {
+                        parent_item.has_block = true;
+                    }
+                    self.pending_sep = PendingSep::Line;
+                }
             }
-            Event::Rule => {
+            NodeValue::Item(_) => {
+                self.render_list_item(node, None);
+            }
+            NodeValue::TaskItem(task) => {
+                self.render_list_item(node, Some(task.symbol.is_some()));
+            }
+            NodeValue::Table(table) => {
+                self.render_table(node, &table.alignments);
+            }
+            NodeValue::ThematicBreak(_) => {
                 self.start_block_inside_context();
                 self.push_str("———");
                 self.end_block_inside_context();
             }
-            Event::TaskListMarker(checked) => {
-                if let Some(item) = self.item_stack.last_mut() {
-                    item.pending_marker = Some(if checked { "☑ " } else { "☐ " }.to_owned());
-                }
-                self.flush_sep();
-                self.flush_item_prefix();
-            }
-            Event::Html(raw) => {
-                let trimmed = raw.trim_end_matches(['\r', '\n']);
+            NodeValue::HtmlBlock(html) => {
+                let trimmed = html.literal.trim_end_matches(['\r', '\n']);
                 if !trimmed.is_empty() {
                     self.start_block_inside_context();
                     self.push_str(trimmed);
                     self.end_block_inside_context();
                 }
             }
-            Event::InlineHtml(raw) => {
-                self.prepare_inline_output();
-                self.push_str(&raw);
+            _ => {
+                self.render_inline(node);
             }
-            Event::FootnoteReference(label) => {
+        }
+    }
+
+    fn render_list_item<'a>(&mut self, node: Node<'a>, task_checked: Option<bool>) {
+        let depth = self.list_stack.len();
+        let (default_marker, tight, need_newline) = match self.list_stack.last_mut() {
+            Some(level) => {
+                let had = level.had_item;
+                level.had_item = true;
+                let m = match &mut level.next_number {
+                    Some(num) => {
+                        let cur = *num;
+                        *num = num.saturating_add(1);
+                        format!("{cur}. ")
+                    }
+                    None => "• ".to_owned(),
+                };
+                (m, level.tight, had)
+            }
+            None => ("• ".to_owned(), true, false),
+        };
+        if need_newline {
+            self.pending_sep = PendingSep::Line;
+        }
+        self.flush_sep();
+        let indent = "  ".repeat(depth.saturating_sub(1));
+        let marker = match task_checked {
+            Some(true) => "☑ ".to_owned(),
+            Some(false) => "☐ ".to_owned(),
+            None => default_marker,
+        };
+        self.item_stack.push(ItemState {
+            indent,
+            pending_marker: Some(marker),
+            tight,
+            has_block: false,
+        });
+        self.render_blocks(node);
+        if task_checked.is_some() {
+            // 复选框随首段正文输出；整项没有任何输出时也要保留复选框。
+            self.flush_item_prefix();
+        }
+        self.item_stack.pop();
+        self.pending_sep = PendingSep::Line;
+    }
+
+    fn render_inlines<'a>(&mut self, container: Node<'a>) {
+        for child in container.children() {
+            self.render_inline(child);
+        }
+    }
+
+    fn render_inline<'a>(&mut self, node: Node<'a>) {
+        match &node.data().value {
+            NodeValue::Text(t) => {
+                self.prepare_inline_output();
+                self.push_str(t);
+            }
+            NodeValue::Code(c) => self.emit_inline_code(&c.literal),
+            NodeValue::SoftBreak | NodeValue::LineBreak => {
+                self.prepare_inline_output();
+                self.push_char('\n');
+            }
+            NodeValue::HtmlInline(raw) => {
+                self.prepare_inline_output();
+                self.push_str(raw);
+            }
+            NodeValue::Strong(_) => {
+                let opened = self.open_inline(ActiveInlineKind::Bold);
+                self.render_inlines(node);
+                self.close_inline(opened);
+            }
+            NodeValue::Emph(_) => {
+                let opened = self.open_inline(ActiveInlineKind::Italic);
+                self.render_inlines(node);
+                self.close_inline(opened);
+            }
+            NodeValue::Strikethrough(_) => {
+                let opened = self.open_inline(ActiveInlineKind::Strikethrough);
+                self.render_inlines(node);
+                self.close_inline(opened);
+            }
+            NodeValue::Link(link) | NodeValue::Image(link) => {
+                if let Some(safe_url) = sanitize_telegram_url(&link.url) {
+                    let opened = self.open_inline(ActiveInlineKind::TextLink { url: safe_url });
+                    self.render_inlines(node);
+                    self.close_inline(opened);
+                } else {
+                    self.render_inlines(node);
+                }
+            }
+            NodeValue::FootnoteReference(footnote) => {
                 self.prepare_inline_output();
                 self.push_char('[');
-                self.push_str(&label);
+                self.push_str(&footnote.name);
                 self.push_char(']');
             }
-            Event::InlineMath(math) | Event::DisplayMath(math) => {
-                self.emit_inline_code(&math);
+            NodeValue::Math(math) => {
+                self.emit_inline_code(&math.literal);
+            }
+            _ => {
+                self.render_inlines(node);
             }
         }
     }
@@ -799,176 +856,8 @@ impl MarkdownBuilder {
         }
     }
 
-    fn start_tag(&mut self, tag: Tag<'_>) {
-        match tag {
-            Tag::Paragraph => {
-                self.start_block_inside_context();
-            }
-            Tag::Heading { .. } => {
-                self.start_block_inside_context();
-                self.open_inline(ActiveInlineKind::Bold);
-            }
-            Tag::BlockQuote(_) => {
-                if self.blockquote_depth == 0 {
-                    self.start_block_inside_context();
-                    self.blockquote_start = Some(self.utf16_len);
-                } else if !self.text.is_empty() {
-                    self.pending_sep = PendingSep::BlankLine;
-                }
-                self.blockquote_depth += 1;
-            }
-            Tag::CodeBlock(kind) => {
-                let language = match kind {
-                    CodeBlockKind::Fenced(info) => sanitize_code_language(&info),
-                    CodeBlockKind::Indented => None,
-                };
-                self.code_block = Some(CodeBlockBuffer {
-                    language,
-                    content: String::new(),
-                });
-            }
-            Tag::List(first_number) => {
-                if self.list_stack.is_empty() {
-                    self.flush_sep();
-                } else {
-                    self.flush_item_prefix();
-                    self.pending_sep = PendingSep::Line;
-                }
-                self.list_stack.push(ListLevel {
-                    next_number: first_number,
-                    had_item: false,
-                });
-            }
-            Tag::Item => {
-                let depth = self.list_stack.len();
-                let (marker, need_newline) = match self.list_stack.last_mut() {
-                    Some(level) => {
-                        let had = level.had_item;
-                        level.had_item = true;
-                        let m = match &mut level.next_number {
-                            Some(num) => {
-                                let cur = *num;
-                                *num = num.saturating_add(1);
-                                format!("{cur}. ")
-                            }
-                            None => "• ".to_owned(),
-                        };
-                        (m, had)
-                    }
-                    None => ("• ".to_owned(), false),
-                };
-                if need_newline {
-                    self.pending_sep = PendingSep::Line;
-                }
-                self.flush_sep();
-                let indent = "  ".repeat(depth.saturating_sub(1));
-                self.item_stack.push(ItemState {
-                    indent,
-                    pending_marker: Some(marker),
-                    has_block: false,
-                });
-            }
-            Tag::Strong => self.open_inline(ActiveInlineKind::Bold),
-            Tag::Emphasis => self.open_inline(ActiveInlineKind::Italic),
-            Tag::Strikethrough => self.open_inline(ActiveInlineKind::Strikethrough),
-            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                if let Some(safe_url) = sanitize_telegram_url(&dest_url) {
-                    self.open_inline(ActiveInlineKind::TextLink { url: safe_url });
-                } else {
-                    self.inline_markers.push(InlineTagMarker::Noop);
-                }
-            }
-            Tag::Table(alignments) => {
-                self.table = Some(TableBuffer {
-                    alignments,
-                    rows: Vec::new(),
-                    current_row: Vec::new(),
-                    current_cell: TableCellBuilder::default(),
-                    in_cell: false,
-                    active_link: None,
-                    links: Vec::new(),
-                });
-            }
-            Tag::FootnoteDefinition(_)
-            | Tag::MetadataBlock(_)
-            | Tag::HtmlBlock
-            | Tag::DefinitionList
-            | Tag::DefinitionListTitle
-            | Tag::DefinitionListDefinition
-            | Tag::Superscript
-            | Tag::Subscript
-            | Tag::TableHead
-            | Tag::TableRow
-            | Tag::TableCell => {}
-        }
-    }
-
-    fn end_tag(&mut self, tag_end: TagEnd) {
-        match tag_end {
-            TagEnd::Paragraph => {
-                self.end_block_inside_context();
-            }
-            TagEnd::Heading(_) => {
-                self.close_inline();
-                self.end_block_inside_context();
-            }
-            TagEnd::BlockQuote(_) => {
-                self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
-                if self.blockquote_depth == 0 {
-                    if let Some(start) = self.blockquote_start.take()
-                        && self.utf16_len > start
-                    {
-                        self.entities.push(TelegramMessageEntity {
-                            kind: TelegramEntityKind::Blockquote,
-                            offset: start,
-                            length: self.utf16_len - start,
-                            url: None,
-                            language: None,
-                        });
-                    }
-                    self.end_block_inside_context();
-                }
-            }
-            TagEnd::Item => {
-                self.item_stack.pop();
-                self.pending_sep = PendingSep::Line;
-            }
-            TagEnd::List(_) => {
-                self.list_stack.pop();
-                if self.list_stack.is_empty() {
-                    self.pending_sep = PendingSep::BlankLine;
-                } else {
-                    if let Some(parent_item) = self.item_stack.last_mut() {
-                        parent_item.has_block = true;
-                    }
-                    self.pending_sep = PendingSep::Line;
-                }
-            }
-            TagEnd::Strong
-            | TagEnd::Emphasis
-            | TagEnd::Strikethrough
-            | TagEnd::Link
-            | TagEnd::Image => {
-                self.close_inline();
-            }
-            TagEnd::CodeBlock
-            | TagEnd::Table
-            | TagEnd::TableHead
-            | TagEnd::TableRow
-            | TagEnd::TableCell
-            | TagEnd::FootnoteDefinition
-            | TagEnd::MetadataBlock(_)
-            | TagEnd::HtmlBlock
-            | TagEnd::DefinitionList
-            | TagEnd::DefinitionListTitle
-            | TagEnd::DefinitionListDefinition
-            | TagEnd::Superscript
-            | TagEnd::Subscript => {}
-        }
-    }
-
-    fn finish_code_block(&mut self, cb: CodeBlockBuffer) {
-        let body = cb.content.strip_suffix('\n').unwrap_or(&cb.content);
+    fn emit_code_block(&mut self, content: &str, language: Option<String>) {
+        let body = content.strip_suffix('\n').unwrap_or(content);
         if body.is_empty() {
             return;
         }
@@ -981,14 +870,34 @@ impl MarkdownBuilder {
                 offset: start,
                 length: self.utf16_len - start,
                 url: None,
-                language: cb.language,
+                language,
             });
         }
         self.end_block_inside_context();
     }
 
-    fn finish_table(&mut self, table: TableBuffer) {
-        let rendered_table = format_table_as_pre(&table.rows, &table.alignments);
+    fn render_table<'a>(&mut self, table_node: Node<'a>, alignments: &[TableAlignment]) {
+        let mut rows = Vec::new();
+        let mut links = Vec::new();
+        for row_node in table_node.children() {
+            if !matches!(row_node.data().value, NodeValue::TableRow(_)) {
+                continue;
+            }
+            let mut row = Vec::new();
+            for cell_node in row_node.children() {
+                if !matches!(cell_node.data().value, NodeValue::TableCell) {
+                    continue;
+                }
+                let mut cell = TableCellBuilder::default();
+                collect_table_cell_inlines(cell_node, &mut cell, &mut links, false);
+                row.push(cell.finish());
+            }
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+
+        let rendered_table = format_table_as_pre(&rows, alignments);
         if rendered_table.is_empty() {
             return;
         }
@@ -1004,7 +913,7 @@ impl MarkdownBuilder {
                 language: None,
             });
         }
-        for (idx, url) in table.links.into_iter().enumerate() {
+        for (idx, url) in links.into_iter().enumerate() {
             self.push_char('\n');
             self.push_str(&format!("[{}] ", idx + 1));
             let link_start = self.utf16_len;
@@ -1053,7 +962,61 @@ impl MarkdownBuilder {
     }
 }
 
-fn format_table_as_pre(rows: &[Vec<String>], alignments: &[Alignment]) -> String {
+fn collect_table_cell_inlines<'a>(
+    container: Node<'a>,
+    cell: &mut TableCellBuilder,
+    links: &mut Vec<String>,
+    in_link: bool,
+) {
+    for child in container.children() {
+        match &child.data().value {
+            NodeValue::Text(t) => {
+                cell.push_prose(t);
+            }
+            NodeValue::HtmlInline(t) => {
+                cell.push_prose(t);
+            }
+            NodeValue::Code(c) => {
+                cell.push_code(&c.literal);
+            }
+            NodeValue::Math(m) => {
+                cell.push_code(&m.literal);
+            }
+            NodeValue::SoftBreak | NodeValue::LineBreak => {
+                cell.push_break();
+            }
+            NodeValue::Link(link) | NodeValue::Image(link) => {
+                if !in_link && let Some(safe_url) = sanitize_telegram_url(&link.url) {
+                    let label_start_byte = cell.out.len();
+                    collect_table_cell_inlines(child, cell, links, true);
+                    let (label_empty, label_is_url) = {
+                        let label = cell.out[label_start_byte..].trim();
+                        let empty = label.is_empty();
+                        let is_url = !empty
+                            && (label == link.url.trim()
+                                || label.trim_end_matches('/') == safe_url.trim_end_matches('/'));
+                        (empty, is_url)
+                    };
+                    if !label_is_url {
+                        let idx = intern_table_link(links, safe_url);
+                        if label_empty {
+                            cell.push_prose(&format!("[{idx}]"));
+                        } else {
+                            cell.push_prose(&format!(" [{idx}]"));
+                        }
+                    }
+                } else {
+                    collect_table_cell_inlines(child, cell, links, in_link);
+                }
+            }
+            _ => {
+                collect_table_cell_inlines(child, cell, links, in_link);
+            }
+        }
+    }
+}
+
+fn format_table_as_pre(rows: &[Vec<String>], alignments: &[TableAlignment]) -> String {
     let col_count = rows
         .iter()
         .map(Vec::len)
@@ -1079,18 +1042,21 @@ fn format_table_as_pre(rows: &[Vec<String>], alignments: &[Alignment]) -> String
                 line.push_str(" | ");
             }
             let cell = row.get(col_idx).map(String::as_str).unwrap_or("");
-            let align = alignments.get(col_idx).copied().unwrap_or(Alignment::None);
+            let align = alignments
+                .get(col_idx)
+                .copied()
+                .unwrap_or(TableAlignment::None);
             let cell_w = UnicodeWidthStr::width(cell);
             let pad = width.saturating_sub(cell_w);
             let is_last_col = col_idx + 1 == widths.len();
             match align {
-                Alignment::Right => {
+                TableAlignment::Right => {
                     for _ in 0..pad {
                         line.push(' ');
                     }
                     line.push_str(cell);
                 }
-                Alignment::Center => {
+                TableAlignment::Center => {
                     let left = pad / 2;
                     let right = pad - left;
                     for _ in 0..left {
@@ -1103,7 +1069,7 @@ fn format_table_as_pre(rows: &[Vec<String>], alignments: &[Alignment]) -> String
                         }
                     }
                 }
-                Alignment::Left | Alignment::None => {
+                TableAlignment::Left | TableAlignment::None => {
                     line.push_str(cell);
                     if !is_last_col {
                         for _ in 0..pad {
@@ -1485,5 +1451,36 @@ fn main() {
             e.kind == TelegramEntityKind::TextLink
                 && e.url.as_deref() == Some("https://example.com/q")
         }));
+    }
+
+    #[test]
+    fn renders_cjk_friendly_emphasis_without_breaking_intraword_underscores() {
+        let md = "这是**“重点”**内容，**结论。**后续说明，还有*（斜体）*与~~（删除）~~，但 foo_bar_baz 不应斜体。";
+        let rendered = render_markdown_to_telegram(md);
+        assert_entities_valid(&rendered);
+        assert_eq!(
+            rendered.text,
+            "这是“重点”内容，结论。后续说明，还有（斜体）与（删除），但 foo_bar_baz 不应斜体。"
+        );
+
+        let by_slice: Vec<(TelegramEntityKind, String)> = rendered
+            .entities
+            .iter()
+            .map(|e| {
+                (
+                    e.kind,
+                    extract_utf16_slice(&rendered.text, e.offset, e.length),
+                )
+            })
+            .collect();
+        assert_eq!(
+            by_slice,
+            vec![
+                (TelegramEntityKind::Bold, "“重点”".into()),
+                (TelegramEntityKind::Bold, "结论。".into()),
+                (TelegramEntityKind::Italic, "（斜体）".into()),
+                (TelegramEntityKind::Strikethrough, "（删除）".into()),
+            ]
+        );
     }
 }
