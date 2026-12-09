@@ -398,12 +398,87 @@ struct CodeBlockBuffer {
     content: String,
 }
 
+#[derive(Default)]
+struct TableCellBuilder {
+    out: String,
+    pending_space: bool,
+}
+
+impl TableCellBuilder {
+    fn clear(&mut self) {
+        self.out.clear();
+        self.pending_space = false;
+    }
+
+    fn push_prose(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if !self.out.is_empty() {
+                    self.pending_space = true;
+                }
+            } else {
+                if self.pending_space {
+                    self.out.push(' ');
+                    self.pending_space = false;
+                }
+                self.out.push(ch);
+            }
+        }
+    }
+
+    fn push_break(&mut self) {
+        if !self.out.is_empty() {
+            self.pending_space = true;
+        }
+    }
+
+    fn push_code(&mut self, code: &str) {
+        if code.is_empty() {
+            return;
+        }
+        if self.pending_space {
+            self.out.push(' ');
+            self.pending_space = false;
+        }
+        for ch in code.chars() {
+            match ch {
+                '\r' | '\n' => self.out.push(' '),
+                _ => self.out.push(ch),
+            }
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        self.pending_space = false;
+        std::mem::take(&mut self.out)
+    }
+}
+
+struct TableActiveLink {
+    raw_url: String,
+    safe_url: String,
+    label_start_byte: usize,
+}
+
 struct TableBuffer {
     alignments: Vec<Alignment>,
     rows: Vec<Vec<String>>,
     current_row: Vec<String>,
-    current_cell: String,
+    current_cell: TableCellBuilder,
     in_cell: bool,
+    active_link: Option<TableActiveLink>,
+    links: Vec<String>,
+}
+
+impl TableBuffer {
+    fn intern_link(&mut self, safe_url: String) -> usize {
+        if let Some(pos) = self.links.iter().position(|u| u == &safe_url) {
+            pos + 1
+        } else {
+            self.links.push(safe_url);
+            self.links.len()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -573,17 +648,14 @@ impl MarkdownBuilder {
                 }
                 Event::Start(Tag::TableCell) => {
                     table.current_cell.clear();
+                    table.active_link = None;
                     table.in_cell = true;
                 }
                 Event::End(TagEnd::TableCell) => {
                     if table.in_cell {
-                        let cleaned = table
-                            .current_cell
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        table.current_row.push(cleaned);
-                        table.current_cell.clear();
+                        table.active_link = None;
+                        let cell = table.current_cell.finish();
+                        table.current_row.push(cell);
                         table.in_cell = false;
                     }
                 }
@@ -593,14 +665,54 @@ impl MarkdownBuilder {
                         table.rows.push(row);
                     }
                 }
-                Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) | Event::Html(t) => {
+                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    if table.in_cell
+                        && table.active_link.is_none()
+                        && let Some(safe_url) = sanitize_telegram_url(&dest_url)
+                    {
+                        table.active_link = Some(TableActiveLink {
+                            raw_url: dest_url.into_string(),
+                            safe_url,
+                            label_start_byte: table.current_cell.out.len(),
+                        });
+                    }
+                }
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    if table.in_cell
+                        && let Some(link) = table.active_link.take()
+                    {
+                        let (label_empty, label_is_url) = {
+                            let label = table.current_cell.out[link.label_start_byte..].trim();
+                            let empty = label.is_empty();
+                            let is_url = !empty
+                                && (label == link.raw_url.trim()
+                                    || label.trim_end_matches('/')
+                                        == link.safe_url.trim_end_matches('/'));
+                            (empty, is_url)
+                        };
+                        if !label_is_url {
+                            let idx = table.intern_link(link.safe_url);
+                            if label_empty {
+                                table.current_cell.push_prose(&format!("[{idx}]"));
+                            } else {
+                                table.current_cell.push_prose(&format!(" [{idx}]"));
+                            }
+                        }
+                    }
+                }
+                Event::Code(c) | Event::InlineMath(c) | Event::DisplayMath(c) => {
                     if table.in_cell {
-                        table.current_cell.push_str(&t);
+                        table.current_cell.push_code(&c);
+                    }
+                }
+                Event::Text(t) | Event::InlineHtml(t) | Event::Html(t) => {
+                    if table.in_cell {
+                        table.current_cell.push_prose(&t);
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => {
                     if table.in_cell {
-                        table.current_cell.push(' ');
+                        table.current_cell.push_break();
                     }
                 }
                 Event::End(TagEnd::Table) => {
@@ -771,8 +883,10 @@ impl MarkdownBuilder {
                     alignments,
                     rows: Vec::new(),
                     current_row: Vec::new(),
-                    current_cell: String::new(),
+                    current_cell: TableCellBuilder::default(),
                     in_cell: false,
+                    active_link: None,
+                    links: Vec::new(),
                 });
             }
             Tag::FootnoteDefinition(_)
@@ -890,6 +1004,21 @@ impl MarkdownBuilder {
                 language: None,
             });
         }
+        for (idx, url) in table.links.into_iter().enumerate() {
+            self.push_char('\n');
+            self.push_str(&format!("[{}] ", idx + 1));
+            let link_start = self.utf16_len;
+            self.push_str(&url);
+            if self.utf16_len > link_start {
+                self.entities.push(TelegramMessageEntity {
+                    kind: TelegramEntityKind::TextLink,
+                    offset: link_start,
+                    length: self.utf16_len - link_start,
+                    url: Some(url),
+                    language: None,
+                });
+            }
+        }
         self.end_block_inside_context();
     }
 
@@ -953,6 +1082,7 @@ fn format_table_as_pre(rows: &[Vec<String>], alignments: &[Alignment]) -> String
             let align = alignments.get(col_idx).copied().unwrap_or(Alignment::None);
             let cell_w = UnicodeWidthStr::width(cell);
             let pad = width.saturating_sub(cell_w);
+            let is_last_col = col_idx + 1 == widths.len();
             match align {
                 Alignment::Right => {
                     for _ in 0..pad {
@@ -967,19 +1097,23 @@ fn format_table_as_pre(rows: &[Vec<String>], alignments: &[Alignment]) -> String
                         line.push(' ');
                     }
                     line.push_str(cell);
-                    for _ in 0..right {
-                        line.push(' ');
+                    if !is_last_col {
+                        for _ in 0..right {
+                            line.push(' ');
+                        }
                     }
                 }
                 Alignment::Left | Alignment::None => {
                     line.push_str(cell);
-                    for _ in 0..pad {
-                        line.push(' ');
+                    if !is_last_col {
+                        for _ in 0..pad {
+                            line.push(' ');
+                        }
                     }
                 }
             }
         }
-        lines.push(line.trim_end().to_owned());
+        lines.push(line);
 
         if row_idx == 0 {
             let sep = widths
@@ -1253,5 +1387,103 @@ fn main() {
         assert!(rendered.entities.is_empty());
         assert_eq!(render_markdown_to_telegram(""), FormattedText::default());
         assert_eq!(render_draft_to_telegram(""), FormattedText::default());
+    }
+
+    #[test]
+    fn preserves_inline_code_whitespace_and_links_inside_tables() {
+        let md = "\
+| 项 | 内容 |
+| --- | --- |
+| 命令 | 运行 `printf \"a  b\"`   与 `echo  ` |
+| 重复空白 | `  a   b  `   `c  d` |
+| 文档 | [Docs](https://example.com/documentation) |
+| 复用与代码链接 | [Docs](https://example.com/documentation) 和 [`printf \"x  y\"`](https://example.com/printf) |
+| 自显与非法链接 | [https://example.com/raw](https://example.com/raw) / [危险](javascript:alert(1)) / [](https://example.com/empty) |";
+
+        let rendered = render_markdown_to_telegram(md);
+        assert_entities_valid(&rendered);
+
+        // 1. 代码片段内连续空格与尾随空格原样保留，普通文字多余空白仍折叠为单空格
+        assert!(
+            rendered.text.contains("运行 printf \"a  b\" 与 echo  \n"),
+            "表格代码片段中的连续空格与尾随空格必须原样保留:\n{}",
+            rendered.text
+        );
+        // CommonMark 规则对首尾各含空格的 `  a   b  ` 剥除一对边界空格得到 " a   b "，
+        // 其内部 3 个空格、保留的首尾空格以及与 `c  d` 间折叠后的 1 个普通空格均应准确保留。
+        assert!(
+            rendered.text.contains("|  a   b  c  d\n"),
+            "表格中相邻代码片段的内部空白必须保留:\n{}",
+            rendered.text
+        );
+
+        // 2. 单元格内标注 [1]/[2]/[3]（重复 URL 复用同一编号，自显 URL 不重复编号，非法协议忽略）
+        assert!(rendered.text.contains("Docs [1]"));
+        assert!(rendered.text.contains("Docs [1] 和 printf \"x  y\" [2]"));
+        assert!(
+            rendered
+                .text
+                .contains("https://example.com/raw / 危险 / [3]")
+        );
+
+        // 3. 表格 pre 块下方输出去重后的引用行，并附带可点击 TextLink 实体（不与 pre 重叠）
+        assert!(rendered.text.ends_with(
+            "\n[1] https://example.com/documentation\n[2] https://example.com/printf\n[3] https://example.com/empty"
+        ));
+        let pres: Vec<_> = rendered
+            .entities
+            .iter()
+            .filter(|e| e.kind == TelegramEntityKind::Pre)
+            .collect();
+        assert_eq!(pres.len(), 1);
+        let links: Vec<(String, Option<String>)> = rendered
+            .entities
+            .iter()
+            .filter(|e| e.kind == TelegramEntityKind::TextLink)
+            .map(|e| {
+                (
+                    extract_utf16_slice(&rendered.text, e.offset, e.length),
+                    e.url.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "https://example.com/documentation".into(),
+                    Some("https://example.com/documentation".into())
+                ),
+                (
+                    "https://example.com/printf".into(),
+                    Some("https://example.com/printf".into())
+                ),
+                (
+                    "https://example.com/empty".into(),
+                    Some("https://example.com/empty".into())
+                ),
+            ]
+        );
+
+        // 4. 引用块内的带链接表格仍满足 Telegram 嵌套合法性
+        let quoted_table = "> | A |\n> | --- |\n> | [Docs](https://example.com/q) |";
+        let quoted = render_markdown_to_telegram(quoted_table);
+        assert_entities_valid(&quoted);
+        assert!(
+            quoted
+                .entities
+                .iter()
+                .any(|e| e.kind == TelegramEntityKind::Blockquote)
+        );
+        assert!(
+            quoted
+                .entities
+                .iter()
+                .any(|e| e.kind == TelegramEntityKind::Pre)
+        );
+        assert!(quoted.entities.iter().any(|e| {
+            e.kind == TelegramEntityKind::TextLink
+                && e.url.as_deref() == Some("https://example.com/q")
+        }));
     }
 }
