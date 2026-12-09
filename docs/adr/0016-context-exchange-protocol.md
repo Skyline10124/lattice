@@ -95,7 +95,7 @@ v2 相对 lancet-protocol v1 的变化：
 | `execute` | `tool` 与 `arguments` | `handle`（这次操作作用的句柄名）、`method` 与 `arguments`；`arguments` 只含普通值 |
 | `labels` | `execute` 带调用方的不透明记账标签，节点原样写入回执 | 删除。没有读取方；调用属于哪个会话、哪一轮，由 `call_id` 中的 `invocation_id` 在会话库中查到 |
 | 回执 | 带 `steps: [{tool, outcome}]` | 去掉 `steps`：一次 `execute` 就是一次操作 |
-| 调用方的等待 | 等满 `remaining_ms + settle_grace_ms` 加传输余量，仍无回复时对账；查得 `Pending` 时再等 `settle_grace_ms` 重查 | 每个在途调用一个结算期限，回复、重连与对账都在期限内完成（第 5 节） |
+| 调用方的等待 | 等满 `remaining_ms + settle_grace_ms` 加传输余量，仍无回复时对账；查得 `Pending` 时再等 `settle_grace_ms` 重查 | 每个在途调用一个结算期限 `T + settle_grace_ms`，回复、重连与对账都在期限内完成（第 5 节） |
 | `MAX_OUTPUT_LIMIT` | 8,372,092 字节 | 按 v2 成功回复的包装重新计算：帧上限减去回执摘要上限（16 KiB）与固定包装 |
 
 ```text
@@ -304,10 +304,9 @@ sequenceDiagram
 中断与对账：每个在途子调用只有一个结算期限，按网关的单调时钟计。节点承诺在预算耗尽、收到 `cancel` 或连接断开之后的 `settle_grace_ms` 内结算，所以期限从三者中最早发生的一个算起：
 
 ```text
-结算期限 = T + settle_grace_ms + 1 秒
-    T：本轮 deadline、取消标志触发与网关发现连接断开三者中最早的时刻
-    settle_grace_ms：该挂载在 hello_ok 中报告的值
-    1 秒：传输余量，覆盖请求与回复在套接字上的传递
+结算期限 = T + settle_grace_ms
+    T：本轮 deadline、网关发出 cancel 与网关发现连接断开三者中最早的时刻
+    settle_grace_ms：该挂载在 hello_ok 中报告的值；节点按自己最坏的结算耗时报告，余量含在其中
 ```
 
 | 情形 | 动作 |
@@ -350,7 +349,7 @@ receipt → Pending                               → 期限之前重查
 - 外部效果：有子调用记录的槽位以记录为准，effect 完整的子调用只发生了记录中的条目，其余子调用在已知条目之外可能还有（第 7 节）；没有子调用记录的槽位，Succeeded、Failed、Cancelled 与 Deadline 都是“可能已发生”。
 - `IndeterminateCause` 只剩 `NoResult` 与 `Reported`，删除 `Cancelled`。`Registered` 读作 NotExecuted、`Started` 读作 `Indeterminate(NoResult)` 的规则不变。
 - [执行中 Step 的停止原因](../architecture/session/steps.md#执行中-step-的停止原因)的第一步改为：按片段顺序找第一个停止批次的终态，Cancelled 得到 `Cancelled`，Deadline 得到 `Deadline`，`Indeterminate(Reported)` 得到 `InvocationIndeterminate { invocation_id }`。
-- 到达 deadline 或取消之后，等待在途子调用结算至多用 `settle_grace_ms` 加 1 秒（第 5 节的结算期限）。之后写入的 `Settled` 与槽位终态是必要收尾，不受 deadline 约束，耗时另计。
+- 到达 deadline 或取消之后，等待在途子调用结算至多用 `settle_grace_ms`（第 5 节的结算期限）。之后写入的 `Settled` 与槽位终态是必要收尾，不受 deadline 约束，耗时另计。
 
 执行器契约（修订 ADR 0009 第 2 节）：
 
@@ -571,7 +570,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 - 工作区映射到 CXP 节点的会话，模型请求带 `act`；其余会话与今天相同。
 - CXP 节点不可用、版本不符、路径重叠、技能索引超限，或开轮准备超过 10 秒时，提交在接受前被拒，诊断写明挂载与原因。
 - 被取消或超时的 `act` 写入 Cancelled 或 Deadline 终态，模型与 TUI 都能看到已发生的 effect；effect 不完整的子调用标明原因。
-- 到达 deadline 后，等待在途子调用结算至多再用 `settle_grace_ms` 加 1 秒，随后的必要写入另计。
+- 到达 deadline 后，等待在途子调用结算至多再用 `settle_grace_ms`，随后的必要写入另计。
 - 停机排空期间 `act` 照常运行：`lattice.service` 的 SIGTERM 只发给后台主进程。
 - IM 发起的轮次按 IM 工作区的映射使用 CXP 节点。
 
