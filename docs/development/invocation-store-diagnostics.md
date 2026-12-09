@@ -6,7 +6,7 @@ status: superseded
 
 ## 目的与边界
 
-本文仅用于追溯 R2 之前 Git InvocationStore 的诊断工具、测量参数和保留证据。[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md) 已用全局 redb 会话库取代独立调用账本；`lancet-audit` 与其 Rust qualification target 已删除，下面的完整采样流程不能在当前工作树运行。现行记录层与 E2E 验证见[测试工程](testing.md)和[操作指南](validation-guide.md)，redb 不做性能资格化。
+本文仅用于追溯 R2 之前 Git InvocationStore 的诊断工具、测量参数和保留证据。[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md) 已用全局 redb 会话库取代独立调用账本；`lancet-audit` 与其 Rust qualification target 已删除，下面的完整采样流程不能在当前工作树运行。现行记录层与 E2E 验证见[测试工程](testing.md)，redb 不做性能资格化。
 
 旧 qualification 在 [#139 裁决](https://github.com/Skyline10124/lattice/issues/139#issuecomment-5380769508)后为 diagnostic-only：该裁决批准 #139-A 的正确性、有界冷读、strict-reopen 与结构回归证据，解除 #139-B 阻塞，未改变当时的阈值、样本形状或 FinalizeBudget。旧 campaign 的 FAIL 仍为 FAIL。
 

@@ -20,8 +20,3 @@ status: active
 - 部署与日常运行要求 Linux 宿主具有可用的 systemd 用户服务（`systemctl --user`），后台统一由用户级 `lattice.service` 托管；`lattice daemon install` 写入服务单元并启用与启动 `lattice-daemon`。没有可用 systemd 用户服务的环境不在部署支持范围内。
 - 直接运行 `lattice-daemon --state-root <绝对路径>` 仅用于开发调试与隔离测试；测试 harness 自行管理场景后台的启停与回收，见[测试工程](../development/testing.md#超时与进程生命周期)。
 - 用户无登录会话时仍需保持后台运行的，由用户自行执行 `loginctl enable-linger`，产品不代为执行会话驻留变更。
-
-## 验证
-
-审查平台相关的文档或实现变更时，核对宿主支持范围与兼容路径是否符合上述边界。
-扩展宿主支持时，应核验对应架构决策与原生实现，不能用文档声明代替实现。

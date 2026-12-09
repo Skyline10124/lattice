@@ -65,12 +65,12 @@ status: active
 
 ## 保证
 
-| 保证 | 适用范围 | 成立条件 | 依据或验证 |
-| --- | --- | --- | --- |
-| 已知凭据重叠与占位符免疫 | 经 `Redactor` 处理的全部已知凭据 | 内置线性 Aho-Corasick 自动机按失败链维护最长后缀长度并用单调栈合并全部严格重叠区间（含跨起点交叉重叠），单遍输出且不重扫已生成的 `[REDACTED]` | `lattice-redact` 单元测试 |
-| 16 KiB 长重复凭据与长分段错误线性处理 | 含超长凭据、超长回调 URL 或数百 KiB 长分段错误正文的 `Redactor` | 稀疏有序边表按模式总字节数线性建树，第 7 条不透明串与请求标识标签豁免均采用单遍正向扫描与双指针区间判定，对输入长度保持 O(n) | `lattice-redact` 单元测试与 `lattice-llm` `oversized_paste` 测试 |
-| JSON 错误信封分类稳定与多次脱敏幂等 | provider HTTP/SSE 错误与跨层二次脱敏 | `transport::status_error` 先解析原始 JSON 信封完成分类再脱敏展示字段；全部形状规则不吞噬闭合 `"` 与合法 JSON 转义序列，并兼容已局部替换出的 `[REDACTED]` | `lattice-redact`、`lattice-llm::transport` 与 `lattice-llm::client` 单元测试 |
-| 截断不泄露半截秘密 | `redact_diagnostic`（配置 1024、IM 512、LLM/SIWC 256 字符上限） | 严格先脱敏、再单行折叠、最后按字符边界截断 | `lattice-redact`、`lattice-llm`、`lattice-im` 单元测试 |
+| 保证 | 适用范围 | 成立条件 |
+| --- | --- | --- |
+| 已知凭据重叠与占位符免疫 | 经 `Redactor` 处理的全部已知凭据 | 内置线性 Aho-Corasick 自动机按失败链维护最长后缀长度并用单调栈合并全部严格重叠区间（含跨起点交叉重叠），单遍输出且不重扫已生成的 `[REDACTED]` |
+| 16 KiB 长重复凭据与长分段错误线性处理 | 含超长凭据、超长回调 URL 或数百 KiB 长分段错误正文的 `Redactor` | 稀疏有序边表按模式总字节数线性建树，第 7 条不透明串与请求标识标签豁免均采用单遍正向扫描与双指针区间判定，对输入长度保持 O(n) |
+| JSON 错误信封分类稳定与多次脱敏幂等 | provider HTTP/SSE 错误与跨层二次脱敏 | `transport::status_error` 先解析原始 JSON 信封完成分类再脱敏展示字段；全部形状规则不吞噬闭合 `"` 与合法 JSON 转义序列，并兼容已局部替换出的 `[REDACTED]` |
+| 截断不泄露半截秘密 | `redact_diagnostic`（配置 1024、IM 512、LLM/SIWC 256 字符上限） | 严格先脱敏、再单行折叠、最后按字符边界截断 |
 
 ## 范围之外
 
@@ -79,12 +79,3 @@ status: active
 - **类型层防泄密与内存清零**：`Secret`、`ImToken`、`SensitiveLoginUrl` 的 `Zeroizing` 与屏蔽 `Debug`/`Display`，以及对话/会话结构体的 `redacted_debug!`，由各领域 crate 各自持有。
 - **正常对话正文与工具结果**：模型回复、用户输入与工具结果正文不做自动脱敏。
 - **黑盒测试失败证据脱敏**：[`lattice-system-harness`](../../crates/lattice-system-harness/src/artifacts.rs) 受零产品依赖门禁约束，保持独立实现，见[测试工程](../development/testing.md#脱敏与完整性)。
-
-## 验证
-
-| 检查项 | 命令 |
-| --- | --- |
-| 核心规则、重叠匹配、JSON 安全性、幂等性与截断边界 | `cargo test -p lattice-redact` |
-| 叶子 crate 零内部依赖与 `lattice-im` 白名单门禁 | `cargo xtask crate-boundary` |
-| 消费方集成与回归 | `cargo test -p lattice-llm`、`cargo test -p lattice-server`、`umask 0022 && TMPDIR=/tmp cargo test -p lattice-im` |
-| 黑盒密钥与配置脱敏回归 | `TMPDIR=/tmp cargo test -p lattice-system-harness --test direct_secrets --test fast_config_cli --test fast_im_cli` |

@@ -29,5 +29,4 @@
 | --- | --- |
 | 任何改动 | `cargo test -p net-guard` |
 | 修改 `Cargo.toml` 依赖 | `cargo tree -p net-guard --depth 1`（核对仅含 `url`） |
-| 修改 IP 分类或域名后缀规则 | 在 `cargo test -p net-guard` 中覆盖网段起止与相邻前缀边界用例 |
 | 修改公开签名或判定行为 | `cargo test -p lattice-llm` |

@@ -18,7 +18,6 @@
 | `src/commands/secret_input.rs` | `auth` 与 `im auth` 共用的无回显终端与标准输入单行秘密读取、16 KiB 上限、控制字符校验及信号下终端模式恢复 |
 | `src/commands/auth.rs`、`src/commands/auth/` | `auth` 子命令、复用 `secret_input` 读取密钥、直接展示后台生成的 `ProviderAuthStatus.diagnostic`、SIWC 登录浏览器与粘贴交互（`login.rs`）及可唤醒输入线程（`login/input.rs`） |
 | `src/commands/models.rs` | `models` 候选列表渲染、配置问题 stderr 提示与 `models refresh` |
-| `tests/build_info.rs` | 独立集成测试目标，引入共用 `crates/build_info.rs` 运行构建期版本与身份推导测试；推导测试会启动 `git` 子进程，故与 `lattice` 二进制单测隔离进程 |
 
 ## 先读
 
@@ -30,7 +29,7 @@
 | `im` 子命令组与组件状态展示 | [IM 网关](../../docs/architecture/im.md) |
 | `auth` 与 `models` 子命令 | [凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md#凭据命令)、[模型引用与元数据](../../docs/architecture/llm/models.md#模型候选)、[provider 配置](../../docs/architecture/llm/providers.md#endpoint-的来源) |
 | `tui` 分派 | [TUI 交互与视觉](../../docs/architecture/tui/README.md#组件接线) |
-| 场景运行与验收步骤 | [测试工程](../../docs/development/testing.md)、[验证指南](../../docs/development/validation-guide.md) |
+| 场景运行与验收步骤 | [测试工程](../../docs/development/testing.md) |
 
 ## 约束
 
@@ -55,8 +54,7 @@
 | 改动 | 运行 |
 | --- | --- |
 | 任何改动 | `cargo test -p lattice-cli` |
-| 修改子命令、参数冲突或公开帮助面 | `cargo test -p lattice-cli`（常规标志类型由 `clap` 结构保证，单测锁定参数冲突与脱敏），构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_cli_help` |
-| 修改 `daemon` 子命令组、`daemon install` 或 `im` 子命令组 | `cargo test -p lattice-cli`，构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_cli_help --test fast_daemon_install --test fast_im_cli`（使用假 `systemctl` 与临时 `XDG_CONFIG_HOME`，不触碰宿主真实 `systemctl`） |
-| 修改流前拒绝、正文读取或退出码映射 | 在 `cargo test -p lattice-cli` 中同时核对 `pre-stream` 错误分类、正文读取失败与 `TurnOutcome` 的精确 `0`/`1`/`2` 退出码 |
+| 修改子命令、参数冲突或公开帮助面 | `cargo test -p lattice-cli`，构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_cli_help` |
+| 修改 `daemon` 子命令组、`daemon install` 或 `im` 子命令组 | `cargo test -p lattice-cli`，构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_cli_help --test fast_daemon_install --test fast_im_cli` |
 | 修改环境与配置来源隔离 | 构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_env_boundary` |
 | 修改 Turn 流式渲染或交互流程 | `cargo test -p lattice-local`、`cargo test -p lattice-server`，并按影响运行对应的 `lattice-system-harness` 场景 |

@@ -35,6 +35,6 @@
 | 改动 | 运行 |
 | --- | --- |
 | 任何改动 | `env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-ipc` 与 `cargo clippy -p lattice-ipc --all-targets -- -D warnings` |
-| 修改线上类型、字段属性或协议分帧 | `env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-ipc wire_shape`（补齐 `src/wire_shape/fixtures/` 对应片段；故意变更线上格式时须先递增 `PROTOCOL_VERSION`，再以 `LATTICE_UPDATE_WIRE_SHAPE=1` 更新快照） |
+| 修改线上类型、字段属性或协议分帧 | `env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-ipc wire_shape` |
 | 修改 `Cargo.toml` 依赖或 `test-utils` feature | `cargo xtask crate-boundary` 与 `cargo xtask harness-boundary` |
 | 修改被后台或前端消费的类型与方法 | `cargo test -p lattice-local`、`cargo test -p lattice-server`、`cargo test -p lattice-cli -p lattice-tui` |

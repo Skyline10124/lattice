@@ -16,8 +16,6 @@
 | `src/store/read.rs`、`src/store/local.rs` | 两条独立读路径：面向人类与审计的原始历史/列表投影（`log`、`usage`（按 `start_node` 标识轮次）、`view`、`history`（返回扁平 `ConversationEntry` 与显式 `has_more` 边界）、`entry`、`turn_detail`、`attempt_is_sent`，其中 `log`/`usage` 采用扁平轻量结构零缓冲跳过对话与配置正文，`log` 以 `StepFinishReply` 提取结束步语义标志并共用结局推导）与面向模型请求的归约上下文读路径（`effective_context`、`effective_context_with_pending`、`inspect_context`），以及 `with_blob` 读时核验版本头/魔数/长度/SHA-256/元数据并借用图片字节（含 `test-utils` 下的 `blob_count`）与按会话或 Turn 范围加载记录 |
 | `src/store/settings.rs`、`src/store/config.rs`、`src/store/hex_digest.rs` | 会话设置（`SessionSettings`、`SettingsVersion`、`EffectiveProfile`）、系统提示与工具目录（`tool_identity`）的内容摘要配置表及十六进制摘要编码 |
 | `src/store/upgrade.rs`、`src/store/migrations.rs` | 格式升级：只读元信息的格式查询 `query_store_format`（目录中已有同名副本时返回 `BackupExists`）、转换登记表 `REGISTRY`（保留起点 `MIN_UPGRADE_VERSION` 为 `11`；`11 → 12` 为历史已完成尝试补入 `"finish_reason": null`，`12 → 13` 流式扫描旧 `blobs` 重建 `blob_meta`）与升级 `upgrade_store`（写副本前拒绝同名文件，统一使用 `32 MiB` 页缓存，在单个写事务中转换并做整库严格校验，区分提交前失败、提交成功与提交返回错误，成功后清理其他版本的副本） |
-| `src/store/tests.rs`、`src/store/tests/`、`tests/open_rss_measurement.rs` | 会话库单元测试入口与共享夹具（子模块按编码、事务、读取投影等行为组织），以及 `#[ignore]` 的 240 MiB / 960 MiB 独立子进程打开常驻内存测量测试 |
-| `tests/fixtures/store-format/` | 每个格式版本一份 redb 夹具与按当前版本表达的预期结果，由 `src/store/tests/upgrade_gate.rs` 的 `store_format_upgrade_gate` 检查；忽略的 `generate_current_version_fixture` 在递增格式版本时手动运行，为新版本生成夹具，不覆盖已有文件 |
 
 ## 先读
 
@@ -35,7 +33,7 @@
 - `SessionStore` 封装全部 redb 表与 `Durability::Immediate` 写事务，对外只提供窄领域接口；测试辅助限定在 `#[cfg(test)]` 或 `test-utils` feature 下供下游 `dev-dependencies` 启用，确保生产路径全部经领域事务读写，见[会话库](../../docs/architecture/storage.md#会话库)。
 - `Session` 在创建时永久绑定调用方传入的规范项目路径 `ProjectPath`，见[会话库与项目绑定](../../docs/architecture/session/concurrency.md#会话库与项目绑定)。
 - `open` 执行全库严格核验：旧格式库（含格式版本 `12` 及更早版本）与任何损坏的会话、类型、值版本、规范 JSON、`blob_meta` 图片元数据、`blobs` 与 `blob_meta` 条目数不符、节点图片引用、非法 `ContextOp`、独立触发 `Step 0` 的空父链有效上下文或绑定摘要均整库拒绝（打开时不读取 `blobs` 数据页，图片原始字节的版本头、魔数、长度与 SHA-256 改在 `with_blob` 读时核验，且全部 redb 句柄使用 `32 MiB` 页缓存上限）；派生索引（`turn_index`、`invocation_index`、`blob_meta`）随权威记录在同一写事务更新，见[身份、版本与打开](../../docs/architecture/storage.md#身份版本与打开)与[事务与一致性](../../docs/architecture/session/concurrency.md#事务与一致性)。
-- 打开不转换格式，升级只经 `upgrade_store` 进行；递增 `codec::VERSION` 时，须在 `REGISTRY` 登记转换或经维护者批准的硬切，并运行 `generate_current_version_fixture` 为新版本生成夹具；登记表中有转换时，`lattice-system-harness` 的 `fast_daemon_install` 还要覆盖用真实二进制完成升级的场景，见[格式升级](../../docs/architecture/storage.md#格式升级)。
+- 打开不转换格式，升级只经 `upgrade_store` 进行；递增 `codec::VERSION` 时，须在 `REGISTRY` 登记转换或经维护者批准的硬切，见[格式升级](../../docs/architecture/storage.md#格式升级)。
 - 已使用会话的树只追加节点，每次推进以单个写事务改写末端未关闭的 Step，结论只由节点已保存的 `progress` 推导；`blobs` 与 `blob_meta` 为只追加图片表，`delete_draft` 与 `rewind` 不回收其条目；过期草稿会话由 `delete_draft` 在单写事务中复核资格并整体删除；查询保持纯只读，退回只移动会话当前节点指针，见[预留、progress 与结论](../../docs/architecture/session/README.md#预留progress-与结论)、[表、读取范围与 rewind](../../docs/architecture/session/README.md#表读取范围与-rewind)与[会话状态与草稿清理](../../docs/architecture/session/concurrency.md#会话状态与草稿清理)。
 - 写事务内只做内存编码与提交，同步接口由异步调用方放入 blocking 线程执行；锁范围与提交失败后的停写重开见[事务与一致性](../../docs/architecture/session/concurrency.md#事务与一致性)与[锁与并发语义](../../docs/architecture/storage.md#锁与并发语义)。
 - 调用槽位绑定（`InvocationBinding`、`BindingIdentity`）由本 crate 的 `store` 模块定义并维护，`tool_identity` 为不透明字符串；持久身份、规范 JSON 与参数摘要经 `lattice-conversation` 取得（[ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md#5-身份与规范-json-归-lattice-conversation)）。
@@ -49,5 +47,5 @@
 | 任何改动 | `cargo test -p lattice-session` |
 | 修改依赖或 `test-utils` 特性边界 | `cargo xtask harness-boundary` |
 | 修改记录编码、会话树、事务或读取投影 | `cargo test -p lattice-server`、`cargo test -p lattice-cli`，并用当前构建的 `lattice` 二进制运行 `cargo test -p lattice-system-harness --test direct_tree_session` |
-| 修改提交阶段或崩溃后结论推导 | 构建带 `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 的 `lattice` 二进制并运行 `cargo test -p lattice-system-harness --features fake-tools,crash-barriers --test direct_crash_barriers` 验证真实提交窗口 |
+| 修改提交阶段或崩溃后结论推导 | 构建带 `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 的 `lattice-daemon` 后运行 `cargo test -p lattice-system-harness --features fake-tools,crash-barriers --test direct_crash_barriers` |
 | 修改格式查询、升级、转换登记或夹具 | `cargo test -p lattice-session`、`cargo test -p lattice-server`、`cargo test -p lattice-cli`，构建 `lattice` 与 `lattice-daemon` 后运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_daemon_install` |

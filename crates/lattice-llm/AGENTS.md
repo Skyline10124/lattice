@@ -43,7 +43,6 @@
 
 | 改动 | 运行 |
 | --- | --- |
-| 任何改动 | `cargo test -p lattice-llm`（含对照 `tests/fixtures/projection/` 正式 wire 夹具的消息投影测试） |
-| 修改 `Availability::diagnostic` 或可用性变体 | 运行 `cargo test -p lattice-server -p lattice-cli`，并在变更线上结构时同步更新 `lattice-ipc` 快照 |
-| 新增或修改协议适配器、`features` | 在 `cargo test -p lattice-llm` 中覆盖流解析、ToolCall、用量、错误映射及该 feature 各取值的请求体，再运行 `cargo test -p lattice-agent` 与 `cargo test -p lattice-server` |
-| 修改 URL、DNS、重定向或地址固定 | 在 `cargo test -p lattice-llm` 中覆盖私网与保留地址、`localhost`、DNS rebinding 域名、重定向拒绝与连接地址固定 |
+| 任何改动 | `cargo test -p lattice-llm` |
+| 修改 `Availability::diagnostic` 或可用性变体 | `cargo test -p lattice-server -p lattice-cli`、`env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-ipc wire_shape` |
+| 新增或修改协议适配器、`features` | `cargo test -p lattice-llm`、`cargo test -p lattice-agent`、`cargo test -p lattice-server` |
