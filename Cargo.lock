@@ -2309,7 +2309,10 @@ name = "lattice-im"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
+ "h2",
+ "http",
  "lattice-ipc",
  "lattice-local",
  "lattice-redact",

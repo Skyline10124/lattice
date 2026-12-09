@@ -9,6 +9,8 @@ description = "LATTICE 本地后台内置 IM 网关（Telegram 私聊文本与�
 [dependencies]
 async-trait = { workspace = true }
 chrono = { workspace = true }
+# reqwest 已经依赖它：自有协议层重发策略要识别 h2 未处理错误以便记录 WARN 日志。
+h2 = "0.4"
 lattice-ipc = { workspace = true }
 lattice-redact = { workspace = true }
 lattice-server = { workspace = true }
@@ -29,6 +31,8 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
+http = "1"
 lattice-local = { workspace = true }
 lattice-server = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }

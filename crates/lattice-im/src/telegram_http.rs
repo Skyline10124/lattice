@@ -115,6 +115,7 @@ impl TelegramHttpClient {
                     reqwest::Client::builder()
                         .no_proxy()
                         .redirect(reqwest::redirect::Policy::none())
+                        .retry(protocol_nack_retry(TELEGRAM_API_HOST))
                         .tls_certs_only(roots)
                         .connect_timeout(CONNECT_TIMEOUT)
                         .resolve_to_addrs(TELEGRAM_API_HOST, &pinned)
@@ -158,6 +159,42 @@ impl TelegramHttpClient {
             diagnostic: self.redactor.redact_reqwest_error(error),
         }
     }
+}
+
+/// 与 `reqwest` 默认策略一致：仅重发服务端明确未处理的请求（HTTP/2 `GOAWAY(NO_ERROR)`、
+/// `REFUSED_STREAM`，RFC 9113 §8.7），最多 2 次。显式替换默认策略以便每次协议层重发留
+/// `WARN` 日志；日志仅记录原因，不输出包含机器人凭据的请求路径。
+fn protocol_nack_retry(host: &'static str) -> reqwest::retry::Builder {
+    reqwest::retry::for_host(host)
+        .no_budget()
+        .max_retries_per_request(2)
+        .classify_fn(
+            |req_rep| match req_rep.error().and_then(unprocessed_by_server) {
+                Some(reason) => {
+                    tracing::warn!(reason, "Telegram 服务端未处理请求，协议层自动重发");
+                    req_rep.retryable()
+                }
+                None => req_rep.success(),
+            },
+        )
+}
+
+fn unprocessed_by_server(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if let Some(h2) = error.downcast_ref::<h2::Error>() {
+            if !h2.is_remote() {
+                return None;
+            }
+            return match h2.reason() {
+                Some(h2::Reason::NO_ERROR) if h2.is_go_away() => Some("GOAWAY(NO_ERROR)"),
+                Some(h2::Reason::REFUSED_STREAM) if h2.is_reset() => Some("REFUSED_STREAM"),
+                _ => None,
+            };
+        }
+        source = error.source();
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -397,14 +434,14 @@ impl TelegramHttpClient {
         )
     }
 
-    async fn post_json_with_base<B: Serialize + Sync>(
+    async fn send_post_json_response<B: Serialize + Sync>(
         &self,
         client: &reqwest::Client,
         base_url: &str,
         method: &str,
         timeout: Duration,
         body: &B,
-    ) -> Result<(Option<String>, Vec<u8>), TelegramApiError> {
+    ) -> Result<reqwest::Response, TelegramApiError> {
         let url = build_bot_method_url(base_url, self.token.as_str(), method)?;
         let response = match client.post(url).timeout(timeout).json(body).send().await {
             Ok(resp) => resp,
@@ -414,6 +451,21 @@ impl TelegramHttpClient {
         if !response.status().is_success() {
             return Err(self.classify_error_response(response).await);
         }
+
+        Ok(response)
+    }
+
+    async fn post_json_with_base<B: Serialize + Sync>(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        method: &str,
+        timeout: Duration,
+        body: &B,
+    ) -> Result<(Option<String>, Vec<u8>), TelegramApiError> {
+        let response = self
+            .send_post_json_response(client, base_url, method, timeout, body)
+            .await?;
 
         let retry_after = response
             .headers()
@@ -439,20 +491,13 @@ impl TelegramHttpClient {
         Ok(payload_bytes)
     }
 
-    async fn post_unit_action_with_base<B: Serialize + Sync>(
+    fn check_unit_action_envelope(
         &self,
-        client: &reqwest::Client,
-        base_url: &str,
         method: &str,
-        body: &B,
+        retry_after: Option<&str>,
+        payload_bytes: &[u8],
+        envelope: &RawActionEnvelope,
     ) -> Result<(), TelegramApiError> {
-        let (retry_after, payload_bytes) = self
-            .post_json_with_base(client, base_url, method, ACTION_TIMEOUT, body)
-            .await?;
-        let envelope: RawActionEnvelope =
-            serde_json::from_slice(&payload_bytes).map_err(|_| TelegramApiError::Retryable {
-                diagnostic: format!("解析 Telegram {method} 响应 JSON 失败"),
-            })?;
         if !envelope.ok {
             if let Some(code) = envelope
                 .error_code
@@ -461,8 +506,8 @@ impl TelegramHttpClient {
             {
                 return Err(classify_http_failure(
                     code,
-                    retry_after.as_deref(),
-                    &payload_bytes,
+                    retry_after,
+                    payload_bytes,
                     &self.redactor,
                 ));
             }
@@ -477,6 +522,23 @@ impl TelegramHttpClient {
             });
         }
         Ok(())
+    }
+
+    async fn post_unit_action_with_base<B: Serialize + Sync>(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<(), TelegramApiError> {
+        let (retry_after, payload_bytes) = self
+            .post_json_with_base(client, base_url, method, ACTION_TIMEOUT, body)
+            .await?;
+        let envelope: RawActionEnvelope =
+            serde_json::from_slice(&payload_bytes).map_err(|_| TelegramApiError::Retryable {
+                diagnostic: format!("解析 Telegram {method} 响应 JSON 失败"),
+            })?;
+        self.check_unit_action_envelope(method, retry_after.as_deref(), &payload_bytes, &envelope)
     }
 
     async fn set_my_commands_with_base(
@@ -524,8 +586,46 @@ impl TelegramHttpClient {
             text,
             entities,
         };
-        self.post_unit_action_with_base(client, base_url, "sendMessage", &body)
-            .await
+        let response = self
+            .send_post_json_response(client, base_url, "sendMessage", ACTION_TIMEOUT, &body)
+            .await?;
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        // `sendMessage` 无客户端幂等键：收到 HTTP 2xx 响应头后再读正文中断或 JSON 截断，
+        // 服务端通常已完成投递；仅失效缓存客户端并记录脱敏告警，不再重发以免双发。
+        let payload_bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.invalidate_client().await;
+                let diagnostic = self.redactor.redact_reqwest_error(err);
+                tracing::warn!(
+                    chat = %chat,
+                    diagnostic = %diagnostic,
+                    "Telegram sendMessage 已收到 2xx 响应头但读取响应体中断，视为已送达不再重发"
+                );
+                return Ok(());
+            }
+        };
+        let envelope: RawActionEnvelope = match serde_json::from_slice(&payload_bytes) {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                self.invalidate_client().await;
+                tracing::warn!(
+                    chat = %chat,
+                    "Telegram sendMessage 已收到 2xx 响应头但响应体 JSON 不完整，视为已送达不再重发"
+                );
+                return Ok(());
+            }
+        };
+        self.check_unit_action_envelope(
+            "sendMessage",
+            retry_after.as_deref(),
+            &payload_bytes,
+            &envelope,
+        )
     }
 
     async fn send_message_draft_with_base(
@@ -2171,6 +2271,352 @@ mod tests {
                 })
             );
             assert!(parsed.get("parse_mode").is_none());
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestLogBuffer(std::sync::Arc<StdMutex<String>>);
+
+    struct TestLogWriter(std::sync::Arc<StdMutex<String>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogBuffer {
+        type Writer = TestLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TestLogBuffer {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(self.clone())
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn take(&self) -> String {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_treats_2xx_truncated_body_as_delivered_and_preserves_error_classification()
+     {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        const SECRET_TOKEN: &str = "444555:ULTRA_SECRET_SEND_TOKEN";
+        let token = ImToken::parse(SECRET_TOKEN).unwrap();
+        let redactor = ImRedactor::new([token.clone()]);
+        let tg_client = TelegramHttpClient::new(token, Vec::new(), redactor);
+        let raw_http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let chat = ChatKey::from_platform_id("tg", "42");
+        let logs = TestLogBuffer::default();
+        let _guard = logs.install();
+
+        // 1. 200 OK 且响应体读取中途断开：视为已送达（不再重发），重置缓存客户端并记录脱敏 WARN
+        {
+            *tg_client.client.lock().await = Some(raw_http.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (req_line, req_body) = read_raw_http_head_and_body(&mut sock).await;
+                let partial = format!(r#"{{"ok":true,"result":{{"text":"{SECRET_TOKEN}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}",
+                    partial.len() + 200
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                (req_line, req_body)
+            });
+
+            tg_client
+                .send_message_with_base(&raw_http, &base, &chat, "晚安", &[])
+                .await
+                .expect("sendMessage 收到 200 响应头后读体中断应视为已送达不再重发");
+            let (req_line, req_body) = srv.await.unwrap();
+            assert_eq!(
+                req_line,
+                format!("POST /bot{SECRET_TOKEN}/sendMessage HTTP/1.1")
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&req_body).unwrap();
+            assert_eq!(parsed, serde_json::json!({"chat_id": 42, "text": "晚安"}));
+            assert!(
+                tg_client.client.lock().await.is_none(),
+                "200 读体中断后应失效缓存客户端以重建连接"
+            );
+            let log_text = logs.take();
+            assert!(
+                log_text.contains("读取响应体中断"),
+                "200 读体中断应记录 WARN 日志，实际：{log_text}"
+            );
+            assert!(
+                !log_text.contains(SECRET_TOKEN) && !log_text.contains("/sendMessage"),
+                "200 读体中断日志不得泄露凭据或请求路径：{log_text}"
+            );
+        }
+
+        // 2. 200 OK 但响应体 JSON 被截断/非法：同样视为已送达并记录脱敏 WARN，不重发
+        {
+            *tg_client.client.lock().await = Some(raw_http.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_raw_http_head_and_body(&mut sock).await;
+                let partial = format!(r#"{{"ok":true,"result":{{"text":"{SECRET_TOKEN}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}",
+                    partial.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+
+            tg_client
+                .send_message_with_base(&raw_http, &base, &chat, "晚安", &[])
+                .await
+                .expect("sendMessage 收到 200 响应头但 JSON 不完整应视为已送达不再重发");
+            srv.await.unwrap();
+            assert!(
+                tg_client.client.lock().await.is_none(),
+                "200 JSON 不完整后应失效缓存客户端"
+            );
+            let log_text = logs.take();
+            assert!(
+                log_text.contains("JSON 不完整"),
+                "200 JSON 不完整应记录 WARN 日志，实际：{log_text}"
+            );
+            assert!(
+                !log_text.contains(SECRET_TOKEN),
+                "200 JSON 不完整日志不得泄露凭据：{log_text}"
+            );
+        }
+
+        // 3. 200 OK 且明确返回 ok=false，或非 2xx 错误：仍按原规则分类且零凭据泄露
+        for (label, raw_resp) in [
+            ("ok_false_400", {
+                let body = format!(
+                    r#"{{"ok":false,"error_code":400,"description":"Bad Request {SECRET_TOKEN}"}}"#
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("ok_false_no_code", {
+                let body = format!(r#"{{"ok":false,"description":"transient {SECRET_TOKEN}"}}"#);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("http_503", {
+                let body = format!("upstream unavailable {SECRET_TOKEN}");
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_raw_http_head_and_body(&mut sock).await;
+                sock.write_all(raw_resp.as_bytes()).await.unwrap();
+            });
+
+            let err = tg_client
+                .send_message_with_base(&raw_http, &base, &chat, "晚安", &[])
+                .await
+                .expect_err("明确错误响应不得误判为已送达");
+            srv.await.unwrap();
+            assert!(
+                !err.diagnostic().contains(SECRET_TOKEN),
+                "场景 {label} 错误诊断不得泄露凭据: {}",
+                err.diagnostic()
+            );
+            match label {
+                "ok_false_400" => assert!(matches!(
+                    err,
+                    TelegramApiError::Rejected { status: 400, .. }
+                )),
+                "ok_false_no_code" | "http_503" => {
+                    assert!(matches!(err, TelegramApiError::Retryable { .. }))
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // 4. 幂等接口 setMyCommands 遇 200 读体中断仍保持严格重试（不放宽非 sendMessage 路径）
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_raw_http_head_and_body(&mut sock).await;
+                let partial = r#"{"ok":true"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}",
+                    partial.len() + 200
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            });
+
+            let err = tg_client
+                .set_my_commands_with_base(
+                    &raw_http,
+                    &base,
+                    &crate::telegram::visible_bot_commands(),
+                    TelegramBotCommandScope::AllPrivateChats,
+                )
+                .await
+                .expect_err("setMyCommands 200 读体中断应仍返回 Retryable");
+            srv.await.unwrap();
+            assert!(matches!(err, TelegramApiError::Retryable { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_nack_retry_logs_refused_stream_and_does_not_retry_internal_error() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+
+        const SECRET_TOKEN: &str = "999000:ULTRA_SECRET_H2_TOKEN";
+        let token = ImToken::parse(SECRET_TOKEN).unwrap();
+        let redactor = ImRedactor::new([token.clone()]);
+        let tg_client = TelegramHttpClient::new(token, Vec::new(), redactor);
+        let chat = ChatKey::from_platform_id("tg", "7");
+        let logs = TestLogBuffer::default();
+        let _guard = logs.install();
+
+        // 1. 服务端首条流返回 REFUSED_STREAM（明确未处理）：协议层自动重发成功并留脱敏 WARN 日志
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let seen = Arc::new(AtomicUsize::new(0));
+            let seen_srv = Arc::clone(&seen);
+            let srv = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut conn = h2::server::handshake(sock).await.unwrap();
+                while let Some(stream) = conn.accept().await {
+                    let (_req, mut respond) = stream.unwrap();
+                    let n = seen_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                    } else {
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(bytes::Bytes::from_static(br#"{"ok":true}"#), true)
+                            .unwrap();
+                    }
+                }
+            });
+
+            let h2_http = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .http2_prior_knowledge()
+                .retry(protocol_nack_retry("127.0.0.1"))
+                .build()
+                .unwrap();
+
+            tg_client
+                .send_message_with_base(&h2_http, &base, &chat, "重试测试", &[])
+                .await
+                .expect("REFUSED_STREAM 应由协议层重发并成功");
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                2,
+                "REFUSED_STREAM 应触发 1 次协议层重发（共 2 次流）"
+            );
+            let log_text = logs.take();
+            assert!(
+                log_text.contains("REFUSED_STREAM") && log_text.contains("协议层自动重发"),
+                "协议层重发应记录包含 REFUSED_STREAM 的 WARN 日志，实际：{log_text}"
+            );
+            assert!(
+                !log_text.contains(SECRET_TOKEN) && !log_text.contains("/sendMessage"),
+                "协议层重发日志不得泄露凭据或请求路径：{log_text}"
+            );
+            drop(h2_http);
+            let _ = srv.await;
+        }
+
+        // 2. 服务端返回 INTERNAL_ERROR（无法确认未处理）：协议层绝不静默重发
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let seen = Arc::new(AtomicUsize::new(0));
+            let seen_srv = Arc::clone(&seen);
+            let srv = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut conn = h2::server::handshake(sock).await.unwrap();
+                while let Some(stream) = conn.accept().await {
+                    let (_req, mut respond) = stream.unwrap();
+                    seen_srv.fetch_add(1, Ordering::SeqCst);
+                    respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                }
+            });
+
+            let h2_http = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .http2_prior_knowledge()
+                .retry(protocol_nack_retry("127.0.0.1"))
+                .build()
+                .unwrap();
+
+            let err = tg_client
+                .send_message_with_base(&h2_http, &base, &chat, "不重发测试", &[])
+                .await
+                .expect_err("INTERNAL_ERROR 不应由协议层静默重发成功");
+            assert!(matches!(err, TelegramApiError::Retryable { .. }));
+            assert!(
+                !err.diagnostic().contains(SECRET_TOKEN),
+                "INTERNAL_ERROR 诊断不得泄露凭据：{}",
+                err.diagnostic()
+            );
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "INTERNAL_ERROR 不得触发协议层静默重发"
+            );
+            let log_text = logs.take();
+            assert!(
+                !log_text.contains("协议层自动重发"),
+                "INTERNAL_ERROR 不应记录协议层重发日志，实际：{log_text}"
+            );
+            drop(h2_http);
+            let _ = srv.await;
         }
     }
 }
