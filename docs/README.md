@@ -6,6 +6,7 @@
 
 - [项目介绍与快速开始](../README.md)：安装、配置与运行。
 - [Agent 工作指引](../AGENTS.md)：阅读顺序、推进任务与汇报方式。
+- [使用说明](usage.md)：按任务列出的常用命令。
 
 ## 治理
 
@@ -29,9 +30,7 @@
 
 - [协作编码工作流](development/workflow.md)：ADR 定案后 Supervisor、Leader 与 Worker 的角色分工、流转、把关标准与上下文隔离。
 - [工程规范](development/engineering.md)：设计中的归属、代码可读性、测试判定、TDD 与验证范围。
-- [测试工程](development/testing.md)：测试的原则：测试层、harness 的原则、场景的共同规则、失败证据与发布门禁。
-- [验证操作指南](development/validation-guide.md)：动手验证的原则：产物、环境与后台、结果判读、证据与门禁。
-- [场景卡片](development/scenarios/README.md)：每个自动场景与手动操作一张卡片，写明目标、前提与断言或命令与结果。
+- [测试工程](development/testing.md)：测试层、harness 的原则、场景的共同规则、构建与运行、失败证据与发布门禁。
 
 ## 参考资料
 
@@ -56,6 +55,5 @@
 - [ADR 0013](adr/0013-user-image-input.md)：用户图片输入覆盖对话原语（`png`/`jpeg`/`webp`/`gif` 文件头魔数识别、保序 `MessageSemantic::Image` 与单轮上限）、会话库内容寻址 `blobs` 表、`PlannedTurnRequest` 读取前精确帧计长、模型 `input` 输入模态与五种协议同源流式编码、`32 MiB` 本地请求体预算与远端 `HTTP 413` 分离，以及 CLI `--image`、TUI 内联图片与 `/tmp` 私有暂存、Telegram 私聊单图与 `media_group_id` 相册合并输入；TUI 前端排队图片规则由 ADR 0014 移除，打开时全扫 `blobs` 核验由 #441 改为派生表 `blob_meta`（v13）、读时核验字节与 `32 MiB` redb 页缓存上限。
 - [ADR 0014](adr/0014-model-context-domain.md)：引入纯同步零 I/O 领域 crate `lattice-context` 与 `NodeId` 上移，在同一会话树上分离人类 Transcript 与模型上下文双读路径；定义开放来源标识 `Channel`、通用输入 `ContextInput` 与强类型批量编辑 `ContextOp`/`ContextEdit`，拆解 `Node::UserMessage` 为独立 `Node::Input` 与 `Step 0` 的 `TurnStartMeta` 以解耦上下文投喂与 Turn 触发，新增 `expected_position` 乐观位置基线，并前置移除 TUI 前端消息排队功能。
 - [ADR 0015](adr/0015-retain-sessions-across-store-format-upgrades.md)：会话库从格式版本 `11` 起升级时保留旧会话：每次升版登记规范 JSON 层的转换，硬切须维护者批准并显式登记；转换前留副本且只保留最近一份，提交结果不确定时停写、重开后核对；打开仍不迁移，由 `lattice daemon restart` 与 `install` 经用户确认后触发；门禁按转换链核对全部历史夹具的保留语义。
-- [InvocationStore 历史诊断指南](development/invocation-store-diagnostics.md)：仅解释旧 Git ledger 的测量工具、参数与保留证据，不用于 redb 资格化或当前产品验收。
 
 ADR 与合同的分工见[文档写作](governance/writing.md#文档放在哪里)。

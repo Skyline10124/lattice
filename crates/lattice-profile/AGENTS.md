@@ -34,6 +34,5 @@
 
 | 改动 | 运行 |
 | --- | --- |
-| 任何改动 | `cargo test -p lattice-profile`（未知字段拒绝由 `deny_unknown_fields` 结构保证，测试锁定领域字段校验、禁止顶层节诊断、发现顺序及默认模板往返） |
-| 修改全局权限或系统提示路径解析 | 在 `cargo test -p lattice-profile` 中覆盖路径缺失、父级符号链接放行、末段符号链接拒绝与 `0o022` 写权限拒绝 |
+| 任何改动 | `cargo test -p lattice-profile` |
 | 修改公开 profile 类型或错误诊断 | `cargo test -p lattice-server` |

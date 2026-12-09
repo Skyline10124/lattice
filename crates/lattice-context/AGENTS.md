@@ -28,7 +28,6 @@
 - `resolve()` 与 `validate_op()` 共用同一套归约与应用规则，并坚守纯函数确定性、协议成对铁律、回放签名铁律与同路径引用铁律；`ReplaceToolResult` 仅替换工具结果载荷并保留原工具结局与 `assistant` 消息的同源回放状态（仅允许替换 `Succeeded` 与 `Failed`，二者共享 `MAX_TOOL_CONTENT_BYTES` = 65,536 字节规范 JSON 字符串编码单一标尺，拒绝 `NotExecuted` 与 `Indeterminate`）；修改 `assistant` 的 `ReplaceStep`、`OmitInvocation` 与 `StripReasoning` 剥离回放签名与无来源 `Reasoning` 及空 `Text` 片段；`inspect()` 对历史超长 `Failed` 消息与 `lattice-llm` 投影统一经 `bound_tool_error_message` 裁剪计长。
 - `inspect()` 只产出客观字节与结构统计，不混入 `32 MiB` wire 预算或模型图片模态检查（继续归 `lattice-llm::ResolvedRequest::check_request`）。
 - `project()` 不拼接 `system_prompt`（由 `ModelStepRequest::chat_request` 置顶拼接）。
-- `tests/context_golden.rs` 锁定 `Channel`、强类型 serde 形状、归约与清洗不变量、`inspect()` 统计与 `project()` 标记转义的逐字节行为。
 
 ## 验证
 

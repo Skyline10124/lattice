@@ -117,22 +117,6 @@ Turn 没有单独保存的结局，也没有单独的结束节点。它的结局
 | [recovery.md](recovery.md) | 请求身份与找回、`configure` 的找回、观察与重连、取消与退出、执行者消失后的 Turn 及停止后台 |
 | [concurrency.md](concurrency.md) | 会话库与项目绑定、事务与一致性、操作锁、[会话状态与草稿清理](concurrency.md#会话状态与草稿清理)、范围边界及输入与传输限制 |
 
-## 验证与承接
-
-| 检查对象 | 入口 |
-| --- | --- |
-| 对话顺序、批次校验、参数摘要 | `cargo test -p lattice-conversation` |
-| 流解析的到达顺序与 provider 投影 | `cargo test -p lattice-llm` |
-| 回复累积、流中断与资源计量 | `cargo test -p lattice-llm` |
-| 单次尝试结果的映射 | `cargo test -p lattice-agent --features test-utils` |
-| 会话库表编码、值版本、存在 `sessions.git` 或 `invocations.git` 时的拒绝、阶段给出的结论与读取校验 | `cargo test -p lattice-session` |
-| 提交、多步 Turn、取消、退回分叉、进程退出后的结局与观察 | 真实二进制与真实状态根上的 E2E 场景，按[测试工程合同](../../development/scenarios/README.md#自动场景)选择 |
-| 会话设置与配置读取 | 局部测试覆盖 `configure` 的基准计算、档位规则、设置版本与草稿会话清理；E2E 场景见[配置来源与运行时重读](../../development/scenarios/harness/configuration-sources.md)与[会话设置与草稿会话](../../development/scenarios/harness/session-settings-and-drafts.md) |
-
-E2E 崩溃场景在每个提交点 SIGKILL 后重开，先不做任何写入，核验：每个 Step、尝试和槽位停在崩溃前最后提交的阶段，读出的结论符合[预留、progress 与结论](#预留progress-与结论)的表；一个 Turn 中除最后一个 Step 外都以 `Continue` 关闭；`TurnSummary` 与最后一个 Step 的结论一致。随后核验 `send` 与 `rewind` 直接成功，旧 Turn 的节点保持原样；有 Owner 执行的 Turn 存在时 `send` 与 `rewind` 返回 Busy。
-
-观察场景核验：中途开始的观察、变慢的观察者、空闲时 `rewind` 替换路径、`feed` / `context_op` 实时推送、Turn 关闭与最后一次推送同时就绪，各情况下观察者最后持有的条目与关闭后用历史查询重读的一致，并核验上文的段列表一致性；实时观察与重新打开会话看到的条目相同，包括重试提示；执行者消失后重新打开，会话头直接说明没有 Owner。历史查询的页边界落在轮次边界之前（紧邻 `Step 0` 之前的连续 `Input` / `ContextOp` 与该轮 `Step 0..=last_step` 成完整轮次单元，并由窗口头 `has_older` 与历史回复 `has_more` 显式告知是否还有更早历史）。会话设置场景核验：原 `agent.toml` 修改或删除后，已有会话仍按已保存的会话设置执行；`configure` 修改模型或档位后重新打开会话，沿用当前会话设置的模型与档位；`rewind` 不改变会话设置与当前 agent；草稿会话逾期无观察者时被删除，有观察者或已写入过节点（含 `feed`、`context_op`、`submit`、`trigger`）的会话保留；前端的环境与后台启动时不同时，后台继续使用启动时的配置。提交场景覆盖[请求身份与找回](recovery.md#请求身份与找回)表中的每一行，以及接受结果不明时按 TurnId 查询找回。CLI 场景核验 `--json` 只出现八种记录，`send` 第一条是写明身份的 `submit`，按需输出 `configure` 记录，此后恰好有一条同一 TurnId 的 `submit` 回执，单轮跟随模式（`session send --json` 与 `session turn --follow --json`）只输出归属本轮的 `Step` 条目，`session cancel <SESSION_ID>` 取消正在执行的一轮、没有时报告无可取消。
-
-纯文档修订静态核对职责、流程、条款承接、数值来源、引用和差异；语义审阅须能复述提交、并行观察、结果取得、退回分叉及执行者消失后的结局，链接检查不能代替它。实际测试和未验证范围记录在对应任务中。
+## 承接
 
 记录格式或事务序列修改须检查已存记录、调用方与读取校验。背景取舍见 [ADR 0012](../../adr/0012-backend-owns-session-settings.md)、[ADR 0010](../../adr/0010-protocol-adapters-and-configured-providers.md)、[ADR 0007](../../adr/0007-session-tree-as-single-authority.md)、[ADR 0006](../../adr/0006-tree-session-and-global-redb-store.md) 与 [ADR 0005](../../adr/0005-durable-turn-invocation-and-private-git-stores.md) 中的有效决策；未迁入的局部细则继续由[会话](../../../crates/lattice-session/AGENTS.md)、[后台](../../../crates/lattice-server/AGENTS.md)、[对话](../../../crates/lattice-conversation/AGENTS.md)和 [Agent](../../../crates/lattice-agent/AGENTS.md)入口承接。

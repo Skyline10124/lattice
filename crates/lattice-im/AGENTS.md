@@ -19,7 +19,7 @@
 | `src/telegram_http.rs` | 固定连接 `https://api.telegram.org` 的真实客户端：运行期在阻塞线程池执行 `net_guard` 校验与公网地址固定、仅信任后台启动期根证书、禁用代理与重定向并以自有协议层重发策略对服务端未处理的 HTTP/2 `GOAWAY(NO_ERROR)` / `REFUSED_STREAM` 留 `WARN` 重发，实现 `getUpdates`、`setMyCommands`、`sendChatAction`、`sendMessage`（空 `entities` 时省略字段，不传 `parse_mode`；收到 HTTP `2xx` 响应头后再遇读体中断或 JSON 不完整时失效缓存客户端并记脱敏 `WARN` 视为已送达不再重发）、`sendMessageDraft`（空 `entities` 时省略字段，不传 `parse_mode`）与 `getFile` 相对路径校验加有界流式 `GET /file/bot<token>/<file_path>` 下载，并分类处理 `429`、`5xx`、`400`/`403` 与 `401`/`404`（含 HTTP `200` 且 `ok=false` 携带 `error_code >= 400` 的响应） |
 | `src/markdown.rs` | 基于 `pulldown-cmark` 的 GFM Markdown 到 Telegram `FormattedText`（`text + entities`）投影、UTF-16 偏移与实体合法嵌套保证（`code`/`pre` 不与行内样式或链接重叠、嵌套引用拍平、安全 URL 校验、表格对齐渲染为 `pre`、原始 HTML 按原文显示）、`<= 4096` UTF-16 码元与 `<= 100` 实体上限三级切分（`split_formatted_chunks`）及流式草稿截尾（`render_draft_to_telegram` / `truncate_formatted_draft_tail`） |
 | `src/reply.rs` | 活跃草稿登记表、单对话共享 1 秒草稿节流与 25 秒保活、接单初始空草稿 `sendMessageDraft(text="", can_stop=true)` 与后续草稿 Markdown 投影及 `400` 纯文本降级、独立的 `ChatTypingThrottleMap` / `TypingLease` / `drive_typing_loop`（4 秒 `typing` 续发、`sendMessage` 清软冷却并保留 `429` 限流截止、首个非空草稿成功后停止）、最终回复 Markdown 投影与纯文本结局尾注拼接（`Completed` 携带 `summary.notice` 时附脱敏单行尾注，规则见[IM 回复组装](../../docs/architecture/im.md#流程)；含实时 `diagnostic` 与持久恢复 `summary.notice` 下的图片/请求体大小拒绝引导）、纯文本 `send_text_reliably` 与富文本 `send_formatted_reliably`（分片遇 HTTP `400` 降级纯文本重试，遇 `403` 直接终态） |
-| `src/gateway.rs`、`src/gateway_tests.rs` | 两阶段网关初始化（`PreparedImGateway::initialize` 纯本地打开并校验台账）与主循环（`InitializedImGateway::run`）、进入运行态后的非阻塞 Telegram 私聊命令菜单同步（`sync_bot_commands_loop`）、相册闭合与 `100ms` 空轮询节流、启动期遗留 `Registered` 准入屏障与并行恢复、同对话按序下载核验与整组原子落账确认、草稿会话被清理后的同身份重建、全部派生子任务的有界优雅收尾，以及联立 `serve_for_test_with_components` 与 `LocalClient` 的组件托管、命令菜单同步/退避/降级/重挂再同步、相册/图片全矩阵、台账升级恢复、后台拒绝引导、跨前端 `BLOBS` 回放与 panic 隔离集成测试 |
+| `src/gateway.rs` | 两阶段网关初始化（`PreparedImGateway::initialize` 纯本地打开并校验台账）与主循环（`InitializedImGateway::run`）、进入运行态后的非阻塞 Telegram 私聊命令菜单同步（`sync_bot_commands_loop`）、相册闭合与 `100ms` 空轮询节流、启动期遗留 `Registered` 准入屏障与并行恢复、同对话按序下载核验与整组原子落账确认、草稿会话被清理后的同身份重建、全部派生子任务的有界优雅收尾 |
 
 ## 先读
 
@@ -35,7 +35,7 @@
 
 - 内部直接依赖（`dependencies` 与 `build-dependencies`）仅限 `lattice-server`、`lattice-ipc`、`lattice-store`、`lattice-redact` 与 `net-guard`（`dev-dependencies` 允许按需用于跨前端测试）；整个工作区中只有 `lattice-daemon` 允许依赖 `lattice-im`（含 `dev-dependencies`），由 `cargo xtask crate-boundary` 门禁强制检查。
 - 构造阶段 `prepare_im_gateway` 只读检查本地配置文件与凭据，严禁在构造阶段启动异步任务、解析 DNS、调用 `net_guard::validate_base_url`、发起网络请求或读写正在被上一代实例使用的台账。
-- 本包唯一的 trait 是测试替身 `TelegramIo`；不引入时钟、存储或后台服务抽象 trait，集成测试直接连接真实进程内 `Service` 与临时状态根。
+- 本包唯一的 trait 是测试替身 `TelegramIo`；不引入时钟、存储或后台服务抽象 trait。
 - Telegram 将机器人凭据放在请求 URL 路径（含 `/bot<token>/getFile` 与 `/file/bot<token>/<file_path>`）中，所有 `reqwest::Error` 必须先调用 `without_url()`，再经 `ImRedactor` 委托 `lattice-redact` 执行无长度门槛已知凭据替换与全量形状规则兜底后才允许进入日志、诊断或用户回复（规则见[文本脱敏与诊断规整](../../docs/architecture/sanitization.md)）；台账严禁保存凭据、消息正文、图片字节、说明文字、回复正文、轮询游标或草稿编号。
 
 ## 验证

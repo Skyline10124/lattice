@@ -1,6 +1,10 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
+//! 会话树的真实二进制场景：首次提交建立会话，`rewind` 到任意节点后提交从该节点分叉、原分支
+//! 保留、发给模型的上下文是根到该节点的路径；状态根中存在旧版存储时拒绝打开并指出路径与版本；
+//! 经公开 IPC 投喂、编辑上下文与触发时核对期望位置。
+
 use lattice_system_harness::{
     FAKE_API_KEY, FakeLlmServer, LatticeDriver, ProviderFixture, ScenarioEvidence, ScenarioSpec,
     ScenarioWorld, SessionSendDriver, SseScript,

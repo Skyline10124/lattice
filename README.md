@@ -86,9 +86,7 @@ lattice run "用三句话解释什么是大语言模型。" --agent reader
 | 内容 | 入口 |
 | --- | --- |
 | 完整文档 | [文档索引](docs/README.md) |
-| 命令行使用 | [提交与找回](docs/development/scenarios/manual/submit-and-recover.md) |
-| 历史与用量 | [查询与用量](docs/development/scenarios/manual/observe-and-usage.md) |
-| Telegram 接入 | [Telegram 私聊接入与运维](docs/development/scenarios/manual/im-telegram.md) |
+| 命令行使用、后台与 Telegram 接入 | [使用说明](docs/usage.md) |
 | 开发与贡献 | [Agent 工作指引](AGENTS.md) |
 
 任务、问题与实现讨论在 GitHub Issues 和 PR 中进行。

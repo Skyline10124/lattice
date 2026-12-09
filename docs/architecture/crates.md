@@ -128,24 +128,9 @@ flowchart LR
 
 ## 线上形状快照门禁
 
-[`crates/lattice-ipc/src/wire_shape/`](../../crates/lattice-ipc/src/wire_shape/mod.rs) 对本地 IPC 协议闭包内的枚举变体、结构体 `full`/`minimal` 形态与场景帧维护逐字节 JSON 快照基线 [`wire_shape.json`](../../crates/lattice-ipc/src/wire_shape.json)，并与 `PROTOCOL_VERSION` 绑定：
-
-- 快照夹具直接构造 `lattice-ipc`、会话与对话类型，不调用后台转换函数生成输入。
-- 默认测试下，任何字段顺序、标签、空值省略或版本字节差异均直接失败；故意调整线上格式时须先递增 `PROTOCOL_VERSION`，再显式设置 `LATTICE_UPDATE_WIRE_SHAPE=1` 更新基线。
+本地 IPC 的线上格式（字段顺序、标签、空值省略与版本字节）任何变化都须递增 `PROTOCOL_VERSION`。[`crates/lattice-ipc/src/wire_shape/`](../../crates/lattice-ipc/src/wire_shape/mod.rs) 以逐字节快照基线 [`wire_shape.json`](../../crates/lattice-ipc/src/wire_shape.json) 检查这条规则，快照的构造与更新方法见该模块文档。
 
 ## 范围之外
 
 - 实例锁（`owner.lock`）、socket 绑定与清理时序、后台任务监督、工作区规范路径解析与凭据文件读写由 `lattice-server` 与 `lattice-llm` 承担，统一文本脱敏与单行规整原语由 `lattice-redact` 承担，`lattice-ipc` 与 `lattice-local` 不持有后台运行态或会话库写句柄。
 - `lattice-system-harness` 的零产品 crate 依赖与生产 `test-*` feature 隔离由 [`xtask/src/harness_boundary.rs`](../../xtask/src/harness_boundary.rs) 独立检查，见[测试工程](../development/testing.md)。
-
-## 验证
-
-| 检查项 | 命令 |
-| --- | --- |
-| 内部直接依赖、独占消费与普通依赖闭包门禁 | `cargo xtask crate-boundary` |
-| 本地前端客户端句柄、观察流与登录状态机 | `cargo test -p lattice-local` |
-| 本地 IPC 线上形状快照与分帧测试 | `env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-ipc` |
-| 后台展示类型转换、IM 凭据存储与端到端接线 | `cargo test -p lattice-server` |
-| IM 网关配置、台账、命令、草稿与真实 `Service` 集成 | `cargo test -p lattice-im` |
-| 后台宿主参数、目录准备与 `inotify` 监视恢复 | `cargo test -p lattice-daemon` |
-| 全量门禁 | `TMPDIR=/tmp cargo xtask ci` |

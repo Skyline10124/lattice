@@ -154,12 +154,12 @@ app 发起新的提交时换用新的 LocalTurn。旧句柄通过自己的 `deta
 
 Ctrl+D、`/quit` 和普通退出只断开前端；有未发送的评论草稿时，Ctrl+D 与 `/quit` 要在两秒内执行第二次才退出，见[键盘](interaction.md#键盘)。第二次 Ctrl+C 退出保留第一次的取消意图；应用先复原终端，再将同一句柄交给 `detach`，由 connection 格式化其最后已知事实。键位成立条件见[键盘](interaction.md#键盘)，共同回执预算及未知后的处理见[客户端意图与退出交接](../session/recovery.md#客户端意图与退出交接)。
 
-会话头说明当前位置那一轮有没有 Owner。这一轮尚未结束而有 Owner 时，按正在运行的轮次显示，不另写提示。最后一步未关闭而没有 Owner 时，执行者已经消失，这一轮停在已写入的进度：新视图开始或会话头变为这一状态时，TUI 以一条 Warn 提示用户（TurnId 只写前 8 个字符），用户可以直接发送新消息或退回。CLI 的 `session send` 与 `session rewind` 同样直接进行，用法见[操作指南](../../development/scenarios/manual/cancel-and-continue.md#执行者消失后继续)。已写入的节点、调用结果和文件效果保留，旧任务的模型或工具不会重放。只有内存中的取消意图时，结局为 Failed（进程退出）；已写入的取消原因给出 Cancelled，精确规则见[执行者消失后的 Turn](../session/recovery.md#执行者消失后的-turn)。
+会话头说明当前位置那一轮有没有 Owner。这一轮尚未结束而有 Owner 时，按正在运行的轮次显示，不另写提示。最后一步未关闭而没有 Owner 时，执行者已经消失，这一轮停在已写入的进度：新视图开始或会话头变为这一状态时，TUI 以一条 Warn 提示用户（TurnId 只写前 8 个字符），用户可以直接发送新消息或退回。CLI 的 `session send` 与 `session rewind` 同样直接进行，用法见[使用说明](../../usage.md#退回分叉与取消)。已写入的节点、调用结果和文件效果保留，旧任务的模型或工具不会重放。只有内存中的取消意图时，结局为 Failed（进程退出）；已写入的取消原因给出 Cancelled，精确规则见[执行者消失后的 Turn](../session/recovery.md#执行者消失后的-turn)。
 
 #### 观察与控制边界
 
 - 视图推送使用穷举匹配，不以兜底分支吞掉新增种类；生成中的文字用于进度显示，不能代替接受回执或对话条目。
-- `watch` 与查询保持只读，不关闭旧 Turn，也不重新接受 prompt。接受回执仍未知时按 TurnId 查询找回，见[原请求重试配方](../../development/scenarios/manual/submit-and-recover.md)；以新的 TurnId 发送同一输入是另一次请求，不是找回。
+- `watch` 与查询保持只读，不关闭旧 Turn，也不重新接受 prompt。接受回执仍未知时按 TurnId 查询找回，见[请求身份与找回](../session/recovery.md#请求身份与找回)；以新的 TurnId 发送同一输入是另一次请求，不是找回。
 - 前端不拥有后台执行生命周期，慢读和重绘不得阻塞后台必要收尾；取消不回滚已发生效果。已接管取消的处理义务不因前端退出而消失。
 
 ## 文件索引
@@ -179,17 +179,7 @@ TUI 只操作当前会话，不提供会话选择器、会话树视图或退回�
 不增加 shell 模式、插件运行时、会话分享、语音、多 Agent 侧线程、侧栏、弹层、模态或 toast。评论编辑器在对话记录中原地展开，帮助面板、选择面板、Warn 与 Error 在 Dock 内替换输入区，都不属于弹层或模态。界面保持单列全宽布局，不增加其他布局模式。
 评论只作用于已关闭 Turn 的助手文字，已发送的评论只读，不提供修改或删除。评论草稿只存在于本客户端，不新增后台状态或接口。
 
-## 验证与承接
-
-| 检查对象 | 入口与关注点 |
-| --- | --- |
-| 键位、折行、Dock 模块栈与高度、状态释放、选择面板的过滤、移动、选定与取消及换模型时的档位调整提示、在途 `configure` 代次与运行中/配置中阻止提交、布局、statusline 字段与省略、标题线与 `@<NodeId>` 节点标识、浏览光标移动与翻页夹紧、评论格式解析与降级、Markdown 元素、代码块边框与续行、表格列宽与代码高亮分类 | `cargo test -p lattice-tui` |
-| 视图推送的消费：会话头同步设置与面板、条目按 NodeId 原位替换与接在末尾、新视图开始与路径替换时丢弃旧条目、往上翻时插入更早的轮、生成中的文字由条目接替、重试提示与结局按是否新到进入 Dock 或对话记录；接受未知时的查询找回与取消交接 | TUI 的 `app_loop_tests` / `connection_tests`；共同控制、视图与查询协议由 `lattice-local` 与 `lattice-server` 局部测试保护 |
-| CLI 接线 | CLI 表面变化时检查 `cargo test -p lattice-cli` |
-| 实际终端入口 | 按测试工程的[被测二进制要求](../../development/testing.md#被测二进制)准备 lattice-cli，运行 harness 的 `pty_tui_smoke`，覆盖异常结束原因的 WARN / ERROR 暂驻、Esc 释放与持久结局一致；其中用 `/model`、`/effort` 选择经 `configure` 保存后提交、核对执行中禁改设置、换模型后的档位调整提示、fake provider 收到的请求带所选模型与档位，以及选择面板的过滤与取消 |
-| 交互与配色 | 真彩色深色与浅色终端（含 tmux 内）下的配色选定、界面与代码高亮配色、超宽及极小终端、错误确认、翻页、浏览光标、评论编辑、块状光标形状与恢复的人工检查 |
-
-自动化与人工检查分工见[测试工程合同](../../development/testing.md)，运行配方见[验证操作指南](../../development/validation-guide.md)。颜色辨识与终端行为需实机核验，不能仅由布局计算通过推定体验合格。
+## 承接
 
 - [TUI 局部指引](../../../crates/lattice-tui/AGENTS.md)：公开 API 边界、键位、输入历史与验证入口。
 - [ADR 0005](../../adr/0005-durable-turn-invocation-and-private-git-stores.md)：取消和失败的持久状态由 Turn 协议决定。

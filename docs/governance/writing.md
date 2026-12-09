@@ -14,6 +14,7 @@ status: active
 | `docs/governance/` | 宪章、权限、协作与写作 | 谁决定、怎样协作 |
 | `docs/architecture/` | 架构合同：概念、职责、流程与保证 | 系统现在怎样工作 |
 | `docs/development/` | 工程规范与操作指南 | 怎样设计、编码、测试与验证 |
+| `docs/usage.md` | 使用说明：按任务列出产品命令 | 怎样使用 |
 | `docs/reference/` | 术语表与设计资产 | 一个词、一个值是什么意思 |
 | `docs/adr/` | 决策记录 | 为什么这样决定 |
 | `docs/agents/` | Agent 辅助资料 | 任务跟踪、标签与领域文档读取 |
@@ -24,6 +25,7 @@ status: active
 - 已从仓库删除的文档由 Git 历史保存。仓库内的文档引用它时，链接到固定提交的版本：`https://github.com/Skyline10124/lattice/blob/<提交>/<路径>`。
 - `cargo xtask docs-check` 只检查 Git 跟踪的文件，`docs/archive/` 不在其中；仓库内的文档链接到 `docs/archive/` 时，报为目标不存在。
 - 任务进展、测试通过的数量和审查过程记在 Issue 与 PR 里。
+- 合同、指南与 `AGENTS.md` 写到测试时，只写测试的原则与运行入口；测试名、测试内容与覆盖关系以测试代码为准，见[测试工程](../development/testing.md)。
 - 术语的定义写在[领域术语表](../reference/glossary.md)，合同链接过去。
 
 ## 语言、命名与状态
@@ -95,16 +97,12 @@ status: active
 
 ## 保证
 
-| 保证 | 适用范围 | 成立条件 | 依据或验证 |
-| --- | --- | --- | --- |
+| 保证 | 适用范围 | 成立条件 |
+| --- | --- | --- |
 
 ## 范围之外
 
 <本领域不承担的职责，以及承担它的领域。>
-
-## 验证
-
-<验证入口：测试、harness 场景或检查命令。>
 ```
 
 - 每个概念的状态持有者与规则执行者各只有一个，见[工程规范](../development/engineering.md#归属)。

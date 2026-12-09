@@ -152,7 +152,7 @@ v12 在已完成尝试中保存 [FinishReason](../reference/glossary.md)，并�
 
 回退到旧二进制时，先停止后台，再用本次副本替换库文件。替换要用移动，不要用复制：复制会在目录中留下同名副本，下次升级前须先移走。
 
-递增格式版本时，须在 `lattice-session` 的转换登记表中登记转换或经维护者批准的硬切，并为新版本生成夹具与预期结果，由门禁检查，见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md) 第 2、6 节。
+递增格式版本时，须在 `lattice-session` 的转换登记表中登记转换或经维护者批准的硬切，见 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md) 第 2 节。
 
 `<state-root>/lattice/im/ledger`（IM 私有台账，JSON 文件）采用同源的只读格式查询与显式备份升级规则：打开时不迁移、不覆盖原文件；升级前通过 `renameat2(RENAME_NOREPLACE)` 保存同目录 `0600` 副本 `ledger.v<原版本>.bak`，按 `lattice-im` 转换登记表（保留起点 `1`，已登记 `1 -> 2`）转换并通过完整校验后经 `PrivateDirectory::replace_guarded` 原子替换，成功后清理更早的 `ledger.v<N>.bak` 副本。`lattice daemon restart` 与 `install` 独立检查并升级会话库与 IM 台账（任一受阻不阻断另一存储，两者均成功才退出 `0`）；IM 台账也可通过 `lattice im reload --upgrade-ledger` 在不重启后台的前提下原地升级并重新挂载，详情见[IM 网关](im.md#im-台账格式升级与迁移)。
 
@@ -200,7 +200,7 @@ guard 是显式持有凭据，不由线程 ID 或任务 ID 推定所有权。最
 
 会话库格式与各领域 schema 分别演化。格式、目录拓扑、事务序列或屏障变化须核验既有数据的打开、可达性及各领域写入接口，破坏性处理须先说明影响并获授权。历史性能与故障证据按[测试工程的证据保留要求](../development/testing.md#脱敏与完整性)处理。
 
-## 位置能力与验证
+## 位置能力
 
 ### 能力探测
 
@@ -212,19 +212,7 @@ ADR 0005 规定 Arch Linux/Btrfs 为完整正确性、故障注入及性能维�
 
 SIGKILL 后重开证明相应进程崩溃场景。文件系统探测、进程崩溃测试和成功 fsync 返回均不能单独作为真实硬件掉电恢复的实验结论。redb 是被使用的成熟库，不做性能资格化；自有代码验证记录层的正确性。
 
-### 验证入口与承接
-
-| 检查对象 | 入口 |
-| --- | --- |
-| 会话库打开、创建、格式版本，以及存在 `sessions.git` 或 `invocations.git` 时的拒绝 | `cargo test -p lattice-session` |
-| 会话库的崩溃与重开 | 真实二进制与真实状态根上的 E2E 场景，按[测试工程合同](../development/testing.md)选择 |
-| 寻址、状态布局、私有目录与文件原子读写、锁、`fsync` 与能力探测 | `cargo test -p lattice-store` |
-| 内核静态检查 | `cargo clippy -p lattice-store --all-targets -- -D warnings` |
-| 依赖边界 | `cargo tree -p lattice-store --edges normal`、`cargo xtask harness-boundary` |
-| 会话的新建与续写不在 `projects/` 下创建或改动内容 | `cargo test -p lattice-server --test session_without_workspace_history` |
-| 实际存储位置能力 | 在获准目录运行预构建的 `lattice-store-probe` |
-
-纯文档修订核对接口责任、锁范围、来源、状态及图示。修改内核或会话库接线时先检查直接故障窗口，再验证使用该机制的领域，执行资源和被测产物按[测试工程合同](../development/testing.md)处理。
+### 承接
 
 承接来源为 ADR 0005 的项目寻址、通用内核、操作锁和位置能力部分，[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md) 的存储布局与会话库使用条件，[ADR 0009](../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)、[ADR 0012](../adr/0012-backend-owns-session-settings.md) 的会话库升版与存储收敛，以及 [ADR 0011](../adr/0011-im-gateway-inside-backend.md) 的私有目录与文件原语。机制接口与实现核对位置为 [`layout.rs`](../../crates/lattice-store/src/layout.rs)、[`private_file.rs`](../../crates/lattice-store/src/private_file.rs)、[`durability.rs`](../../crates/lattice-store/src/durability.rs)、[`lock.rs`](../../crates/lattice-store/src/lock.rs)及 [`probe.rs`](../../crates/lattice-store/src/probe.rs)。
 

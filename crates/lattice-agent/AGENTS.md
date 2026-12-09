@@ -30,5 +30,5 @@
 | 改动 | 运行 |
 | --- | --- |
 | 任何改动 | `cargo test -p lattice-agent` |
-| 修改流接口、取消/deadline 或 `src/testing.rs` | `cargo test -p lattice-agent --features test-utils`（含 `tests/streaming_seam.rs`） |
+| 修改流接口、取消/deadline 或 `src/testing.rs` | `cargo test -p lattice-agent --features test-utils` |
 | 修改请求组装或 `ModelStepAttempt` 结果语义 | `cargo test -p lattice-server`，并用当前构建的 `lattice` 二进制运行 `cargo test -p lattice-system-harness --test direct_failures` |
