@@ -22,7 +22,7 @@
 | 任何改动 | [私有存储与持久化](../../docs/architecture/storage.md)、[宿主平台](../../docs/architecture/platform.md)、[工程规范](../../docs/development/engineering.md) |
 | 状态根布局 | [私有状态根](../../docs/architecture/storage.md#私有状态根) |
 | 私有目录与单分量私有文件读写 | [凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md#authjson)、[ADR 0011](../../docs/adr/0011-im-gateway-inside-backend.md) |
-| 锁顺序与票号排队 | [锁与并发语义](../../docs/architecture/storage.md#锁与并发语义)、[历史诊断解读](../../docs/development/invocation-store-diagnostics.md) |
+| 锁顺序与票号排队 | [锁与并发语义](../../docs/architecture/storage.md#锁与并发语义) |
 | 位置探测与持久性屏障 | [首次创建](../../docs/architecture/storage.md#首次创建)、[能力探测](../../docs/architecture/storage.md#能力探测)、[测试工程](../../docs/development/testing.md) |
 
 ## 约束
