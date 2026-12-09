@@ -1,66 +1,15 @@
-// Copyright 2026 Ast Rin
-// SPDX-License-Identifier: Apache-2.0
-
+use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(test)]
 use std::time::Duration;
-use std::{
-    collections::BTreeMap,
-    net::{Ipv4Addr, SocketAddr},
-};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::endpoint::{CodeGrant, ExchangeFailure};
 #[cfg(test)]
-use super::oauth::LOCAL_IO_TIMEOUT;
-use super::oauth::{CancelOnDrop, Listener, MAX_URL_BYTES, challenge};
+use super::oauth::{LOCAL_IO_TIMEOUT, MAX_URL_BYTES};
+use super::oauth::{Listener, challenge};
 use super::*;
 use crate::auth::ProviderAuthStatus;
-
-/// 句柄释放即取消未提交的登录；任务由同一个 ChatgptAuth 监督并排空。
-pub struct ChatgptLogin {
-    authorization: SensitiveLoginUrl,
-    input: mpsc::Sender<SensitiveLoginUrl>,
-    completion: watch::Receiver<Option<Result<ProviderAuthStatus, LoginError>>>,
-    control: Arc<LoginControl>,
-}
-
-impl ChatgptLogin {
-    pub fn authorization_url(&self) -> &SensitiveLoginUrl {
-        &self.authorization
-    }
-
-    pub async fn submit_callback(&self, url: SensitiveLoginUrl) -> Result<(), LoginError> {
-        self.input
-            .send(url)
-            .await
-            .map_err(|_| failure("login is no longer waiting").into())
-    }
-
-    pub fn cancel(&self) {
-        self.control.cancel();
-    }
-
-    /// 等待结果可以取消后再等待；持有句柄期间登录仍然有效。
-    pub async fn wait(&self) -> Result<ProviderAuthStatus, LoginError> {
-        let mut receiver = self.completion.clone();
-        loop {
-            if let Some(result) = receiver.borrow_and_update().clone() {
-                return result;
-            }
-            receiver
-                .changed()
-                .await
-                .map_err(|_| failure("login worker failed"))?;
-        }
-    }
-}
-
-impl Drop for ChatgptLogin {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
 
 struct Pending {
     host: Secret,
@@ -170,39 +119,7 @@ fn parse_callback(
     state: &str,
     saved_client: Option<&str>,
 ) -> Result<AuthorizationCode, LlmError> {
-    if input.expose().len() > MAX_URL_BYTES || input.expose().chars().any(char::is_control) {
-        return Err(invalid_callback("invalid callback URL"));
-    }
-    let url =
-        url::Url::parse(input.expose()).map_err(|_| invalid_callback("invalid callback URL"))?;
-    let expected = url::Url::parse(redirect).expect("fixed callback URL");
-    if input.expose().split('?').next() != Some(redirect)
-        || url.origin() != expected.origin()
-        || url.path() != expected.path()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(invalid_callback("unexpected callback address"));
-    }
-    let mut values = BTreeMap::new();
-    for pair in url.query().unwrap_or("").split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = decode(key)?;
-        let value = Secret(decode(value)?);
-        if values.insert(key, value).is_some() {
-            return Err(invalid_callback("duplicate callback parameter"));
-        }
-    }
-    if values.get("state").map(|value| value.0.as_str()) != Some(state) {
-        return Err(invalid_callback("state mismatch"));
-    }
-    if values.contains_key("error") {
-        return Err(invalid_callback("authorization was declined or failed"));
-    }
-    let code = values
-        .remove("code")
-        .filter(|code| !code.0.is_empty())
-        .ok_or_else(|| invalid_callback("missing authorization code"))?;
+    let (code, mut values) = oauth::parse_callback(input, redirect, state, invalid_callback)?;
     let returned = values.remove("client_id");
     let client_id = match (saved_client, returned) {
         (Some(saved), None) => Secret(saved.into()),
@@ -220,10 +137,6 @@ fn parse_callback(
     Ok(AuthorizationCode { code, client_id })
 }
 
-fn decode(value: &str) -> Result<String, LlmError> {
-    oauth::decode(value, invalid_callback)
-}
-
 fn invalid_callback(reason: &str) -> LlmError {
     LlmError::Credential {
         message: format!("ChatGPT callback: {reason}"),
@@ -232,65 +145,19 @@ fn invalid_callback(reason: &str) -> LlmError {
 
 impl ChatgptAuth {
     /// 启动固定 loopback 登录；句柄只携带专用交互所需的敏感授权信息。
-    pub async fn start_login(&self) -> Result<ChatgptLogin, LoginError> {
+    pub async fn start_login(&self) -> Result<OAuthLogin, LoginError> {
         self.start_login_at(SocketAddr::from((Ipv4Addr::LOCALHOST, 1455)))
             .await
     }
 
-    async fn start_login_at(&self, address: SocketAddr) -> Result<ChatgptLogin, LoginError> {
-        let control = Arc::new(LoginControl::new());
-        {
-            let mut state = self.0.state.lock().expect("SIWC state lock");
-            if state.stopped || state.logins_stopped || state.cleaning != 0 || state.login.is_some()
-            {
-                return Err(
-                    failure("lifecycle is stopping, signing out or already signing in").into(),
-                );
-            }
-            state.login = Some(control.clone());
-            state.active += 1;
-        }
-        let mut startup = CancelOnDrop(Some(control.clone()));
-        let (ready, authorization) = oneshot::channel();
-        let (input, receiver) = mpsc::channel(1);
-        let (completion, result) = watch::channel(None);
+    async fn start_login_at(&self, address: SocketAddr) -> Result<OAuthLogin, LoginError> {
         let manager = self.0.clone();
-        let worker_control = control.clone();
-        tokio::spawn(async move {
-            let mut worker = Worker::new(manager.clone(), Work::Login(worker_control.clone()));
-            let outcome = manager
-                .run_login(&worker_control, address, receiver, ready)
-                .await;
-            worker.finished = true;
-            drop(worker);
-            completion.send_replace(Some(outcome));
-        });
-        let authorization = match authorization.await {
-            Ok(url) => url,
-            Err(_) => {
-                let mut result = result.clone();
-                loop {
-                    if let Some(outcome) = result.borrow_and_update().clone() {
-                        return Err(outcome
-                            .err()
-                            .unwrap_or_else(|| failure("login startup failed").into()));
-                    }
-                    result
-                        .changed()
-                        .await
-                        .map_err(|_| failure("login worker failed"))?;
-                }
-            }
-        };
-        // 取消责任从准备 future 交给返回的句柄。
-        let login = ChatgptLogin {
-            authorization,
-            input,
-            completion: result,
-            control,
-        };
-        startup.0.take();
-        Ok(login)
+        self.0
+            .life
+            .start_login(move |control, input, ready| {
+                Box::pin(async move { manager.run_login(&control, address, input, ready).await })
+            })
+            .await
     }
 }
 
@@ -397,9 +264,14 @@ impl Manager {
         control: &Arc<LoginControl>,
         address: SocketAddr,
     ) -> Result<(Arc<Credentials>, Pending, Listener), LoginError> {
-        let _operation = self.operation.lock().await;
-        self.check_login(control)?;
-        let mut credentials = Arc::new(self.load().await.map_err(storage_error)?);
+        let _operation = self.life.operation.lock().await;
+        self.life.check_login(control)?;
+        let mut credentials = Arc::new(
+            self.life
+                .load()
+                .await
+                .map_err(|error| self.life.storage_error(error))?,
+        );
         if !credentials.0.providers.contains_key("chatgpt") {
             let replacement = format::Credential::Chatgpt {
                 host_id: host_id()?,
@@ -408,29 +280,14 @@ impl Manager {
                 tokens: None,
             };
             credentials = self
+                .life
                 .publish_login(control, credentials, replacement, false)
                 .await?;
         }
-        self.check_login(control)?;
+        self.life.check_login(control)?;
         let listener = Listener::bind(address, "ChatGPT").await?;
         let pending = Pending::new(&credentials, listener.redirect_uri().into())?;
         Ok((credentials, pending, listener))
-    }
-
-    fn check_login(&self, control: &Arc<LoginControl>) -> Result<u64, LoginError> {
-        let state = self.state.lock().expect("SIWC state lock");
-        if control.is_cancelled()
-            || state.stopped
-            || state.logins_stopped
-            || state.cleaning != 0
-            || !state
-                .login
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, control))
-        {
-            return Err(LoginError::Cancelled);
-        }
-        Ok(state.generation)
     }
 
     async fn save_login(
@@ -439,72 +296,21 @@ impl Manager {
         pending: &Pending,
         replacement: format::Credential,
     ) -> Result<(), LoginError> {
-        let _operation = self.operation.lock().await;
-        self.check_login(control)?;
-        let credentials = Arc::new(self.load().await.map_err(storage_error)?);
+        let _operation = self.life.operation.lock().await;
+        self.life.check_login(control)?;
+        let credentials = Arc::new(
+            self.life
+                .load()
+                .await
+                .map_err(|error| self.life.storage_error(error))?,
+        );
         if !pending.matches(&credentials) {
             return Err(failure("registration changed during login").into());
         }
-        self.publish_login(control, credentials, replacement, true)
+        self.life
+            .publish_login(control, credentials, replacement, true)
             .await
             .map(|_| ())
-    }
-
-    async fn publish_login(
-        self: &Arc<Self>,
-        control: &Arc<LoginControl>,
-        expected: Arc<Credentials>,
-        replacement: format::Credential,
-        final_commit: bool,
-    ) -> Result<Arc<Credentials>, LoginError> {
-        let generation = self.check_login(control)?;
-        let manager = self.clone();
-        let control_write = control.clone();
-        let expected_write = expected.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(gate) = manager.before_login_write.lock().unwrap().take() {
-                gate();
-            }
-            manager
-                .store
-                .replace_chatgpt(
-                    &expected_write,
-                    replacement,
-                    || {
-                        let phase = control_write.publication()?;
-                        if manager.check_login(&control_write).ok() != Some(generation) {
-                            return Err(UpdateError::Conflict);
-                        }
-                        Ok(phase)
-                    },
-                    |phase| {
-                        if final_commit {
-                            **phase = Phase::Published;
-                        }
-                    },
-                )
-                .map(Arc::new)
-        })
-        .await
-        .map_err(|_| UpdateError::Storage(AuthError::Internal("login write worker failed")))
-        .and_then(|result| result);
-        match result {
-            Ok(credentials) => {
-                self.advance_generation();
-                Ok(credentials)
-            }
-            Err(UpdateError::Conflict) if self.check_login(control).is_err() => {
-                Err(LoginError::Cancelled)
-            }
-            Err(UpdateError::Conflict) => {
-                Err(failure("credentials changed during login; start a fresh login").into())
-            }
-            Err(UpdateError::Storage(error)) => Err(self
-                .failed_update(generation, &expected, UpdateError::Storage(error))
-                .await
-                .into()),
-        }
     }
 }
 

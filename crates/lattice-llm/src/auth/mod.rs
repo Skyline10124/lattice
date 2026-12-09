@@ -18,13 +18,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::provider::{Auth, config::ProviderRegistry};
 
 mod format;
+mod lifecycle;
 mod oauth;
 mod siwc;
 mod vertex;
 
+pub use lifecycle::OAuthLogin;
 pub use oauth::{LoginError, RevocationStatus, SensitiveLoginUrl};
-pub use siwc::{ChatgptAuth, ChatgptLogin, RemoveChatgptResult};
-pub use vertex::{RemoveVertexResult, VertexAuth, VertexLogin};
+pub use siwc::{ChatgptAuth, RemoveChatgptResult};
+pub use vertex::{RemoveVertexResult, VertexAuth};
 
 /// 元数据缓存与凭据共用配置目录的创建和安全检查，不读取凭据文件。
 pub(crate) fn ensure_configuration_directory(path: &Path) -> Result<(), AuthError> {
@@ -299,70 +301,53 @@ fn parse_vertex_client_input(raw: &str) -> Result<ParsedVertexClient, AuthError>
             "expected a Desktop app (installed) OAuth client JSON, not a web application client",
         ));
     }
-    let parsed = if let Some(installed) = map.remove("installed") {
+    let (mut map, is_installed) = if let Some(installed) = map.remove("installed") {
         if !map.is_empty() {
             return Err(AuthError::InvalidVertexClient(
                 "unexpected fields alongside installed OAuth client object",
             ));
         }
-        let serde_json::Value::Object(mut installed) = installed else {
+        let serde_json::Value::Object(installed) = installed else {
             return Err(AuthError::InvalidVertexClient(
                 "installed field must be a JSON object",
             ));
         };
-        let Some(serde_json::Value::String(client_id)) = installed.remove("client_id") else {
-            return Err(AuthError::InvalidVertexClient(
-                "installed OAuth client JSON must contain string client_id and client_secret",
-            ));
-        };
-        let Some(serde_json::Value::String(client_secret)) = installed.remove("client_secret")
-        else {
-            return Err(AuthError::InvalidVertexClient(
-                "installed OAuth client JSON must contain string client_id and client_secret",
-            ));
-        };
-        let project = take_vertex_project(
-            &mut installed,
-            "installed OAuth client JSON must contain string project_id",
-        )?;
-        let location = take_vertex_location(&mut installed)?;
-        let quota_project = take_vertex_quota_project(&mut installed)?;
-        ParsedVertexClient {
-            client_id,
-            client_secret,
-            project,
-            location,
-            quota_project,
-        }
+        (installed, true)
     } else {
-        let Some(serde_json::Value::String(client_id)) = map.remove("client_id") else {
-            return Err(AuthError::InvalidVertexClient(
-                "expected Desktop app (installed) OAuth client JSON or {\"client_id\": ..., \"client_secret\": ..., \"project\": ...}",
-            ));
-        };
-        let Some(serde_json::Value::String(client_secret)) = map.remove("client_secret") else {
-            return Err(AuthError::InvalidVertexClient(
-                "expected Desktop app (installed) OAuth client JSON or {\"client_id\": ..., \"client_secret\": ..., \"project\": ...}",
-            ));
-        };
-        let project = take_vertex_project(
-            &mut map,
-            "OAuth client JSON must contain string project (or project_id)",
-        )?;
-        let location = take_vertex_location(&mut map)?;
-        let quota_project = take_vertex_quota_project(&mut map)?;
-        if !map.is_empty() {
-            return Err(AuthError::InvalidVertexClient(
-                "unexpected fields in OAuth client object",
-            ));
-        }
-        ParsedVertexClient {
-            client_id,
-            client_secret,
-            project,
-            location,
-            quota_project,
-        }
+        (map, false)
+    };
+    let missing_client = if is_installed {
+        "installed OAuth client JSON must contain string client_id and client_secret"
+    } else {
+        "expected Desktop app (installed) OAuth client JSON or {\"client_id\": ..., \"client_secret\": ..., \"project\": ...}"
+    };
+    let Some(serde_json::Value::String(client_id)) = map.remove("client_id") else {
+        return Err(AuthError::InvalidVertexClient(missing_client));
+    };
+    let Some(serde_json::Value::String(client_secret)) = map.remove("client_secret") else {
+        return Err(AuthError::InvalidVertexClient(missing_client));
+    };
+    let project = take_vertex_project(
+        &mut map,
+        if is_installed {
+            "installed OAuth client JSON must contain string project_id"
+        } else {
+            "OAuth client JSON must contain string project (or project_id)"
+        },
+    )?;
+    let location = take_vertex_location(&mut map)?;
+    let quota_project = take_vertex_quota_project(&mut map)?;
+    if !is_installed && !map.is_empty() {
+        return Err(AuthError::InvalidVertexClient(
+            "unexpected fields in OAuth client object",
+        ));
+    }
+    let parsed = ParsedVertexClient {
+        client_id,
+        client_secret,
+        project,
+        location,
+        quota_project,
     };
     if validate_key(&parsed.client_id).is_err() || validate_key(&parsed.client_secret).is_err() {
         return Err(AuthError::InvalidVertexClient(
@@ -384,12 +369,6 @@ fn parse_vertex_client_input(raw: &str) -> Result<ParsedVertexClient, AuthError>
     {
         return Err(AuthError::InvalidVertexClient(
             "invalid Google Cloud quota_project ID",
-        ));
-    }
-    let synthesized = crate::provider::vertex_base_url(&parsed.project, &parsed.location);
-    if net_guard::validate_base_url_static(&synthesized).is_err() {
-        return Err(AuthError::InvalidVertexClient(
-            "invalid Vertex AI endpoint synthesized from project and location",
         ));
     }
     Ok(parsed)
@@ -432,9 +411,10 @@ impl AuthStore {
         Ok(Credentials(document))
     }
 
-    /// 重读整份文档，仅在 ChatGPT 项仍匹配时修改，保留并发写入的其他凭据。
-    fn update_chatgpt(
+    /// 重读整份文档，仅在目标 provider 项仍匹配时修改，保留并发写入的其他凭据。
+    fn update_provider(
         &self,
+        provider: &str,
         expected: &Credentials,
         update: impl FnOnce(&mut format::Credential) -> bool,
     ) -> Result<Credentials, UpdateError> {
@@ -446,10 +426,10 @@ impl AuthStore {
             || Ok(format::Document::default()),
             CredentialDirectory::read,
         )?;
-        if document.providers.get("chatgpt") != expected.0.providers.get("chatgpt") {
+        if document.providers.get(provider) != expected.0.providers.get(provider) {
             return Err(UpdateError::Conflict);
         }
-        if let Some(entry) = document.providers.get_mut("chatgpt")
+        if let Some(entry) = document.providers.get_mut(provider)
             && update(entry)
         {
             directory
@@ -459,9 +439,10 @@ impl AuthStore {
         Ok(Credentials(document))
     }
 
-    /// 首次插入或替换 ChatGPT 项，发布前由生命周期所有者再次核对取消与代次。
-    fn replace_chatgpt<G>(
+    /// 首次插入或替换目标 provider 项，发布前由生命周期所有者再次核对取消与代次。
+    fn replace_provider<G>(
         &self,
+        provider: &str,
         expected: &Credentials,
         replacement: format::Credential,
         before_publish: impl FnOnce() -> Result<G, UpdateError>,
@@ -472,20 +453,16 @@ impl AuthStore {
             .map_err(|_| AuthError::Internal("credential writer lock is unavailable"))?;
         let directory = CredentialDirectory::open_or_create(&self.directory)?;
         let mut document = directory.read()?;
-        if document.providers.get("chatgpt") != expected.0.providers.get("chatgpt") {
+        if document.providers.get(provider) != expected.0.providers.get(provider) {
             return Err(UpdateError::Conflict);
         }
-        document.providers.insert("chatgpt".into(), replacement);
+        document.providers.insert(provider.into(), replacement);
         directory.write_guarded(&document, before_publish, published)?;
         Ok(Credentials(document))
     }
 
-    /// 重读整份文档，仅在 Vertex 项仍匹配时修改，保留并发写入的其他凭据。
-    fn update_vertex(
-        &self,
-        expected: &Credentials,
-        update: impl FnOnce(&mut format::Credential) -> bool,
-    ) -> Result<Credentials, UpdateError> {
+    /// 重读整份文档，仅在目标 provider 项仍匹配时整条删除。
+    fn delete_provider(&self, provider: &str, expected: &Credentials) -> Result<bool, UpdateError> {
         let _writer = WRITER
             .lock()
             .map_err(|_| AuthError::Internal("credential writer lock is unavailable"))?;
@@ -494,60 +471,16 @@ impl AuthStore {
             || Ok(format::Document::default()),
             CredentialDirectory::read,
         )?;
-        if document.providers.get("vertex") != expected.0.providers.get("vertex") {
+        if document.providers.get(provider) != expected.0.providers.get(provider) {
             return Err(UpdateError::Conflict);
         }
-        if let Some(entry) = document.providers.get_mut("vertex")
-            && update(entry)
-        {
-            directory
-                .ok_or(AuthError::Internal("configuration directory disappeared"))?
-                .write(&document)?;
-        }
-        Ok(Credentials(document))
-    }
-
-    /// 替换 Vertex 项，发布前由生命周期所有者再次核对取消与代次。
-    fn replace_vertex<G>(
-        &self,
-        expected: &Credentials,
-        replacement: format::Credential,
-        before_publish: impl FnOnce() -> Result<G, UpdateError>,
-        published: impl FnOnce(&mut G),
-    ) -> Result<Credentials, UpdateError> {
-        let _writer = WRITER
-            .lock()
-            .map_err(|_| AuthError::Internal("credential writer lock is unavailable"))?;
-        let directory = CredentialDirectory::open_or_create(&self.directory)?;
-        let mut document = directory.read()?;
-        if document.providers.get("vertex") != expected.0.providers.get("vertex") {
-            return Err(UpdateError::Conflict);
-        }
-        document.providers.insert("vertex".into(), replacement);
-        directory.write_guarded(&document, before_publish, published)?;
-        Ok(Credentials(document))
-    }
-
-    /// 重读整份文档，仅在 Vertex 项仍匹配时整条删除（含 client 材料与 token）。
-    fn delete_vertex(&self, expected: &Credentials) -> Result<(bool, Credentials), UpdateError> {
-        let _writer = WRITER
-            .lock()
-            .map_err(|_| AuthError::Internal("credential writer lock is unavailable"))?;
-        let directory = CredentialDirectory::open(&self.directory)?;
-        let mut document = directory.as_ref().map_or_else(
-            || Ok(format::Document::default()),
-            CredentialDirectory::read,
-        )?;
-        if document.providers.get("vertex") != expected.0.providers.get("vertex") {
-            return Err(UpdateError::Conflict);
-        }
-        let removed = document.providers.remove("vertex").is_some();
+        let removed = document.providers.remove(provider).is_some();
         if removed {
             directory
                 .ok_or(AuthError::Internal("configuration directory disappeared"))?
                 .write(&document)?;
         }
-        Ok((removed, Credentials(document)))
+        Ok(removed)
     }
 
     /// 临时借用当前凭据值供后台处理，回调结束即释放快照，不复制凭据内容。

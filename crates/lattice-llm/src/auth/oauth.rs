@@ -4,6 +4,7 @@
 //! ChatGPT SIWC 与 Vertex AI OAuth 共用的令牌封装、PKCE、loopback 回调、HTTPS 传输与 OIDC 验签原语。
 
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
@@ -208,10 +209,7 @@ pub(super) fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-pub(super) fn decode(
-    value: &str,
-    invalid_callback: impl Fn(&str) -> LlmError,
-) -> Result<String, LlmError> {
+fn decode(value: &str, invalid_callback: impl Fn(&str) -> LlmError) -> Result<String, LlmError> {
     let bytes = value.as_bytes();
     for (index, byte) in bytes.iter().enumerate() {
         if *byte == b'%'
@@ -225,6 +223,58 @@ pub(super) fn decode(
     urlencoding::decode(&value)
         .map(|value| value.into_owned())
         .map_err(|_| invalid_callback("invalid callback encoding"))
+}
+
+/// 校验回调地址、参数唯一性、`state` 与授权错误，返回授权码与其余参数。
+pub(super) fn parse_callback(
+    input: &SensitiveLoginUrl,
+    redirect: &str,
+    state: &str,
+    invalid_callback: impl Fn(&str) -> LlmError,
+) -> Result<(Secret, BTreeMap<String, Secret>), LlmError> {
+    if input.expose().len() > MAX_URL_BYTES || input.expose().chars().any(char::is_control) {
+        return Err(invalid_callback("invalid callback URL"));
+    }
+    let url =
+        url::Url::parse(input.expose()).map_err(|_| invalid_callback("invalid callback URL"))?;
+    let expected = url::Url::parse(redirect).expect("fixed callback URL");
+    if input.expose().split('?').next() != Some(redirect)
+        || url.origin() != expected.origin()
+        || url.path() != expected.path()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid_callback("unexpected callback address"));
+    }
+    let mut values = BTreeMap::new();
+    for pair in url.query().unwrap_or("").split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode(key, &invalid_callback)?;
+        let value = Secret(decode(value, &invalid_callback)?);
+        if values.insert(key, value).is_some() {
+            return Err(invalid_callback("duplicate callback parameter"));
+        }
+    }
+    if values.get("state").map(|value| value.0.as_str()) != Some(state) {
+        return Err(invalid_callback("state mismatch"));
+    }
+    if values.contains_key("error") {
+        return Err(invalid_callback("authorization was declined or failed"));
+    }
+    let code = values
+        .remove("code")
+        .filter(|code| !code.0.is_empty())
+        .ok_or_else(|| invalid_callback("missing authorization code"))?;
+    Ok((code, values))
+}
+
+/// `expires_in` 秒后的 RFC 3339 到期时间；非正数或溢出时为 `None`。
+pub(super) fn token_expiry(expires_in: u64, now: DateTime<Utc>) -> Option<String> {
+    let seconds = i64::try_from(expires_in)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .filter(|duration| *duration > chrono::TimeDelta::zero())?;
+    now.checked_add_signed(seconds).map(|at| at.to_rfc3339())
 }
 
 pub(super) struct Listener {

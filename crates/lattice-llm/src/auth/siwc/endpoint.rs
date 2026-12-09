@@ -16,7 +16,7 @@ use super::{
     Clock, DIRECT_SCOPE, Redaction, Secret, format,
     oauth::{
         HttpReply, OAUTH_TIMEOUT, encoded_form, oauth_configuration_error, oauth_http_request,
-        oauth_invalid_response_error, oauth_phase_error, oauth_timeout_error,
+        oauth_invalid_response_error, oauth_phase_error, oauth_timeout_error, token_expiry,
         verify_id_token_with_keys,
     },
     valid_access_token,
@@ -336,12 +336,7 @@ fn parse_token(body: &[u8], now: DateTime<Utc>) -> Result<TokenReply, LlmError> 
     }
     let reply: Reply =
         serde_json::from_slice(body).map_err(|_| invalid_response("invalid token response"))?;
-    let seconds = i64::try_from(reply.expires_in)
-        .ok()
-        .and_then(chrono::TimeDelta::try_seconds)
-        .filter(|duration| *duration > chrono::TimeDelta::zero());
-    let expires_at = seconds
-        .and_then(|duration| now.checked_add_signed(duration))
+    let expires_at = token_expiry(reply.expires_in, now)
         .ok_or_else(|| invalid_response("invalid token expiry"))?;
     let scopes: Vec<String> = reply.scope.split_whitespace().map(str::to_owned).collect();
     if !reply.token_type.eq_ignore_ascii_case("bearer")
@@ -357,7 +352,7 @@ fn parse_token(body: &[u8], now: DateTime<Utc>) -> Result<TokenReply, LlmError> 
     Ok(TokenReply {
         access_token: reply.access_token,
         refresh_token: reply.refresh_token,
-        expires_at: expires_at.to_rfc3339(),
+        expires_at,
         scopes,
     })
 }

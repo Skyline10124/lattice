@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -226,14 +229,14 @@ impl Fixture {
         }
     }
 
-    async fn start(&self) -> ChatgptLogin {
+    async fn start(&self) -> OAuthLogin {
         self.auth
             .start_login_at("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap()
     }
 
-    fn callback(&self, login: &ChatgptLogin, issued_id: bool) -> SensitiveLoginUrl {
+    fn callback(&self, login: &OAuthLogin, issued_id: bool) -> SensitiveLoginUrl {
         let parsed = url::Url::parse(login.authorization_url().expose()).unwrap();
         let values: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
         self.endpoint.claims.lock().unwrap()["nonce"] = json!(values["nonce"]);
@@ -254,14 +257,14 @@ impl Fixture {
         serde_json::from_slice(&fs::read(self.store.directory.join("auth.json")).unwrap()).unwrap()
     }
 
-    async fn finish(&self, login: &ChatgptLogin) -> Result<ProviderAuthStatus, LoginError> {
+    async fn finish(&self, login: &OAuthLogin) -> Result<ProviderAuthStatus, LoginError> {
         tokio::time::timeout(Duration::from_secs(5), login.wait())
             .await
             .unwrap()
     }
 }
 
-fn address(login: &ChatgptLogin) -> SocketAddr {
+fn address(login: &OAuthLogin) -> SocketAddr {
     let url = url::Url::parse(login.authorization_url().expose()).unwrap();
     let redirect: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
     url::Url::parse(&redirect["redirect_uri"])
@@ -270,7 +273,7 @@ fn address(login: &ChatgptLogin) -> SocketAddr {
         .unwrap()[0]
 }
 
-async fn drop_and_wait(login: ChatgptLogin) -> Result<ProviderAuthStatus, LoginError> {
+async fn drop_and_wait(login: OAuthLogin) -> Result<ProviderAuthStatus, LoginError> {
     let mut completion = login.completion.clone();
     drop(login);
     tokio::time::timeout(
@@ -566,12 +569,12 @@ async fn dropping_login_or_startup_future_does_not_leave_background_listener() {
     assert!(tokio::net::TcpListener::bind(port).await.is_ok());
     f.auth.shutdown().await.unwrap();
     let f = Fixture::new();
-    let operation = f.auth.0.operation.lock().await;
+    let operation = f.auth.0.life.operation.lock().await;
     let auth = f.auth.clone();
     let start =
         tokio::spawn(async move { auth.start_login_at("127.0.0.1:0".parse().unwrap()).await });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while f.auth.0.state.lock().unwrap().login.is_none() {
+        while !f.auth.0.life.login_active() {
             tokio::task::yield_now().await;
         }
     })
@@ -599,7 +602,7 @@ async fn cancel_queued_write(invalid_grant: bool) {
     let before = f.document();
     let (entered, queued) = oneshot::channel();
     let (release, gate) = std::sync::mpsc::channel();
-    *f.auth.0.before_login_write.lock().unwrap() = Some(Box::new(move || {
+    *f.auth.0.life.before_login_write.lock().unwrap() = Some(Box::new(move || {
         entered.send(()).unwrap();
         gate.recv_timeout(Duration::from_secs(5)).unwrap();
     }));

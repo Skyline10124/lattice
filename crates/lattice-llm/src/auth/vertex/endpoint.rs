@@ -15,7 +15,7 @@ use super::{
     Clock, Redaction, Secret, format, has_cloud_scope,
     oauth::{
         HttpReply, OAUTH_TIMEOUT, encoded_form, oauth_http_request, oauth_invalid_response_error,
-        oauth_phase_error, oauth_timeout_error, verify_id_token_with_keys,
+        oauth_phase_error, oauth_timeout_error, token_expiry, verify_id_token_with_keys,
     },
     valid_access_token,
 };
@@ -210,17 +210,6 @@ fn confirm_revocation(status: u16) -> Result<(), LlmError> {
     }
 }
 
-fn parse_expiry(expires_in: u64, now: DateTime<Utc>) -> Result<String, LlmError> {
-    let seconds = i64::try_from(expires_in)
-        .ok()
-        .and_then(chrono::TimeDelta::try_seconds)
-        .filter(|duration| *duration > chrono::TimeDelta::zero());
-    let expires_at = seconds
-        .and_then(|duration| now.checked_add_signed(duration))
-        .ok_or_else(|| invalid_response("invalid token expiry"))?;
-    Ok(expires_at.to_rfc3339())
-}
-
 fn parse_login_token(body: &[u8], now: DateTime<Utc>) -> Result<format::Tokens, LlmError> {
     #[derive(Deserialize)]
     struct Reply {
@@ -233,7 +222,8 @@ fn parse_login_token(body: &[u8], now: DateTime<Utc>) -> Result<format::Tokens, 
     }
     let reply: Reply =
         serde_json::from_slice(body).map_err(|_| invalid_response("invalid token response"))?;
-    let expires_at = parse_expiry(reply.expires_in, now)?;
+    let expires_at = token_expiry(reply.expires_in, now)
+        .ok_or_else(|| invalid_response("invalid token expiry"))?;
     let scopes: Vec<String> = reply.scope.split_whitespace().map(str::to_owned).collect();
     if !reply.token_type.eq_ignore_ascii_case("bearer")
         || !valid_access_token(&reply.access_token.0)
@@ -274,7 +264,8 @@ fn parse_refresh_token(
     }
     let reply: Reply =
         serde_json::from_slice(body).map_err(|_| invalid_response("invalid token response"))?;
-    let expires_at = parse_expiry(reply.expires_in, now)?;
+    let expires_at = token_expiry(reply.expires_in, now)
+        .ok_or_else(|| invalid_response("invalid token expiry"))?;
     let refresh_token = match reply.refresh_token {
         Some(token) => {
             if token.0.is_empty() || token.0.chars().any(char::is_control) {
@@ -492,81 +483,4 @@ fn invalid_identity(reason: &str) -> LlmError {
 }
 
 #[cfg(test)]
-pub(super) mod test_helpers {
-    use super::*;
-    use reqwest::header::HeaderMap;
-
-    pub(in crate::auth::vertex) fn parse_exchange_json(
-        body: &serde_json::Value,
-        now: DateTime<Utc>,
-    ) -> Result<UnverifiedLogin, ExchangeFailure> {
-        let reply = HttpReply {
-            status: 200,
-            headers: HeaderMap::new(),
-            body: Zeroizing::new(serde_json::to_vec(body).unwrap()),
-        };
-        exchange_reply(&reply, now)
-    }
-
-    pub(in crate::auth::vertex) fn parse_exchange_status(
-        status: u16,
-        body: &serde_json::Value,
-        now: DateTime<Utc>,
-    ) -> Result<UnverifiedLogin, ExchangeFailure> {
-        let reply = HttpReply {
-            status,
-            headers: HeaderMap::new(),
-            body: Zeroizing::new(serde_json::to_vec(body).unwrap()),
-        };
-        exchange_reply(&reply, now)
-    }
-
-    pub(in crate::auth::vertex) fn parse_refresh_status(
-        status: u16,
-        body: &serde_json::Value,
-        previous: &format::Tokens,
-        now: DateTime<Utc>,
-    ) -> Result<format::Tokens, RefreshFailure> {
-        let reply = HttpReply {
-            status,
-            headers: HeaderMap::new(),
-            body: Zeroizing::new(serde_json::to_vec(body).unwrap()),
-        };
-        refresh_reply(&reply, previous, now)
-    }
-
-    pub(in crate::auth::vertex) fn check_revocation(status: u16) -> Result<(), LlmError> {
-        confirm_revocation(status)
-    }
-
-    pub(in crate::auth::vertex) fn build_code_form(grant: &CodeGrant<'_>) -> Zeroizing<Vec<u8>> {
-        code_form(grant)
-    }
-
-    pub(in crate::auth::vertex) fn build_refresh_form(
-        client_id: &str,
-        client_secret: &str,
-        refresh_token: &str,
-    ) -> Zeroizing<Vec<u8>> {
-        refresh_form(client_id, client_secret, refresh_token)
-    }
-
-    pub(in crate::auth::vertex) fn build_revocation_form(
-        refresh_token: &str,
-    ) -> Zeroizing<Vec<u8>> {
-        revocation_form(refresh_token)
-    }
-
-    pub(in crate::auth::vertex) async fn verify_with_jwks<F, Fut>(
-        login: UnverifiedLogin,
-        client_id: &str,
-        nonce: &str,
-        jwks: F,
-    ) -> Result<(format::Account, format::Tokens), LlmError>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<JwkSet, LlmError>>,
-    {
-        verify_login(login, client_id, nonce, jwks).await
-    }
-}
+mod tests;

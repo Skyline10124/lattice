@@ -1,7 +1,9 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
+use super::oauth::Phase;
 use super::*;
+use crate::auth::UpdateError;
 use crate::{
     Availability, ConfigurationRequirement,
     auth::{
@@ -16,7 +18,10 @@ use futures::{
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::Semaphore;
 

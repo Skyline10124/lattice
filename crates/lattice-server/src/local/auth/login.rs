@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use futures::future::BoxFuture;
-use lattice_llm::auth::{ChatgptLogin, LoginError, SensitiveLoginUrl, VertexLogin};
+use lattice_llm::auth::{LoginError, OAuthLogin, SensitiveLoginUrl};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinHandle};
 
 use super::AuthKey;
@@ -31,27 +31,7 @@ pub(in crate::local) trait LoginAttempt: Send + Sync {
     ) -> BoxFuture<'_, std::result::Result<lattice_llm::auth::ProviderAuthStatus, LoginError>>;
 }
 
-impl LoginAttempt for ChatgptLogin {
-    fn authorization_url(&self) -> &SensitiveLoginUrl {
-        self.authorization_url()
-    }
-    fn submit_callback(
-        &self,
-        url: SensitiveLoginUrl,
-    ) -> BoxFuture<'_, std::result::Result<(), LoginError>> {
-        Box::pin(self.submit_callback(url))
-    }
-    fn cancel(&self) {
-        self.cancel();
-    }
-    fn wait(
-        &self,
-    ) -> BoxFuture<'_, std::result::Result<lattice_llm::auth::ProviderAuthStatus, LoginError>> {
-        Box::pin(self.wait())
-    }
-}
-
-impl LoginAttempt for VertexLogin {
+impl LoginAttempt for OAuthLogin {
     fn authorization_url(&self) -> &SensitiveLoginUrl {
         self.authorization_url()
     }

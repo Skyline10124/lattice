@@ -151,14 +151,6 @@ impl RequestGateway {
         self
     }
 
-    #[cfg(test)]
-    fn with_vertex_auth(mut self, vertex_auth: VertexAuth) -> Self {
-        Arc::get_mut(&mut self.configuration)
-            .expect("测试网关尚未共享")
-            .vertex_auth = vertex_auth;
-        self
-    }
-
     /// 新句柄独占一轮的连接缓存；网关本身不跨 Turn 保存 client。
     pub fn open_turn(&self) -> GatewayTurn {
         GatewayTurn {
