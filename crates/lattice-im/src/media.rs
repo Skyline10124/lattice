@@ -366,12 +366,7 @@ mod tests {
 
         fn acknowledge(&self, _inbound_ids: &[InboundId]) {}
 
-        async fn send_message(
-            &self,
-            _chat: &ChatKey,
-            _text: &str,
-            _entities: &[crate::telegram::TelegramMessageEntity],
-        ) -> Result<(), TelegramApiError> {
+        async fn send_message(&self, _chat: &ChatKey, _text: &str) -> Result<(), TelegramApiError> {
             Ok(())
         }
 
@@ -388,7 +383,23 @@ mod tests {
             _chat: &ChatKey,
             _draft_id: i64,
             _text: &str,
-            _entities: &[crate::telegram::TelegramMessageEntity],
+            _can_stop: bool,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn send_rich_message(
+            &self,
+            _chat: &ChatKey,
+            _html: &str,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn send_rich_message_draft(
+            &self,
+            _chat: &ChatKey,
+            _draft_id: i64,
+            _html: &str,
             _can_stop: bool,
         ) -> Result<(), TelegramApiError> {
             Ok(())
