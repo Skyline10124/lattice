@@ -119,6 +119,7 @@ async fn pasted_input_waits_for_authorization_and_never_appears_in_output() {
         ..Hooks::default()
     };
     let ui = interact_with_hooks(
+        "chatgpt",
         login,
         true,
         || LoginInput::from_file(reader),
@@ -172,6 +173,7 @@ async fn browser_failure_or_headless_shows_url_only_in_stderr_and_returns_safe_j
         let mut err = Errors::default();
         let shown = err.shown.clone();
         let ui = interact(
+            "chatgpt",
             login,
             true,
             || LoginInput::from_file(reader),
@@ -230,6 +232,7 @@ async fn eof_and_ctrl_c_send_cancel_and_wait_for_the_final_result() {
         let ready = Arc::new(Notify::new());
         let input_ready = ready.clone();
         let ui = interact(
+            "chatgpt",
             login,
             true,
             || {
@@ -282,6 +285,7 @@ async fn disconnected_login_preserves_transport_class_and_points_to_status() {
     let mut err = Errors::default();
     let shown = err.shown.clone();
     let ui = interact(
+        "chatgpt",
         login,
         true,
         || LoginInput::from_file(reader),
@@ -347,6 +351,7 @@ async fn browser_capture_child() {
     let mut out = io::stdout();
     let mut err = io::stderr();
     let ui = interact(
+        "chatgpt",
         login,
         true,
         || LoginInput::from_file(reader),
@@ -433,6 +438,7 @@ async fn prompt_waits_for_hidden_echo_and_guard_lasts_until_terminal_result() {
     let writes = err.writes.clone();
     let shown = err.shown.clone();
     let ui = interact_with_hooks(
+        "chatgpt",
         login,
         true,
         || {
@@ -490,6 +496,7 @@ async fn initialization_failure_returns_before_any_paste_prompt() {
     )
     .await;
     let result = bounded(interact(
+        "chatgpt",
         login,
         true,
         || {
@@ -516,6 +523,7 @@ async fn eof_after_callback_cancels_before_the_gated_final_result() {
     let mut err = Errors::default();
     let shown = err.shown.clone();
     let ui = interact(
+        "chatgpt",
         login,
         true,
         || LoginInput::from_file(reader),
@@ -571,6 +579,7 @@ async fn terminal_result_wins_a_failed_write(callback: bool) {
         ..Hooks::default()
     };
     let ui = interact_with_hooks(
+        "chatgpt",
         login,
         true,
         || LoginInput::from_file(reader),

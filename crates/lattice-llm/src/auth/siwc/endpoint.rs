@@ -1,26 +1,34 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{future::Future, time::Duration};
+use std::future::Future;
+#[cfg(test)]
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+#[cfg(test)]
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::{Clock, DIRECT_SCOPE, Redaction, Secret, format, valid_access_token};
-use crate::{LlmError, transport};
-use jsonwebtoken::{
-    Algorithm, DecodingKey, Validation,
-    jwk::{AlgorithmParameters, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
+use super::{
+    Clock, DIRECT_SCOPE, Redaction, Secret, format,
+    oauth::{
+        HttpReply, OAUTH_TIMEOUT, encoded_form, oauth_configuration_error, oauth_http_request,
+        oauth_invalid_response_error, oauth_phase_error, oauth_timeout_error,
+        verify_id_token_with_keys,
+    },
+    valid_access_token,
 };
+use crate::{LlmError, transport};
+#[cfg(test)]
+use jsonwebtoken::jwk::Jwk;
+use jsonwebtoken::{Algorithm, jwk::JwkSet};
 
 const ISSUER: &str = "https://auth.openai.com";
 const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const DISCOVERY_URL: &str = "https://auth.openai.com/.well-known/openid-configuration";
-const TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
 struct RefreshGrant<'a> {
     client_id: &'a str,
@@ -107,12 +115,6 @@ pub(super) struct HttpTokenEndpoint {
     clock: Clock,
 }
 
-struct HttpReply {
-    status: u16,
-    headers: HeaderMap,
-    body: Zeroizing<Vec<u8>>,
-}
-
 impl HttpTokenEndpoint {
     pub(super) fn new(roots: Vec<reqwest::Certificate>, clock: Clock) -> Self {
         Self { roots, clock }
@@ -123,87 +125,8 @@ impl HttpTokenEndpoint {
         url: &str,
         form: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<HttpReply, LlmError> {
-        tokio::time::timeout(TIMEOUT, async {
-            let roots = self.roots.clone();
-            let address = url.to_owned();
-            let client = tokio::task::spawn_blocking(move || {
-                if roots.is_empty() {
-                    return Err(configuration("no usable TLS root certificates"));
-                }
-                let builder = reqwest::Client::builder()
-                    .https_only(true)
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .tls_certs_only(roots)
-                    .timeout(TIMEOUT)
-                    .connect_timeout(TIMEOUT)
-                    .read_timeout(TIMEOUT)
-                    .user_agent(transport::user_agent(None));
-                crate::client::pin_http_client(&address, builder)
-                    .map_err(|error| match error {
-                        net_guard::NetGuardError::Config { .. } => {
-                            configuration("OAuth network policy rejected the endpoint")
-                        }
-                        net_guard::NetGuardError::Dns { .. } => LlmError::Transport {
-                            message: "ChatGPT OAuth DNS resolution failed".into(),
-                            retryable: true,
-                        },
-                    })?
-                    .build()
-                    .map_err(|_| configuration("cannot build OAuth HTTP client"))
-            })
-            .await
-            .map_err(|_| configuration("OAuth client worker failed"))??;
-            let request = match form {
-                Some(form) => client
-                    .post(url)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .body(bytes::Bytes::from_owner(form)),
-                None => client.get(url),
-            };
-            let response = request
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(network_error)?;
-            read_reply(response).await
-        })
-        .await
-        .map_err(|_| timeout_error())?
+        oauth_http_request(&self.roots, url, form, "ChatGPT").await
     }
-}
-
-async fn read_reply(mut response: reqwest::Response) -> Result<HttpReply, LlmError> {
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(invalid_response("response exceeds 1 MiB"));
-    }
-    let mut body = Zeroizing::new(Vec::new());
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        if error.is_timeout() {
-            timeout_error()
-        } else {
-            LlmError::Transport {
-                message: "ChatGPT OAuth response body could not be read".into(),
-                retryable: true,
-            }
-        }
-    })? {
-        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-            return Err(invalid_response("response exceeds 1 MiB"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(HttpReply {
-        status,
-        headers,
-        body,
-    })
 }
 
 impl TokenEndpoint for HttpTokenEndpoint {
@@ -267,7 +190,7 @@ impl TokenEndpoint for HttpTokenEndpoint {
                 refresh_token,
             };
             // 撤销的发现与 POST 共用一个总时限，任一步失败都不重试。
-            tokio::time::timeout(TIMEOUT, async {
+            tokio::time::timeout(OAUTH_TIMEOUT, async {
                 let discovery = self.request(DISCOVERY_URL, None).await?;
                 if discovery.status != 200 {
                     return Err(invalid_response("revocation discovery failed"));
@@ -325,12 +248,6 @@ impl HttpTokenEndpoint {
                 .map_err(|_| invalid_response("invalid JWKS document"))
         })
     }
-}
-
-fn encoded_form(pairs: &[(&str, &str)]) -> Zeroizing<Vec<u8>> {
-    let mut form = url::form_urlencoded::Serializer::new(String::new());
-    form.extend_pairs(pairs.iter().copied());
-    Zeroizing::new(form.finish().into_bytes())
 }
 
 fn code_form(grant: &CodeGrant<'_>) -> Zeroizing<Vec<u8>> {
@@ -521,34 +438,19 @@ fn endpoint_error(
 }
 
 fn configuration(message: &str) -> LlmError {
-    LlmError::Config {
-        message: format!("ChatGPT OAuth: {message}"),
-    }
+    oauth_configuration_error("ChatGPT", message)
 }
 
 fn phase_error(error: LlmError, phase: &str) -> LlmError {
-    crate::client::redact_error_with(error, |message| format!("ChatGPT {phase}: {message}"))
+    oauth_phase_error("ChatGPT", error, phase)
 }
 
 fn invalid_response(message: &str) -> LlmError {
-    LlmError::Other(format!("ChatGPT OAuth failed: {message}"))
+    oauth_invalid_response_error("ChatGPT", message)
 }
 
 fn timeout_error() -> LlmError {
-    LlmError::Timeout {
-        message: "ChatGPT OAuth did not finish within 30 seconds".into(),
-    }
-}
-
-fn network_error(error: reqwest::Error) -> LlmError {
-    if error.is_timeout() {
-        timeout_error()
-    } else {
-        LlmError::Transport {
-            message: "ChatGPT OAuth network request failed".into(),
-            retryable: error.is_connect() || error.is_request() || error.is_body(),
-        }
-    }
+    oauth_timeout_error("ChatGPT")
 }
 
 fn exchange_reply(
@@ -638,76 +540,26 @@ fn verify_with_keys(
     kid: &str,
     keys: &JwkSet,
 ) -> Result<format::Account, LlmError> {
-    let mut matching = keys
-        .keys
-        .iter()
-        .filter(|key| key.common.key_id.as_deref() == Some(kid));
-    let key = matching
-        .next()
-        .ok_or_else(|| invalid_identity("unknown key ID"))?;
-    if matching.next().is_some() {
-        return Err(invalid_identity("ambiguous key ID"));
-    }
-    validate_identity_key(key)?;
-    let decoding = DecodingKey::from_jwk(key).map_err(|_| invalid_identity("invalid RSA key"))?;
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.leeway = 5;
-    validation.validate_exp = true;
-    validation.validate_nbf = true;
-    validation.set_required_spec_claims(&["iss", "aud", "sub", "exp"]);
-    validation.set_issuer(&[ISSUER]);
-    validation.set_audience(&[client_id]);
-    let claims = jsonwebtoken::decode::<Claims>(token, &decoding, &validation)
-        .map_err(|_| invalid_identity("signature or claims validation failed"))?
-        .claims;
-    if claims.sub.0.is_empty() || claims.email.is_empty() || claims.nonce.0 != nonce {
-        return Err(invalid_identity("invalid identity or nonce"));
-    }
-    Ok(format::Account {
-        subject: claims.sub,
-        email: claims.email,
-    })
-}
-
-fn validate_identity_key(key: &Jwk) -> Result<(), LlmError> {
-    if !matches!(key.algorithm, AlgorithmParameters::RSA(_))
-        || key
-            .common
-            .key_algorithm
-            .is_some_and(|alg| alg != KeyAlgorithm::RS256)
-        || key
-            .common
-            .public_key_use
-            .as_ref()
-            .is_some_and(|usage| *usage != PublicKeyUse::Signature)
-        || key
-            .common
-            .key_operations
-            .as_ref()
-            .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
-    {
-        return Err(invalid_identity("key is not an RS256 signing key"));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct Claims {
-    #[serde(rename = "iss")]
-    _issuer: Secret,
-    sub: Secret,
-    nonce: Secret,
-    email: String,
-    #[serde(rename = "exp")]
-    _expiry: u64,
-    #[serde(rename = "nbf", default)]
-    _not_before: Option<u64>,
+    verify_id_token_with_keys(
+        token,
+        &[ISSUER],
+        client_id,
+        nonce,
+        kid,
+        keys,
+        invalid_identity,
+    )
 }
 
 fn invalid_identity(reason: &str) -> LlmError {
     LlmError::Credential {
         message: format!("ChatGPT ID token: {reason}"),
     }
+}
+
+#[cfg(test)]
+async fn read_reply(response: reqwest::Response) -> Result<HttpReply, LlmError> {
+    super::oauth::read_reply(response, "ChatGPT").await
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # lattice-llm 工作指引
 
-对外唯一的模型请求网关：五种协议适配器、provider 注册表、模型元数据、凭据与 Sign in with ChatGPT，被 `lattice-agent`、`lattice-server` 与 `xtask` 调用。
+对外唯一的模型请求网关：五种协议适配器、provider 注册表、模型元数据、凭据、Sign in with ChatGPT 与 Vertex AI OAuth，被 `lattice-agent`、`lattice-server` 与 `xtask` 调用。
 
 ## 模块
 
@@ -13,7 +13,7 @@
 | `src/protocol/` | 五种协议适配器、请求编码、features、用量换算与消息投影 |
 | `src/provider/` | 内置 provider 表与 `providers.toml` 解析 |
 | `src/metadata/`、`src/models.rs`、`src/reasoning.rs` | 模型元数据、候选查询与推理档位 |
-| `src/auth/` | `auth.json`、凭据脱敏器与 Sign in with ChatGPT |
+| `src/auth/` | `auth.json`、凭据脱敏器、Sign in with ChatGPT 与 Vertex AI OAuth |
 | `src/tls.rs`、`src/client.rs`、`src/transport.rs`、`src/sse.rs`、`src/types.rs` | TLS 根、HTTP 客户端、传输错误与重发、SSE 解析与请求类型 |
 | `src/reply.rs`、`src/reply_stream.rs` | 回复累积与流包装 |
 | `src/stub.rs`、`src/testing.rs` | 测试用客户端与流辅助 |
@@ -27,7 +27,7 @@
 | 发送前预检、请求大小与回放 | [发送前检查与大小限制](../../docs/architecture/llm/protocols.md#发送前检查与大小限制)、[回放来源](../../docs/architecture/llm/protocols.md#回放来源) |
 | provider 注册表、URL 与 HTTP 传输 | [provider 配置](../../docs/architecture/llm/providers.md)、[会话存储与并发](../../docs/architecture/session/concurrency.md#输入与传输限制)、[Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md#模型请求与执行预算) |
 | 模型元数据、可用性、推理档位与计费 | [模型引用与元数据](../../docs/architecture/llm/models.md)、[推理档位](../../docs/architecture/llm/reasoning.md)、[用量、缓存与费用](../../docs/architecture/llm/usage.md) |
-| `auth.json` 与 Sign in with ChatGPT | [凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md)、[文本脱敏与诊断规整](../../docs/architecture/sanitization.md)、[重开、取消与未完成状态](../../docs/architecture/session/recovery.md#停止后台) |
+| `auth.json` 与 OAuth 登录 | [凭据、Sign in with ChatGPT 与 Vertex AI OAuth](../../docs/architecture/llm/credentials.md)、[文本脱敏与诊断规整](../../docs/architecture/sanitization.md)、[重开、取消与未完成状态](../../docs/architecture/session/recovery.md#停止后台) |
 | 工具 wire 名称与验证分层 | [ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md)、[测试工程](../../docs/development/testing.md) |
 
 ## 约束

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::auth::{AuthError, AuthStore, ChatgptAuth, Credentials};
+use crate::auth::{AuthError, AuthStore, ChatgptAuth, Credentials, VertexAuth};
 use crate::client::{self, RequestEndpoint, TurnClient};
 use crate::provider::{Auth, Provider, config::ProviderRegistry};
 use crate::reasoning::{ReasoningCapabilities, ReasoningPlan};
@@ -22,6 +22,7 @@ struct Configuration {
     roots: Vec<reqwest::Certificate>,
     roots_der: Vec<Vec<u8>>,
     chatgpt_auth: ChatgptAuth,
+    vertex_auth: VertexAuth,
     #[cfg(test)]
     metadata_url: Option<String>,
 }
@@ -46,12 +47,14 @@ impl RequestGateway {
     pub fn new(config_dir: PathBuf, roots_der: Vec<Vec<u8>>) -> Result<Self, LlmError> {
         let (roots_der, roots) = client::load_bounded_roots(roots_der);
         let chatgpt_auth = ChatgptAuth::new(AuthStore::new(config_dir.clone()), roots.clone());
+        let vertex_auth = VertexAuth::new(AuthStore::new(config_dir.clone()), roots.clone());
         Ok(Self {
             configuration: Arc::new(Configuration {
                 directory: config_dir,
                 roots,
                 roots_der,
                 chatgpt_auth,
+                vertex_auth,
                 #[cfg(test)]
                 metadata_url: None,
             }),
@@ -75,6 +78,11 @@ impl RequestGateway {
     /// 后台凭据命令与所有 Turn 共用同一个 SIWC 生命周期。
     pub fn chatgpt_auth(&self) -> ChatgptAuth {
         self.configuration.chatgpt_auth.clone()
+    }
+
+    /// 后台凭据命令与所有 Turn 共用同一个 Vertex OAuth 生命周期。
+    pub fn vertex_auth(&self) -> VertexAuth {
+        self.configuration.vertex_auth.clone()
     }
 
     /// 仅从本地读取登录与缓存状态，不使用或刷新 token。
@@ -140,6 +148,14 @@ impl RequestGateway {
         Arc::get_mut(&mut self.configuration)
             .expect("unshared test gateway")
             .metadata_url = Some(url);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_vertex_auth(mut self, vertex_auth: VertexAuth) -> Self {
+        Arc::get_mut(&mut self.configuration)
+            .expect("测试网关尚未共享")
+            .vertex_auth = vertex_auth;
         self
     }
 
@@ -386,10 +402,12 @@ impl ResolvedRequest {
                 provider: &self.provider.id,
                 model: self.target.model.model(),
                 base_url: &self.provider.base_url,
+                quota_project: self.provider.quota_project.as_deref(),
                 protocol: self.provider.protocol,
                 auth: self.provider.auth,
                 credentials: self.credentials.clone(),
                 chatgpt_auth: &self.configuration.chatgpt_auth,
+                vertex_auth: &self.configuration.vertex_auth,
                 roots: &self.configuration.roots,
                 client: self.client.clone(),
             },
@@ -461,7 +479,7 @@ fn prepare_provider(
         })?;
     let id = model.provider().as_str();
     let model_id = model.model().as_str();
-    let provider = registry
+    let mut provider = registry
         .get(id)
         .cloned()
         .ok_or_else(|| PrepareError::ProviderNotFound {
@@ -493,6 +511,15 @@ fn prepare_provider(
             availability,
             providers_path,
         });
+    }
+    if provider.auth == Auth::OauthVertex {
+        let (project, location, quota_project) = credentials
+            .as_ref()
+            .expect("就绪的 Vertex 必然持有合法凭据")
+            .vertex_endpoint()
+            .expect("就绪的 Vertex 必然持有已校验的项目与区域");
+        provider.base_url = crate::provider::vertex_base_url(project, location);
+        provider.quota_project = quota_project.map(str::to_owned);
     }
     // 没有可用根证书时 https 端点按配置错误拒绝，不回退平台根；http 端点照常。
     if !has_usable_roots {

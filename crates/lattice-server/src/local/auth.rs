@@ -3,7 +3,7 @@
 
 pub(super) mod login;
 
-pub(super) use lattice_ipc::{AuthKey, require_chatgpt};
+pub(super) use lattice_ipc::{AuthKey, require_login_provider};
 
 pub(super) fn store(home: Option<&std::path::Path>) -> super::Result<lattice_llm::auth::AuthStore> {
     Ok(lattice_llm::auth::AuthStore::new(directory(home)?))

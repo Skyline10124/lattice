@@ -328,3 +328,139 @@ async fn auth_frames_round_trip_without_changing_existing_frame_shape() {
         assert!(serde_json::from_value::<Response>(wire).is_err());
     }
 }
+
+#[tokio::test]
+async fn vertex_ipc_login_stop_logout_and_remove_follow_oauth_lifecycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let layout = lattice_session::StateLayout::in_state_root(directory.path());
+    let server = spawn_test_server(layout.clone(), Some(directory.path().into()));
+    let client = LocalClient::new(layout);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.status().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let vertex_availability = |status: local::AuthStatus| {
+        status
+            .providers
+            .into_iter()
+            .find(|row| row.provider == "vertex")
+            .unwrap()
+            .availability
+    };
+
+    // 1. 未录入 client 时，auth_login("vertex") 返回配置错误并提示 auth set vertex
+    let mut missing_login = client.auth_login("vertex").await.unwrap();
+    let missing_err = missing_login
+        .next()
+        .await
+        .err()
+        .expect("未配置 client 材料时 vertex 登录必须失败");
+    assert!(
+        missing_err.message.contains("lattice auth set vertex"),
+        "缺少 client 材料应提示执行 lattice auth set vertex：{}",
+        missing_err.message
+    );
+
+    // 2. 无需 providers.toml，录入 client 与 project 后启动 vertex 登录应下发 Google OAuth URL 且支持客户端取消
+    client
+        .auth_set(
+            "vertex",
+            serde_json::json!({
+                "client_id": "vertex-ipc-cid.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-vertex-ipc-secret",
+                "project": "demo-proj"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        vertex_availability(client.auth_status().await.unwrap()),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexLogin
+        }
+    );
+    let mut login = client.auth_login("vertex").await.unwrap();
+    let auth_url = match login.next().await.unwrap() {
+        Some(AuthLoginEvent::Authorization(url)) => url,
+        _ => panic!("预期收到 vertex 授权 URL"),
+    };
+    assert!(
+        auth_url
+            .expose()
+            .starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+        "vertex 登录应返回 Google 官方授权 URL"
+    );
+    login.cancel().await.unwrap();
+    assert!(matches!(
+        login.next().await.unwrap(),
+        Some(AuthLoginEvent::Finished(
+            local::AuthLoginOutcome::Cancelled {}
+        ))
+    ));
+
+    // 3. auth_logout("vertex") 在无 token 时返回 NotNeeded 并保留 client 材料（仍为 vertex_login）
+    assert_eq!(
+        client.auth_logout("vertex").await.unwrap(),
+        local::RevocationStatus::NotNeeded
+    );
+    assert_eq!(
+        vertex_availability(client.auth_status().await.unwrap()),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexLogin
+        }
+    );
+
+    // 4. auth_remove("vertex") 清除整条记录并返回 vertex_client
+    let removed = client.auth_remove("vertex").await.unwrap();
+    assert!(removed.removed);
+    assert_eq!(removed.revocation, Some(local::RevocationStatus::NotNeeded));
+    assert_eq!(
+        vertex_availability(client.auth_status().await.unwrap()),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexClient
+        }
+    );
+
+    // 5. 停机时取消进行中的 vertex 登录并正常释放后台实例
+    client
+        .auth_set(
+            "vertex",
+            serde_json::json!({
+                "client_id": "vertex-ipc-cid.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-vertex-ipc-secret",
+                "project": "demo-proj"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let mut stopping_login = client.auth_login("vertex").await.unwrap();
+    assert!(matches!(
+        stopping_login.next().await.unwrap(),
+        Some(AuthLoginEvent::Authorization(_))
+    ));
+    let (stopped, outcome) = tokio::join!(client.stop(), stopping_login.next());
+    assert!(
+        stopped
+            .unwrap()
+            .into_status()
+            .expect("同版本停机应返回 DaemonStatus")
+            .stopping
+    );
+    assert!(matches!(
+        outcome.unwrap(),
+        Some(AuthLoginEvent::Finished(
+            local::AuthLoginOutcome::Cancelled {}
+        ))
+    ));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

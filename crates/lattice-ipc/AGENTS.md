@@ -10,7 +10,7 @@
 | `src/drain_timeout.rs` | `--drain-timeout` 时长的解析，不进入线上格式 |
 | `src/types.rs` | 请求、响应、视图、状态、IM 载荷与错误类型 |
 | `src/models.rs` | 模型候选的查询与展示类型 |
-| `src/auth.rs` | 凭据展示类型与登录连接帧 |
+| `src/auth.rs` | 凭据展示类型、登录 provider 校验与登录连接帧 |
 | `src/ipc.rs` | 协议号与魔数、帧读写、版本无关控制帧、对端与目录核验 |
 | `src/wire_shape/`、`src/wire_shape.json` | 线上形状快照门禁 |
 
@@ -22,7 +22,7 @@
 | 分帧、魔数、超时、目录权限与对端 UID 核验 | [私有存储与持久化](../../docs/architecture/storage.md#本地访问与所有权边界)、[会话存储与并发](../../docs/architecture/session/concurrency.md#输入与传输限制) |
 | 请求、响应、视图与分页常量 | [实现模块与公开操作](../../docs/architecture/session/operations.md)、[重开、取消与未完成状态](../../docs/architecture/session/recovery.md#观察与重连)、[IM 网关](../../docs/architecture/im.md) |
 | 线上格式与协议号 | [线上形状快照门禁](../../docs/architecture/crates.md#线上形状快照门禁) |
-| 模型候选与凭据展示类型 | [模型引用与元数据](../../docs/architecture/llm/models.md#模型候选)、[凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md) |
+| 模型候选与凭据展示类型 | [模型引用与元数据](../../docs/architecture/llm/models.md#模型候选)、[凭据、Sign in with ChatGPT 与 Vertex AI OAuth](../../docs/architecture/llm/credentials.md) |
 
 ## 约束
 

@@ -16,8 +16,8 @@ status: active
 
 | 来源 | 内容 | 更新 |
 | --- | --- | --- |
-| 内置快照 | xtask 从 models.dev 生成，只含内置表 `catalog` 所列的条目 | 随版本发布，变化在 PR 中审查 |
-| 缓存 `cache/models.json` | 后台从 `https://models.dev/api.json` 拉取，保留内置表与 `providers.toml` 中 `catalog` 所列的条目，字段规则与快照相同 | 文件新于 24 小时则跳过自动拉取。缺失或更旧时在启动时拉取，成功后再隔 24 小时。失败从 1 分钟起倍增重试，上限 1 小时。`metadata.auto_refresh = false` 时跳过该次触发；`providers.toml` 无效时该次触发算作失败，按上述退避重试。每次触发都读当前配置。`lattice models refresh` 仍可立即刷新 |
+| 内置快照 | xtask 从 models.dev 生成，只含内置表 `catalog` 所列的条目；`google-vertex` 条目仅保留 Google 官方模型（过滤掉 `provider.npm` 指向非 `@ai-sdk/google-vertex` 的第三方托管模型） | 随版本发布，变化在 PR 中审查 |
+| 缓存 `cache/models.json` | 后台从 `https://models.dev/api.json` 拉取，保留内置表与 `providers.toml` 中 `catalog` 所列的条目，字段与 `google-vertex` 过滤规则与快照相同 | 文件新于 24 小时则跳过自动拉取。缺失或更旧时在启动时拉取，成功后再隔 24 小时。失败从 1 分钟起倍增重试，上限 1 小时。`metadata.auto_refresh = false` 时跳过该次触发；`providers.toml` 无效时该次触发算作失败，按上述退避重试。每次触发都读当前配置。`lattice models refresh` 仍可立即刷新 |
 | 账号目录 `cache/chatgpt-models.json` | 当前 ChatGPT 账号允许列出的模型标识与显示名；限制、输入模态、档位和价格仍取同名 openai 元数据 | 触发和生命周期见[账号模型列表](credentials.md#账号模型列表)；自动刷新按目录自己的成功时间计算 24 小时 |
 | `providers.toml` 的 `models` | 用户手写 | 用户编辑 |
 
@@ -36,10 +36,10 @@ status: active
 | 状态 | 附加字段 | 含义与提示 |
 | --- | --- | --- |
 | `ready` | — | 配置与凭据齐备，可用于模型请求 |
-| `unconfigured` | `requirement` | 尚未完成配置：`declaration` 表示 `auth = "none"` 的免凭据 provider 未在 `providers.toml` 中声明（提示写出实际 `providers.toml` 路径与 `[providers.<id>]`）；`api_key` 表示 key 类认证未在 `auth.json` 中录入凭据（提示 `lattice auth set <id>`）；`chatgpt_login` 表示 `auth = "oauth:chatgpt"` 尚未登录（提示 `lattice auth login chatgpt`） |
+| `unconfigured` | `requirement` | 尚未完成配置：`declaration` 表示 `auth = "none"` 的免凭据 provider 未在 `providers.toml` 中声明（提示写出实际 `providers.toml` 路径与 `[providers.<id>]`）；`api_key` 表示 key 类认证未在 `auth.json` 中录入凭据（提示 `lattice auth set <id>`）；`chatgpt_login` 表示 `auth = "oauth:chatgpt"` 尚未登录（提示 `lattice auth login chatgpt`）；`vertex_client` 表示 `auth = "oauth:vertex"` 尚未在 `auth.json` 中录入 Desktop OAuth client 与项目配置（提示 `lattice auth set vertex`）；`vertex_login` 表示 `auth = "oauth:vertex"` 已录入 client 与项目配置但尚未完成登录（提示 `lattice auth login vertex`） |
 | `invalid` | `reason` | `auth.json` 解析或权限失败，或模型元数据与手写档位配置无效，附具体原因 |
 
-内置表中免凭据的 provider 默认未声明，`providers.toml` 中出现对应的 `[providers.<id>]` 表（含仅写 `models` 等子表的隐式父表）即视为已声明。模型层判定先取所属 provider 的状态：provider 非 `ready` 时模型直接沿用该状态；provider 为 `ready` 时再校验该模型的推理档位配置，通过为 `ready`，出错为 `invalid`。
+内置表中免凭据的 provider 默认未声明，`providers.toml` 中出现对应的 `[providers.<id>]` 表（含仅写 `models` 等子表的隐式父表）即视为已声明；内置 `chatgpt` 与 `vertex` 无需在 `providers.toml` 中声明。模型层判定先取所属 provider 的状态：provider 非 `ready` 时模型直接沿用该状态；provider 为 `ready` 时再校验该模型的推理档位配置，通过为 `ready`，出错为 `invalid`。
 
 ## 模型候选
 

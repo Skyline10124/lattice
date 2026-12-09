@@ -1,102 +1,25 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{TimeDelta, Utc};
 use tokio::sync::{Notify, oneshot, watch};
 
-use super::{AuthError, AuthStore, Credentials, Secret, UpdateError, format};
+use super::{
+    AuthError, AuthStore, Credentials, Secret, UpdateError, format,
+    oauth::{
+        self, Clock, LoginControl, LoginError, OAuthAccessToken, Phase, Redaction,
+        RevocationStatus, SensitiveLoginUrl, valid_access_token,
+    },
+};
 use endpoint::{HttpTokenEndpoint, RefreshFailure, TokenEndpoint};
 
 mod endpoint;
 use crate::LlmError;
-pub use login::{ChatgptLogin, LoginError, SensitiveLoginUrl};
+pub use login::ChatgptLogin;
 
 const DIRECT_SCOPE: &str = "chatgpt.tokens.use.direct";
-type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
-
-fn valid_access_token(token: &str) -> bool {
-    !token.is_empty()
-        && !token.chars().any(|c| c.is_control() || c.is_whitespace())
-        && reqwest::header::HeaderValue::from_str(token).is_ok()
-}
-
-struct Redaction(Vec<Secret>);
-
-impl Redaction {
-    fn new(credentials: &Credentials) -> Self {
-        Self(
-            credentials
-                .0
-                .values()
-                .into_iter()
-                .map(|value| Secret(value.to_owned()))
-                .collect(),
-        )
-    }
-
-    fn add(&mut self, value: &str) {
-        self.0.push(Secret(value.to_owned()));
-    }
-
-    fn apply(&self, error: LlmError) -> LlmError {
-        let redactor = lattice_redact::Redactor::new(
-            self.0.iter().map(|value| value.0.as_str()),
-            lattice_redact::KnownSecretPolicy::AnyNonEmpty,
-            lattice_redact::ShapePolicy::Full,
-        );
-        crate::client::redact_error_with(error, |message| {
-            redactor.redact_diagnostic(message, crate::transport::MAX_DIAGNOSTIC_CHARS)
-        })
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum Phase {
-    Pending,
-    Cancelled,
-    Published,
-}
-
-struct LoginControl {
-    phase: Mutex<Phase>,
-    cancellation: watch::Sender<bool>,
-}
-
-impl LoginControl {
-    fn new() -> Self {
-        Self {
-            phase: Mutex::new(Phase::Pending),
-            cancellation: watch::channel(false).0,
-        }
-    }
-
-    fn cancel(&self) {
-        let mut phase = self.phase.lock().expect("login publication lock");
-        if *phase == Phase::Pending {
-            *phase = Phase::Cancelled;
-            self.cancellation.send_replace(true);
-        }
-    }
-
-    async fn cancelled(&self) {
-        let mut receiver = self.cancellation.subscribe();
-        let _ = receiver.wait_for(|cancelled| *cancelled).await;
-    }
-
-    fn is_cancelled(&self) -> bool {
-        *self.cancellation.borrow()
-    }
-
-    fn publication(&self) -> Result<MutexGuard<'_, Phase>, UpdateError> {
-        let phase = self.phase.lock().expect("login publication lock");
-        if *phase != Phase::Pending {
-            return Err(UpdateError::Conflict);
-        }
-        Ok(phase)
-    }
-}
 
 fn host_id() -> Result<Secret, LlmError> {
     let mut bytes = [0; 16];
@@ -116,35 +39,10 @@ fn failure(reason: &str) -> LlmError {
 #[derive(Clone)]
 pub struct ChatgptAuth(Arc<Manager>);
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RevocationStatus {
-    Confirmed,
-    Unconfirmed,
-    NotNeeded,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoveChatgptResult {
     pub removed: bool,
     pub revocation: RevocationStatus,
-}
-
-/// 只在请求网关内部使用；不提供 Debug 或序列化。
-pub(crate) struct AccessToken {
-    pub(crate) credentials: Arc<Credentials>,
-    generation: u64,
-}
-
-impl AccessToken {
-    pub(crate) fn authorization(&self) -> Result<reqwest::header::HeaderValue, LlmError> {
-        let (_, tokens) = material(&self.credentials)?;
-        let value = zeroize::Zeroizing::new(format!("Bearer {}", tokens.access_token.0));
-        let mut header = reqwest::header::HeaderValue::from_str(&value)
-            .map_err(|_| credential_error("invalid access token in auth.json"))?;
-        header.set_sensitive(true);
-        Ok(header)
-    }
 }
 
 struct Manager {
@@ -215,7 +113,7 @@ impl ChatgptAuth {
     }
 
     /// 每次使用前取得可用 token；等待者取消不撤销已经接纳的轮换与写回。
-    pub(crate) async fn access_token(&self) -> Result<AccessToken, LlmError> {
+    pub(crate) async fn access_token(&self) -> Result<OAuthAccessToken, LlmError> {
         let flight = {
             let mut state = self.0.state.lock().expect("SIWC state lock");
             if state.stopped || state.cleaning != 0 {
@@ -256,20 +154,25 @@ impl ChatgptAuth {
         if state.generation != generation || state.cleaning != 0 || state.stopped {
             return Err(credential_error("credentials changed before use"));
         }
-        Ok(AccessToken {
+        let credentials = flight
+            .credentials
+            .get()
+            .ok_or_else(|| credential_error("credential worker returned no material"))?
+            .clone();
+        let (_, tokens) = material(&credentials)?;
+        let token = tokens.access_token.0.clone();
+        Ok(OAuthAccessToken::new(
+            "ChatGPT",
+            &token,
+            credentials,
             generation,
-            credentials: flight
-                .credentials
-                .get()
-                .ok_or_else(|| credential_error("credential worker returned no material"))?
-                .clone(),
-        })
+        ))
     }
 
     /// 目录替换与清理的开始共用状态锁，remove 返回后旧响应不能恢复缓存。
     pub(crate) fn with_current_token<T>(
         &self,
-        token: &AccessToken,
+        token: &OAuthAccessToken,
         publish: impl FnOnce() -> T,
     ) -> Result<T, LlmError> {
         let state = self.0.state.lock().expect("SIWC state lock");

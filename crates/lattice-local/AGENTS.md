@@ -1,6 +1,6 @@
 # lattice-local 工作指引
 
-前端访问本地后台的唯一客户端门面：客户端句柄、会话观察与提交交接、SIWC 登录客户端、请求身份生成、提交前本地预检与 stderr 日志初始化，被 `lattice-cli` 与 `lattice-tui` 使用。
+前端访问本地后台的唯一客户端门面：客户端句柄、会话观察与提交交接、OAuth 登录客户端、请求身份生成、提交前本地预检与 stderr 日志初始化，被 `lattice-cli` 与 `lattice-tui` 使用。
 
 ## 模块
 
@@ -12,7 +12,7 @@
 | `src/endpoint.rs` | socket 端点、建连、对端核验与等待后台退场 |
 | `src/client.rs` | `LocalClient` 的单次请求与查询，`LocalWatch` 的持续观察 |
 | `src/operation.rs` | `LocalTurn`：提交或触发、取消、回执等待、找回与退出交接 |
-| `src/login.rs` | SIWC 登录客户端 |
+| `src/login.rs` | OAuth 登录客户端 |
 | `src/logging.rs` | 日志初始化，stdout 留给结构化输出 |
 | `src/turn_plan.rs` | 提交、投喂与上下文操作前的本地预检 |
 
@@ -23,7 +23,7 @@
 | 任何改动 | [Crate 职责与依赖边界](../../docs/architecture/crates.md)、[实现模块与公开操作](../../docs/architecture/session/operations.md)、[工程规范](../../docs/development/engineering.md) |
 | 连接寻址、已运行后台连接与 `Departure` | [私有存储与持久化](../../docs/architecture/storage.md#本地后台与访问边界)、[停止后台](../../docs/architecture/session/recovery.md#停止后台) |
 | `LocalWatch`、`LocalTurn`、取消交接与观察 idle | [重开、取消与未完成状态](../../docs/architecture/session/recovery.md)、[会话存储与并发](../../docs/architecture/session/concurrency.md#输入与传输限制) |
-| `LocalAuthLogin`、`SensitiveLoginUrl` 与 IM 凭据/重载调用 | [凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md#凭据命令)、[凭据命令与私有交换](../../docs/architecture/session/operations.md#凭据命令与私有交换)、[IM 网关](../../docs/architecture/im.md) |
+| `LocalAuthLogin`、`SensitiveLoginUrl` 与 IM 凭据/重载调用 | [凭据、Sign in with ChatGPT 与 Vertex AI OAuth](../../docs/architecture/llm/credentials.md#凭据命令)、[凭据命令与私有交换](../../docs/architecture/session/operations.md#凭据命令与私有交换)、[IM 网关](../../docs/architecture/im.md) |
 
 ## 约束
 

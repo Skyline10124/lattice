@@ -341,7 +341,7 @@ impl Fixture {
         .forget();
     }
 
-    fn start(&self) -> tokio::task::JoinHandle<Result<AccessToken, LlmError>> {
+    fn start(&self) -> tokio::task::JoinHandle<Result<OAuthAccessToken, LlmError>> {
         let auth = self.auth.clone();
         tokio::spawn(async move { auth.access_token().await })
     }
@@ -371,6 +371,7 @@ async fn inference_waits_for_refresh_publication_and_uses_its_header_and_redacti
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let auth = f.auth.clone();
+    let vertex_auth = crate::auth::VertexAuth::new(f.store.clone(), vec![]);
     let credentials = Arc::new(f.store.load().unwrap());
     let send = tokio::spawn(async move {
         let target = crate::ModelTarget::test_target("chatgpt", "model");
@@ -399,10 +400,12 @@ async fn inference_waits_for_refresh_publication_and_uses_its_header_and_redacti
                 provider: target.model.provider(),
                 model: target.model.model(),
                 base_url: &url,
+                quota_project: None,
                 protocol: crate::protocol::Protocol::Responses,
                 auth: crate::provider::Auth::OauthChatgpt,
                 credentials,
                 chatgpt_auth: &auth,
+                vertex_auth: &vertex_auth,
                 roots: &[],
                 client: Arc::default(),
             },

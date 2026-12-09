@@ -50,7 +50,7 @@ fn build_auth_headers(
         Auth::XApiKey => "x-api-key",
         Auth::XGoogApiKey => "x-goog-api-key",
         // OAuth 的认证头由每次发送前取得的 token 构造。
-        Auth::None | Auth::OauthChatgpt => return Ok(Vec::new()),
+        Auth::None | Auth::OauthChatgpt | Auth::OauthVertex => return Ok(Vec::new()),
     };
     // 面向用户的可用性已在网关 resolve 阶段统一判定，此处保留为内部不变量。
     let key = api_key.ok_or_else(|| LlmError::Config {
@@ -742,10 +742,12 @@ pub(crate) struct RequestEndpoint<'a> {
     pub(crate) provider: &'a lattice_conversation::ProviderId,
     pub(crate) model: &'a lattice_conversation::ModelId,
     pub(crate) base_url: &'a str,
+    pub(crate) quota_project: Option<&'a str>,
     pub(crate) protocol: Protocol,
     pub(crate) auth: Auth,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) chatgpt_auth: &'a crate::auth::ChatgptAuth,
+    pub(crate) vertex_auth: &'a crate::auth::VertexAuth,
     pub(crate) roots: &'a [reqwest::Certificate],
     pub(crate) client: Arc<TurnClient>,
 }
@@ -838,10 +840,10 @@ pub(crate) async fn dispatch(
     images: Arc<dyn crate::ImageSource>,
     control: StreamControl,
 ) -> Result<LlmStream, LlmError> {
-    let access_token = if endpoint.auth == Auth::OauthChatgpt {
-        Some(endpoint.chatgpt_auth.access_token().await?)
-    } else {
-        None
+    let access_token = match endpoint.auth {
+        Auth::OauthChatgpt => Some(endpoint.chatgpt_auth.access_token().await?),
+        Auth::OauthVertex => Some(endpoint.vertex_auth.access_token().await?),
+        _ => None,
     };
     let credentials = access_token.as_ref().map_or_else(
         || endpoint.credentials.clone(),
@@ -913,6 +915,9 @@ pub(crate) async fn dispatch(
     }
     if let Some(id) = client_request_id {
         req_builder = req_builder.header("x-client-request-id", id);
+    }
+    if let Some(quota_project) = endpoint.quota_project {
+        req_builder = req_builder.header("x-goog-user-project", quota_project);
     }
     for (name, value) in headers {
         req_builder = req_builder.header(name, value);
@@ -2954,6 +2959,137 @@ mod tests {
                 ))
                 .count(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_attaches_quota_project_header_and_builds_vertex_generate_content_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let parser = ProtocolParser::new(Protocol::GenerateContent);
+        assert_eq!(
+            parser.endpoint_url(
+                "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/google",
+                "gemini-4-carbon",
+            ),
+            "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/google/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+        );
+        assert!(
+            build_auth_headers(Auth::OauthVertex, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!(
+            "http://127.0.0.1:{}/v1/projects/demo-proj/locations/global/publishers/google",
+            addr.port()
+        );
+        let target = crate::ModelTarget::new(
+            crate::ModelRef::parse("custom-vertex/gemini-4-carbon").unwrap(),
+        );
+        let origin = lattice_conversation::ReplayOrigin {
+            protocol: Protocol::GenerateContent,
+            provider_id: target.model.provider().clone(),
+        };
+        let request = ChatRequest {
+            target: target.clone(),
+            messages: vec![lattice_conversation::ConversationItem::Message(
+                lattice_conversation::NativeMessage::new(
+                    lattice_conversation::MessageRole::User,
+                    None,
+                    vec![lattice_conversation::MessagePart::semantic_only(
+                        lattice_conversation::MessageSemantic::Text { text: "hi".into() },
+                    )],
+                ),
+            )],
+            tools: Vec::new(),
+            client_request_id: Some("session-vertex-quota".to_owned()),
+        };
+        let body = build_protocol_request_body(
+            Protocol::GenerateContent,
+            &request,
+            None,
+            None,
+            Features::GenerateContent,
+            None,
+            &origin,
+        )
+        .unwrap();
+        let expected_len = protocol::encoding::encoded_len(&body).unwrap();
+        let tempdir = tempfile::tempdir().unwrap();
+        let chatgpt_auth = crate::auth::ChatgptAuth::new(
+            crate::auth::AuthStore::new(tempdir.path().to_path_buf()),
+            Vec::new(),
+        );
+        let vertex_auth = crate::auth::VertexAuth::new(
+            crate::auth::AuthStore::new(tempdir.path().to_path_buf()),
+            Vec::new(),
+        );
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                socket.read_exact(&mut byte).await.unwrap();
+                buf.push(byte[0]);
+            }
+            let head = String::from_utf8(buf).unwrap();
+            let body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            head
+        });
+
+        let stream = dispatch(
+            body,
+            expected_len,
+            request.client_request_id.as_deref(),
+            RequestEndpoint {
+                provider: target.model.provider(),
+                model: target.model.model(),
+                base_url: &base_url,
+                quota_project: Some("quota-proj-42"),
+                protocol: Protocol::GenerateContent,
+                auth: Auth::None,
+                credentials: Arc::default(),
+                chatgpt_auth: &chatgpt_auth,
+                vertex_auth: &vertex_auth,
+                roots: &[],
+                client: Arc::default(),
+            },
+            Arc::new(crate::NoImages),
+            StreamControl::default(),
+        )
+        .await
+        .unwrap();
+        let events: Vec<_> = stream.collect().await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                crate::types::LlmEvent::Finished {
+                    outcome: crate::ReplyOutcome::Complete { .. },
+                    ..
+                }
+            )),
+            "流式请求应正常结束：{events:?}"
+        );
+        let head = server.await.unwrap();
+        let head_lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with(
+                "POST /v1/projects/demo-proj/locations/global/publishers/google/models/gemini-4-carbon:streamGenerateContent?alt=sse HTTP/1.1"
+            ),
+            "请求路径必须匹配 Vertex generateContent 流式端点：{head}"
+        );
+        assert!(
+            head_lower.contains("x-goog-user-project: quota-proj-42\r\n"),
+            "配置 quota_project 时必须附带 x-goog-user-project 请求头：{head}"
         );
     }
 }

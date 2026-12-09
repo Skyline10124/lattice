@@ -66,7 +66,8 @@ pub struct AuthStatus {
 pub enum AuthLoginOutcome {
     SignedIn {
         status: ProviderAuthStatus,
-        catalog: AuthCatalogOutcome,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        catalog: Option<AuthCatalogOutcome>,
     },
     Cancelled {},
 }
@@ -98,13 +99,13 @@ pub enum LoginAction {
     Cancel {},
 }
 
-/// 登录与登出协议只支持内置 `chatgpt` provider。
-pub fn require_chatgpt(provider: &str) -> Result<()> {
-    if provider == "chatgpt" {
+/// 登录与登出协议只支持内置 `chatgpt` 或 `vertex` provider。
+pub fn require_login_provider(provider: &str) -> Result<()> {
+    if matches!(provider, "chatgpt" | "vertex") {
         return Ok(());
     }
     Err(LocalError::new(
         LocalErrorKind::BadRequest,
-        "login and logout require the built-in chatgpt provider",
+        "login and logout require the built-in chatgpt or vertex provider",
     ))
 }

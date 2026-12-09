@@ -42,7 +42,7 @@ provider 配置、凭据与模型元数据是用户级的全局状态，由后�
 | 协议适配器（网关内部） | 按协议与 features 构造请求、解析流式事件、换算用量；把线上事件翻译为部件增量，交给回复组装 |
 | provider 注册表（网关内部） | 合并内置表与 `providers.toml`，记录声明事实并校验字段，按 `id` 找到 provider |
 | 元数据（网关内部） | 合并内置快照、缓存与 `providers.toml` 中手写的元数据；后台定时刷新缓存 |
-| 凭据库（网关内部） | 读写 `auth.json`；SIWC 的登录、刷新与撤销 |
+| 凭据库（网关内部） | 读写 `auth.json`；SIWC 与 Vertex AI OAuth 的登录、刷新与撤销 |
 | 可用性与请求准备（网关内部） | 统一判定 provider 与模型的可用性（`ready`、`unconfigured`、`invalid`）；`model_supported_efforts` 只读取 `providers.toml`、模型元数据与 provider features 而不读取凭据；`GatewayTurn::prepare` 单次读取配置与凭据完成提交准入核对 |
 | 后台（`lattice-server`） | `configure` 加载 profile 并经无凭据档位能力查询计算会话设置；提交时使用会话设置，经请求网关完成模型与凭据准备；执行中经请求网关发出模型请求；提供凭据、登录、模型候选与元数据刷新的命令和查询 |
 | 前端（CLI、TUI） | 发起会话配置与任务提交；凭据录入与登录只负责界面，经私有 IPC 交给后台 |
@@ -60,7 +60,7 @@ provider 配置、凭据与模型元数据是用户级的全局状态，由后�
 | [models.md](models.md) | 模型引用、元数据来源与合并、可用性判定及模型候选查询 |
 | [reasoning.md](reasoning.md) | 可用推理档位的推导、token 预算与各协议档位映射 |
 | [usage.md](usage.md) | 用量换算、缓存的开启与检测，以及费用估算与价格表比对 |
-| [credentials.md](credentials.md) | `auth.json`、凭据命令与 Sign in with ChatGPT 登录、刷新、登出及账号模型列表 |
+| [credentials.md](credentials.md) | `auth.json`、凭据命令、Sign in with ChatGPT（含账号模型列表）与 Vertex AI OAuth 登录、刷新及登出 |
 
 ## 限制
 
@@ -70,7 +70,7 @@ provider 配置、凭据与模型元数据是用户级的全局状态，由后�
 | `auth.json` | 最多 1 MiB；key 1～16,384 字节 | 沿用现有连接材料的 key 上限 |
 | models.dev 拉取 | 响应最多 32 MiB，30 秒内读完 | 2026-10-24 的 `api.json` 约 5.9 MB |
 | ChatGPT 账号目录 | GET 响应最多 32 MiB，连接准备至读完不超过 30 秒；本地缓存读取和发布最多 32 MiB | 复用元数据拉取边界；凭据刷新沿用自身时限 |
-| SIWC 刷新余量 | 剩余有效期短于 300 秒时刷新 | access token 有效期 1 小时；余量覆盖发请求的时间与时钟偏差 |
+| OAuth 刷新余量 | 剩余有效期短于 300 秒时刷新 | SIWC 与 Vertex AI OAuth 的 access token 有效期均为 1 小时；余量覆盖发请求的时间与时钟偏差 |
 
 Turn deadline 的范围由[会话合同](../session/concurrency.md#输入与传输限制)维护。
 

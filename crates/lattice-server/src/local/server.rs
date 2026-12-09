@@ -399,6 +399,13 @@ impl Backend {
             .map_err(|error| ApiError::Configuration(error.clone()).into())
     }
 
+    fn vertex_auth(&self) -> Result<lattice_llm::auth::VertexAuth> {
+        self.gateway
+            .as_ref()
+            .map(|gateway| gateway.vertex_auth())
+            .map_err(|error| ApiError::Configuration(error.clone()).into())
+    }
+
     pub(super) fn begin_stop(&self) {
         let pending_component_waiters = {
             let mut state = lock(&self.admission);
@@ -424,6 +431,7 @@ impl Backend {
         self.metadata.stop();
         if let Ok(gateway) = &self.gateway {
             gateway.chatgpt_auth().stop_logins();
+            gateway.vertex_auth().stop_logins();
         }
         self.changed.send_modify(|v| *v += 1);
     }
@@ -1567,6 +1575,17 @@ impl Backend {
                         revocation: Some(super::presentation::revocation_status(result.revocation)),
                     }));
                 }
+                if provider == "vertex" {
+                    let result = self
+                        .vertex_auth()?
+                        .remove()
+                        .await
+                        .map_err(super::auth::error)?;
+                    return Ok(Response::AuthRemoved(AuthRemoval {
+                        removed: result.removed,
+                        revocation: Some(super::presentation::revocation_status(result.revocation)),
+                    }));
+                }
                 let auth = super::auth::store(self.home.as_deref())?;
                 blocking(move || {
                     let removed = auth.remove_api_key(&provider).map_err(super::auth::error)?;
@@ -1578,12 +1597,20 @@ impl Backend {
                 .await
             }
             Request::AuthLogout { provider } => {
-                super::auth::require_chatgpt(&provider)?;
-                let revocation = self
-                    .chatgpt_auth()?
-                    .logout()
-                    .await
-                    .map_err(super::auth::error)?;
+                super::auth::require_login_provider(&provider)?;
+                let revocation = match provider.as_str() {
+                    "chatgpt" => self
+                        .chatgpt_auth()?
+                        .logout()
+                        .await
+                        .map_err(super::auth::error)?,
+                    "vertex" => self
+                        .vertex_auth()?
+                        .logout()
+                        .await
+                        .map_err(super::auth::error)?,
+                    _ => unreachable!("已校验登出 provider 仅限 chatgpt 或 vertex"),
+                };
                 Ok(Response::AuthLoggedOut(AuthLoggedOut {
                     revocation: super::presentation::revocation_status(revocation),
                 }))
@@ -2125,7 +2152,11 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
     };
     let mut writer = ipc::ResponseWriter::default();
     if let Request::AuthLogin { provider } = request {
-        let auth = super::auth::require_chatgpt(&provider).and_then(|()| {
+        enum LoginBackend {
+            Chatgpt(lattice_llm::auth::ChatgptAuth),
+            Vertex(lattice_llm::auth::VertexAuth),
+        }
+        let prepared = super::auth::require_login_provider(&provider).and_then(|()| {
             if backend.status().stopping {
                 Err(LocalError::new(
                     LocalErrorKind::Stopping,
@@ -2134,11 +2165,16 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
             } else {
                 let providers_path =
                     super::auth::directory(backend.home.as_deref())?.join("providers.toml");
-                backend.chatgpt_auth().map(|auth| (auth, providers_path))
+                let auth = match provider.as_str() {
+                    "chatgpt" => LoginBackend::Chatgpt(backend.chatgpt_auth()?),
+                    "vertex" => LoginBackend::Vertex(backend.vertex_auth()?),
+                    _ => unreachable!("已校验登录 provider 仅限 chatgpt 或 vertex"),
+                };
+                Ok((auth, providers_path))
             }
         });
-        return match auth {
-            Ok((auth, providers_path)) => {
+        return match prepared {
+            Ok((LoginBackend::Chatgpt(auth), providers_path)) => {
                 let metadata = backend.metadata.clone();
                 super::auth::login::exchange(
                     stream,
@@ -2147,7 +2183,7 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
                     move || {
                         let metadata = metadata.clone();
                         Box::pin(async move {
-                            match metadata.refresh_chatgpt().await {
+                            Some(match metadata.refresh_chatgpt().await {
                                 Ok(model_count) => {
                                     super::auth::login::AuthCatalogOutcome::Refreshed {
                                         model_count,
@@ -2156,10 +2192,16 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
                                 Err(error) => super::auth::login::AuthCatalogOutcome::Failed {
                                     warning: error.message,
                                 },
-                            }
+                            })
                         })
                     },
                 )
+                .await
+            }
+            Ok((LoginBackend::Vertex(auth), providers_path)) => {
+                super::auth::login::exchange(stream, &providers_path, auth.start_login(), || {
+                    Box::pin(async { None })
+                })
                 .await
             }
             Err(error) => writer.write(&mut stream, &Response::Error(error)).await,
@@ -2571,14 +2613,15 @@ async fn serve_with_backend_and_service(
             tail_backend.components.shutdown().await;
 
             // 第 4 步（尾段 1）：元数据调度任务、在途元数据刷新与认证关闭共用 5 秒上限。
-            // 三项各自以同一期限包裹：到期只停止等待尚未结束的一项，已经返回的错误照常记录。
+            // 各项各自以同一期限包裹：到期只停止等待尚未结束的一项，已经返回的错误照常记录。
             let tail_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let auth = tail_backend.chatgpt_auth().ok();
+            let chatgpt_auth = tail_backend.chatgpt_auth().ok();
+            let vertex_auth = tail_backend.vertex_auth().ok();
             let metadata = tail_backend.metadata.clone();
             #[cfg(test)]
             let metadata_drain_backend = tail_backend.clone();
             drop(tail_backend);
-            let (meta_join, _, auth_res) = tokio::join!(
+            let (meta_join, _, chatgpt_auth_res, vertex_auth_res) = tokio::join!(
                 tokio::time::timeout_at(tail_deadline, metadata_task),
                 tokio::time::timeout_at(tail_deadline, async move {
                     metadata.drain().await;
@@ -2586,7 +2629,13 @@ async fn serve_with_backend_and_service(
                     tests::pause(&metadata_drain_backend.gates.metadata_drain).await;
                 }),
                 tokio::time::timeout_at(tail_deadline, async move {
-                    match auth {
+                    match chatgpt_auth {
+                        Some(auth) => auth.shutdown().await,
+                        None => Ok(()),
+                    }
+                }),
+                tokio::time::timeout_at(tail_deadline, async move {
+                    match vertex_auth {
                         Some(auth) => auth.shutdown().await,
                         None => Ok(()),
                     }
@@ -2598,10 +2647,16 @@ async fn serve_with_backend_and_service(
                     LocalError::new(LocalErrorKind::Internal, "元数据调度任务异常终止")
                 });
             }
-            if let Ok(Err(error)) = auth_res {
+            if let Ok(Err(error)) = chatgpt_auth_res {
                 tail_failure.get_or_insert_with(|| {
                     let mapped = super::auth::error(error);
                     LocalError::new(mapped.kind, "关闭 ChatGPT 认证服务时后台工作任务失败")
+                });
+            }
+            if let Ok(Err(error)) = vertex_auth_res {
+                tail_failure.get_or_insert_with(|| {
+                    let mapped = super::auth::error(error);
+                    LocalError::new(mapped.kind, "关闭 Vertex 认证服务时后台工作任务失败")
                 });
             }
             tail_failure

@@ -24,7 +24,7 @@ async fn exchange<A: LoginAttempt>(
         stream,
         std::path::Path::new(TEST_PROVIDERS_PATH),
         start,
-        || Box::pin(async { AuthCatalogOutcome::Refreshed { model_count: 0 } }),
+        || Box::pin(async { Some(AuthCatalogOutcome::Refreshed { model_count: 0 }) }),
     )
     .await
 }
@@ -279,11 +279,12 @@ async fn browser_completion_needs_no_frontend_message_and_wins_late_cancel() {
 #[tokio::test]
 async fn saved_login_waits_for_the_directory_result_and_directory_failure_keeps_it_signed_in() {
     for expected in [
-        AuthCatalogOutcome::Refreshed { model_count: 0 },
-        AuthCatalogOutcome::Refreshed { model_count: 2 },
-        AuthCatalogOutcome::Failed {
+        Some(AuthCatalogOutcome::Refreshed { model_count: 0 }),
+        Some(AuthCatalogOutcome::Refreshed { model_count: 2 }),
+        Some(AuthCatalogOutcome::Failed {
             warning: "directory unavailable".into(),
-        },
+        }),
+        None,
     ] {
         let (mut login, server) = open_login().await;
         let (attempt, _callbacks) = attempt();
@@ -518,7 +519,10 @@ async fn login_success_frame_converts_provider_auth_status_variants_and_fields()
             panic!("登录成功帧必须返回转换后的 ProviderAuthStatus");
         };
         assert_eq!(status, expected_status);
-        assert_eq!(catalog, AuthCatalogOutcome::Refreshed { model_count: 0 });
+        assert_eq!(
+            catalog,
+            Some(AuthCatalogOutcome::Refreshed { model_count: 0 })
+        );
         bounded(task).await.unwrap().unwrap();
     }
 }

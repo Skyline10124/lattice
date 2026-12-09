@@ -16,7 +16,7 @@
 | `src/local/error.rs`、`src/local/presentation.rs` | 后台错误到 IPC 错误的映射，领域类型到 IPC 展示类型的转换 |
 | `src/local/server.rs` | `serve`：连接处理、请求分发、视图推送与有界停机 |
 | `src/local/service.rs` | 进程内服务门面 `Service` 与只读观察句柄 `InProcessTurn` |
-| `src/local/auth.rs`、`src/local/auth/login.rs` | 凭据命令与 SIWC 登录交换 |
+| `src/local/auth.rs`、`src/local/auth/login.rs` | 凭据命令与 OAuth 登录交换 |
 | `src/local/metadata.rs` | 模型元数据的刷新调度 |
 | `src/turn/` | Turn 准入、执行、请求组装、重试、调用分发与 Step/Turn 关闭 |
 | `src/turn/tools.rs` | 工具执行接缝 `ToolExecutor` 与测试假执行器 |
@@ -32,7 +32,7 @@
 | 提交准入、配置冻结、脱敏与重试预算 | [Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md)、[文本脱敏与诊断规整](../../docs/architecture/sanitization.md)、[会话设置](../../docs/architecture/session/settings.md) |
 | Step 事务、调用槽位、锁与故障停写 | [Step 执行与结果保存](../../docs/architecture/session/steps.md)、[会话存储与并发](../../docs/architecture/session/concurrency.md)、[私有存储与持久化](../../docs/architecture/storage.md#锁与并发语义) |
 | 找回、视图观察、取消、草稿清理与后台 `stop` | [重开、取消与未完成状态](../../docs/architecture/session/recovery.md)、[会话状态与草稿清理](../../docs/architecture/session/concurrency.md#会话状态与草稿清理) |
-| 模型候选、展示转换、元数据调度与凭据交换 | [Crate 职责与依赖边界](../../docs/architecture/crates.md#类型归属与门面传递)、[模型接入](../../docs/architecture/llm/README.md)、[模型引用与元数据](../../docs/architecture/llm/models.md#元数据的来源与合并)、[凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md) |
+| 模型候选、展示转换、元数据调度与凭据交换 | [Crate 职责与依赖边界](../../docs/architecture/crates.md#类型归属与门面传递)、[模型接入](../../docs/architecture/llm/README.md)、[模型引用与元数据](../../docs/architecture/llm/models.md#元数据的来源与合并)、[凭据、Sign in with ChatGPT 与 Vertex AI OAuth](../../docs/architecture/llm/credentials.md) |
 | 工具执行接缝、目录冻结与测试假工具 | [Step 执行与结果保存](../../docs/architecture/session/steps.md#调用槽位)、[Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md#执行配置冻结)、[ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md)、[测试工程](../../docs/development/testing.md) |
 
 ## 约束

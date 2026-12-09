@@ -26,9 +26,10 @@ status: active
 | `x-api-key` | `x-api-key: <key>` |
 | `x-goog-api-key` | `x-goog-api-key: <key>` |
 | `oauth:chatgpt` | `Authorization: Bearer <access token>`，见 [Sign in with ChatGPT](credentials.md#sign-in-with-chatgpt) |
+| `oauth:vertex` | `Authorization: Bearer <access token>`；`auth.json` 中 `vertex` 配置了 `quota_project` 时附加 `x-goog-user-project: <quota_project>`，见 [Vertex AI OAuth](credentials.md#vertex-ai-oauth) |
 | `none` | 不带认证头，用于本地服务 |
 
-请求头只有认证头、协议要求的头（`anthropic-version`）与[会话合同](../session/concurrency.md#输入与传输限制)列出的通用头；认证头与请求路径由 `protocol` 与 `auth` 决定。
+请求头只有认证头、协议或 provider 要求的头（`anthropic-version`、配置 `quota_project` 时的 `x-goog-user-project`）与[会话合同](../session/concurrency.md#输入与传输限制)列出的通用头；认证头与请求路径由 `protocol`、`auth` 与 provider 配置决定。
 
 ### 适配器的职责
 

@@ -51,7 +51,7 @@ flowchart LR
 | 私有状态 | 公开接口之外的内部表编码、引用事务与 fsync 故障，由对应库的测试保护 |
 | fake provider 确定 | 使用与官方 provider 相同的协议与 TLS，对场景保证计数准确、回复确定、失败有界，见 [`fake_llm.rs`](../../crates/lattice-system-harness/src/fake_llm.rs) 的模块文档 |
 | 元数据 | 场景默认写入 `[metadata] auto_refresh = false`，使用内置快照或场景写入的缓存；拉取与写缓存由 `lattice-llm` 的局部测试验证，触发时机由 `lattice-server` 的局部测试验证 |
-| SIWC | `chatgpt` 的 endpoint 由产品固定，harness 场景覆盖其余 provider；SIWC 的本地逻辑由 `lattice-llm` 的局部测试验证，与 OpenAI 的交互（登录、id token 校验、刷新、登出与账号模型列表）由真实账号人工验证 |
+| OAuth 登录（SIWC / Vertex） | `chatgpt` 与 `vertex` 的 endpoint 由产品固定，harness 场景覆盖其余 provider 及 Vertex 的 ADC/metadata/`gcloud` 认证隔离；SIWC 与 Vertex 的本地逻辑由 `lattice-llm` 的局部测试验证，与 OpenAI / Google OAuth 及 Vertex AI 的实网交互由真实账号人工验证 |
 
 ### 被测二进制
 

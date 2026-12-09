@@ -16,7 +16,7 @@
 | `src/commands/daemon/store_upgrade.rs` | 会话库与 IM 台账的格式查询、确认与升级报告 |
 | `src/commands/im.rs` | `im` 子命令组 |
 | `src/commands/secret_input.rs` | 无回显终端与标准输入的秘密读取 |
-| `src/commands/auth.rs`、`src/commands/auth/` | `auth` 子命令与 SIWC 登录交互 |
+| `src/commands/auth.rs`、`src/commands/auth/` | `auth` 子命令与 ChatGPT / Vertex AI OAuth 登录交互 |
 | `src/commands/models.rs` | `models` 子命令 |
 
 ## 先读
@@ -28,7 +28,7 @@
 | 找回、重连、取消与后台托管 | [重开、取消与未完成状态](../../docs/architecture/session/recovery.md)、[本地后台与访问边界](../../docs/architecture/storage.md#本地后台与访问边界)、[宿主平台](../../docs/architecture/platform.md)、[ADR 0011](../../docs/adr/0011-im-gateway-inside-backend.md) |
 | 输出记录与退出码 | [实现模块与公开操作](../../docs/architecture/session/operations.md#实现模块与公开操作)、[退出码](../../docs/architecture/session/operations.md#退出码) |
 | `im` 子命令组与组件状态展示 | [IM 网关](../../docs/architecture/im.md) |
-| `auth` 与 `models` 子命令 | [凭据与 Sign in with ChatGPT](../../docs/architecture/llm/credentials.md#凭据命令)、[模型引用与元数据](../../docs/architecture/llm/models.md#模型候选)、[provider 配置](../../docs/architecture/llm/providers.md#endpoint-的来源) |
+| `auth` 与 `models` 子命令 | [凭据、Sign in with ChatGPT 与 Vertex AI OAuth](../../docs/architecture/llm/credentials.md#凭据命令)、[模型引用与元数据](../../docs/architecture/llm/models.md#模型候选)、[provider 配置](../../docs/architecture/llm/providers.md#endpoint-的来源) |
 | `tui` 分派 | [TUI 交互与视觉](../../docs/architecture/tui/README.md#组件接线) |
 | 场景运行与验收步骤 | [测试工程](../../docs/development/testing.md) |
 

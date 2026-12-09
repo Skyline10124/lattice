@@ -53,6 +53,7 @@ fn builtins_obey_provider_invariants() {
         net_guard::validate_base_url_static(&provider.base_url).unwrap();
         match provider.auth {
             Auth::OauthChatgpt => assert_eq!(provider.id, "chatgpt"),
+            Auth::OauthVertex => assert_eq!(provider.id, "vertex"),
             Auth::None => {
                 let url = url::Url::parse(&provider.base_url).unwrap();
                 assert!(matches!(
@@ -94,6 +95,13 @@ fn builtin_protocols_match_their_endpoints_and_auth() {
             "https://generativelanguage.googleapis.com/v1beta",
             Auth::XGoogApiKey,
             "google",
+        ),
+        (
+            "vertex",
+            Features::GenerateContent,
+            "https://aiplatform.googleapis.com/v1",
+            Auth::OauthVertex,
+            "google-vertex",
         ),
         (
             "chatgpt",
@@ -836,6 +844,124 @@ input = ["image", "text", "image", "audio", "video", "text"]
             "[providers.openai.models.m]\ninput = { text = true }",
             2,
             "必须是非空字符串数组",
+        ),
+    ] {
+        assert_invalid(source, line, expected_reason);
+    }
+}
+
+#[test]
+fn vertex_provider_config_permits_only_handwritten_models_and_validates_endpoints() {
+    let parsed = parse(
+        r#"
+[providers.vertex.models."gemini-4-carbon"]
+context = 1048576
+"#,
+    );
+    let vertex = parsed.get("vertex").unwrap();
+    assert_eq!(vertex.protocol, Protocol::GenerateContent);
+    assert_eq!(vertex.auth, Auth::OauthVertex);
+    assert_eq!(vertex.catalog.as_deref(), Some("google-vertex"));
+    assert_eq!(vertex.quota_project, None);
+    assert_eq!(vertex.models["gemini-4-carbon"].context, Some(1_048_576));
+
+    // 空表也允许（与 chatgpt 行为一致），project/location 单一归属 auth.json。
+    assert!(parse("[providers.vertex]").get("vertex").is_some());
+
+    // 校验官方 URL 合成与合法/非法 GCP project ID / location。
+    let global_url = super::vertex_base_url("my-gcp-project", "global");
+    assert_eq!(
+        global_url,
+        "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/google"
+    );
+    assert_eq!(
+        crate::protocol::generate_content::build_stream_url(&global_url, "gemini-4-carbon"),
+        "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+    );
+    let regional_url = super::vertex_base_url("example.com:my-proj-2", "us-central1");
+    assert_eq!(
+        regional_url,
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/example.com:my-proj-2/locations/us-central1/publishers/google"
+    );
+    assert_eq!(
+        crate::protocol::generate_content::build_stream_url(&regional_url, "gemini-2.5-flash"),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/example.com:my-proj-2/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+    );
+    for ok_project in ["my-gcp-project", "example.com:my-proj-2", "a1"] {
+        assert!(
+            super::validate_gcp_project_id(ok_project).is_ok(),
+            "合法 GCP project ID 应通过：{ok_project}"
+        );
+    }
+    for bad_project in ["", "../evil", "BadUpper", "bad/quota", "1starts-digit"] {
+        assert!(
+            super::validate_gcp_project_id(bad_project).is_err(),
+            "非法 GCP project ID 应拒绝：{bad_project}"
+        );
+    }
+    for ok_location in ["global", "us-central1", "europe-west4"] {
+        assert!(
+            super::validate_vertex_location(ok_location).is_ok(),
+            "合法 Vertex location 应通过：{ok_location}"
+        );
+    }
+    for bad_location in ["", "us.central1", "US-CENTRAL1", "-global", "global-"] {
+        assert!(
+            super::validate_vertex_location(bad_location).is_err(),
+            "非法 Vertex location 应拒绝：{bad_location}"
+        );
+    }
+
+    for (source, line, expected_reason) in [
+        (
+            "[providers.vertex]\nbase_url = 'https://evil.example/v1'",
+            2,
+            "vertex only permits handwritten model metadata",
+        ),
+        (
+            "[providers.vertex]\nauth = 'bearer'",
+            2,
+            "vertex only permits handwritten model metadata",
+        ),
+        (
+            "[providers.vertex]\ncatalog = 'google'",
+            2,
+            "vertex only permits handwritten model metadata",
+        ),
+        (
+            "[providers.vertex]\nprotocol = 'generate-content'",
+            2,
+            "built-in provider protocol cannot be overridden",
+        ),
+        (
+            "[providers.vertex.features]",
+            1,
+            "vertex only permits handwritten model metadata",
+        ),
+        (
+            "[providers.vertex]\nproject = 'demo-proj'",
+            2,
+            "unknown field `project`",
+        ),
+        (
+            "[providers.vertex]\nlocation = 'global'",
+            2,
+            "unknown field `location`",
+        ),
+        (
+            "[providers.vertex]\nquota_project = 'billing-1'",
+            2,
+            "unknown field `quota_project`",
+        ),
+        (
+            "[providers.openai]\nproject = 'demo-proj'",
+            2,
+            "unknown field `project`",
+        ),
+        (
+            "[providers.openai]\nauth = 'oauth:vertex'",
+            2,
+            "oauth:vertex is reserved for vertex",
         ),
     ] {
         assert_invalid(source, line, expected_reason);

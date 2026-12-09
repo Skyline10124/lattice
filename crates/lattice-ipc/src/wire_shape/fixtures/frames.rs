@@ -584,11 +584,18 @@ pub(super) fn register(book: &mut CaseBook) {
                 "signed_in",
                 AuthLoginOutcome::SignedIn { .. } => AuthLoginOutcome::SignedIn {
                     status: provider_auth_status_full(),
-                    catalog: AuthCatalogOutcome::Refreshed { model_count: 12 },
+                    catalog: Some(AuthCatalogOutcome::Refreshed { model_count: 12 }),
                 }
             ),
             ("cancelled", AuthLoginOutcome::Cancelled {} => AuthLoginOutcome::Cancelled {}),
         }
+    );
+    book.insert(
+        "fragment/auth_login_outcome/signed_in_without_catalog",
+        &AuthLoginOutcome::SignedIn {
+            status: provider_auth_status_signed_in(),
+            catalog: None,
+        },
     );
 
     enum_fragments!(
@@ -620,9 +627,9 @@ pub(super) fn register(book: &mut CaseBook) {
                 LoginResponse::AuthLoginResult(_) => LoginResponse::AuthLoginResult(
                     AuthLoginOutcome::SignedIn {
                         status: provider_auth_status_signed_in(),
-                        catalog: AuthCatalogOutcome::Failed {
+                        catalog: Some(AuthCatalogOutcome::Failed {
                             warning: "catalog endpoint timed out".to_owned(),
-                        },
+                        }),
                     }
                 )
             ),

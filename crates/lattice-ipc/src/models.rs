@@ -14,6 +14,8 @@ pub enum ConfigurationRequirement {
     Declaration,
     ApiKey,
     ChatgptLogin,
+    VertexClient,
+    VertexLogin,
 }
 
 impl ConfigurationRequirement {
@@ -22,6 +24,8 @@ impl ConfigurationRequirement {
             Self::Declaration => "declaration",
             Self::ApiKey => "api_key",
             Self::ChatgptLogin => "chatgpt_login",
+            Self::VertexClient => "vertex_client",
+            Self::VertexLogin => "vertex_login",
         }
     }
 }

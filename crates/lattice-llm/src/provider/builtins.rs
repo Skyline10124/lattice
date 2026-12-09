@@ -30,7 +30,7 @@ const THINKING_BUDGET: ChatCompletionsFeatures = ChatCompletionsFeatures {
 };
 
 pub(super) fn providers() -> Vec<Provider> {
-    use Auth::{Bearer, None as NoAuth, OauthChatgpt, XApiKey, XGoogApiKey};
+    use Auth::{Bearer, None as NoAuth, OauthChatgpt, OauthVertex, XApiKey, XGoogApiKey};
 
     vec![
         provider(
@@ -62,6 +62,13 @@ pub(super) fn providers() -> Vec<Provider> {
             XGoogApiKey,
             Some("google"),
             Features::Interactions,
+        ),
+        provider(
+            "vertex",
+            "https://aiplatform.googleapis.com/v1",
+            OauthVertex,
+            Some("google-vertex"),
+            Features::GenerateContent,
         ),
         provider(
             "xai",
@@ -214,6 +221,7 @@ fn provider(
             .expect("built-in provider id must satisfy ProviderId invariants"),
         protocol: features.protocol(),
         base_url: base_url.to_owned(),
+        quota_project: None,
         auth,
         declared: false,
         catalog: catalog.map(str::to_owned),

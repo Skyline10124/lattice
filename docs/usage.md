@@ -66,13 +66,18 @@ lattice session cancel "$SESSION_ID"
 ## 凭据与模型
 
 ```sh
-lattice auth set anthropic          # 从无回显终端或标准输入录入 API key
-lattice auth login chatgpt          # 以 ChatGPT 订阅登录
+lattice auth set anthropic                # 从无回显终端或标准输入录入 API key
+lattice auth set vertex < client.json     # 录入 Vertex Desktop OAuth client 与项目配置
+lattice auth login chatgpt                # 以 ChatGPT 订阅登录
+lattice auth login vertex                 # 以 Vertex AI 独立 OAuth 登录
 lattice auth status
 lattice auth logout chatgpt
+lattice auth logout vertex
 lattice auth remove anthropic
+lattice auth remove vertex
 
 lattice models --provider anthropic
+lattice models --provider vertex --auth
 lattice models refresh
 ```
 

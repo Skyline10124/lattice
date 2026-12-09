@@ -1,44 +1,21 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::BTreeMap,
-    convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
-    time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
-use sha2::{Digest, Sha256};
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
+use tokio::sync::mpsc;
 
 use super::endpoint::{CodeGrant, ExchangeFailure};
+#[cfg(test)]
+use super::oauth::LOCAL_IO_TIMEOUT;
+use super::oauth::{CancelOnDrop, Listener, MAX_URL_BYTES, challenge};
 use super::*;
 use crate::auth::ProviderAuthStatus;
-
-/// 只在专用登录交互中借用，不进入 Debug、状态或通用序列化。
-pub struct SensitiveLoginUrl(Secret);
-
-impl SensitiveLoginUrl {
-    pub fn new(url: String) -> Self {
-        Self(Secret(url))
-    }
-    pub fn expose(&self) -> &str {
-        &self.0.0
-    }
-}
-
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum LoginError {
-    #[error("ChatGPT login cancelled")]
-    Cancelled,
-    #[error("{0}")]
-    Failed(#[from] LlmError),
-}
 
 /// 句柄释放即取消未提交的登录；任务由同一个 ChatgptAuth 监督并排空。
 pub struct ChatgptLogin {
@@ -179,146 +156,7 @@ impl Pending {
 }
 
 fn random_secret() -> Result<Secret, LlmError> {
-    let mut bytes = zeroize::Zeroizing::new([0; 32]);
-    getrandom::fill(&mut *bytes).map_err(|_| failure("system randomness unavailable"))?;
-    Ok(Secret(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
-}
-
-fn challenge(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
-}
-
-const MAX_URL_BYTES: usize = 16_384;
-const LOCAL_IO_TIMEOUT: Duration = Duration::from_secs(5);
-
-struct Listener {
-    listener: TcpListener,
-    redirect: String,
-    authority: String,
-    #[cfg(test)]
-    accepted: std::sync::Arc<tokio::sync::Notify>,
-}
-
-impl Listener {
-    async fn bind(address: SocketAddr) -> Result<Self, LlmError> {
-        let listener = TcpListener::bind(address)
-            .await
-            .map_err(|error| LlmError::Config {
-                message: format!(
-                    "ChatGPT callback cannot bind 127.0.0.1:{} ({:?})",
-                    address.port(),
-                    error.kind()
-                ),
-            })?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| invalid_callback("cannot inspect listener"))?
-            .port();
-        let authority = format!("127.0.0.1:{port}");
-        Ok(Self {
-            listener,
-            redirect: format!("http://{authority}/auth/callback"),
-            authority,
-            #[cfg(test)]
-            accepted: Default::default(),
-        })
-    }
-
-    fn redirect_uri(&self) -> &str {
-        &self.redirect
-    }
-
-    async fn receive(&self) -> Result<SensitiveLoginUrl, LlmError> {
-        loop {
-            let (stream, _) = self
-                .listener
-                .accept()
-                .await
-                .map_err(|_| invalid_callback("listener failed"))?;
-            #[cfg(test)]
-            self.accepted.notify_one();
-            let (sender, mut receiver) = mpsc::channel(1);
-            let authority = &self.authority;
-            let service = service_fn(|request| {
-                let result = response(request, authority, &sender);
-                async move { Ok::<_, Infallible>(result) }
-            });
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .keep_alive(false)
-                .max_headers(32)
-                .max_buf_size(MAX_URL_BYTES);
-            // hyper 先解析完整头再检查缓冲上限，因此另设包含请求行的读取预算。
-            let (read, write) = stream.into_split();
-            let stream = tokio::io::join(read.take(MAX_URL_BYTES as u64), write);
-            // 取消 receive 会同时释放已经接受但尚未读完请求的连接。
-            let _ = tokio::time::timeout(
-                LOCAL_IO_TIMEOUT,
-                builder.serve_connection(TokioIo::new(stream), service),
-            )
-            .await;
-            if let Ok(url) = receiver.try_recv() {
-                return Ok(url);
-            }
-        }
-    }
-}
-
-fn response(
-    request: Request<Incoming>,
-    authority: &str,
-    sender: &mpsc::Sender<SensitiveLoginUrl>,
-) -> Response<Full<Bytes>> {
-    let mut status = StatusCode::OK;
-    let mut text = "已收到登录回调，请返回终端查看结果。";
-    if request.uri().path() != "/auth/callback" {
-        status = StatusCode::NOT_FOUND;
-    } else if request.method() != Method::GET {
-        status = StatusCode::METHOD_NOT_ALLOWED;
-    } else {
-        let hosts = request.headers().get_all("host");
-        let mut hosts = hosts.iter();
-        let valid_host = hosts.next().and_then(|host| host.to_str().ok()) == Some(authority)
-            && hosts.next().is_none();
-        let valid_uri = request
-            .uri()
-            .scheme_str()
-            .is_none_or(|scheme| scheme == "http")
-            && request
-                .uri()
-                .authority()
-                .is_none_or(|value| value.as_str() == authority);
-        let has_body = request.headers().contains_key("transfer-encoding")
-            || request
-                .headers()
-                .get("content-length")
-                .is_some_and(|value| value != "0");
-        let path = request
-            .uri()
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("");
-        if !valid_host
-            || !valid_uri
-            || has_body
-            || path.len() > MAX_URL_BYTES
-            || sender
-                .try_send(SensitiveLoginUrl::new(format!("http://{authority}{path}")))
-                .is_err()
-        {
-            status = StatusCode::BAD_REQUEST;
-        }
-    }
-    if status != StatusCode::OK {
-        text = "登录回调无效，请返回终端查看结果。";
-    }
-    Response::builder()
-        .status(status)
-        .header("Content-Type", "text/plain; charset=utf-8")
-        .header("Cache-Control", "no-store")
-        .header("Connection", "close")
-        .body(Full::new(Bytes::from_static(text.as_bytes())))
-        .expect("static callback response")
+    oauth::random_secret("ChatGPT")
 }
 
 struct AuthorizationCode {
@@ -383,33 +221,12 @@ fn parse_callback(
 }
 
 fn decode(value: &str) -> Result<String, LlmError> {
-    let bytes = value.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'%'
-            && (bytes.get(index + 1).is_none_or(|b| !b.is_ascii_hexdigit())
-                || bytes.get(index + 2).is_none_or(|b| !b.is_ascii_hexdigit()))
-        {
-            return Err(invalid_callback("invalid callback encoding"));
-        }
-    }
-    let value = zeroize::Zeroizing::new(value.replace('+', " "));
-    urlencoding::decode(&value)
-        .map(|value| value.into_owned())
-        .map_err(|_| invalid_callback("invalid callback encoding"))
+    oauth::decode(value, invalid_callback)
 }
 
 fn invalid_callback(reason: &str) -> LlmError {
     LlmError::Credential {
         message: format!("ChatGPT callback: {reason}"),
-    }
-}
-
-struct CancelOnDrop(Option<Arc<LoginControl>>);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(control) = &self.0 {
-            control.cancel();
-        }
     }
 }
 
@@ -595,7 +412,7 @@ impl Manager {
                 .await?;
         }
         self.check_login(control)?;
-        let listener = Listener::bind(address).await?;
+        let listener = Listener::bind(address, "ChatGPT").await?;
         let pending = Pending::new(&credentials, listener.redirect_uri().into())?;
         Ok((credentials, pending, listener))
     }

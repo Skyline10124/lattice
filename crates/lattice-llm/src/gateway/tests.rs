@@ -3971,3 +3971,162 @@ async fn finish_reason_logs_completion_absence_and_redaction() {
         }
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn vertex_oauth_refreshes_expired_token_streams_text_and_tool_call_with_quota_project() {
+    use serde_json::json;
+    let directory = private_dir();
+    let now = chrono::Utc::now();
+    let auth_path = directory.path().join("auth.json");
+    // 无需任何 providers.toml，project / location / quota_project 单一归属 auth.json。
+    std::fs::write(
+        &auth_path,
+        json!({
+            "version": 1,
+            "providers": {
+                "vertex": {
+                    "type": "vertex",
+                    "client_id": "vertex-client-e2e.apps.googleusercontent.com",
+                    "client_secret": "GOCSPX-vertex-secret-e2e",
+                    "project": "demo-proj",
+                    "location": "global",
+                    "quota_project": "quota-proj-42",
+                    "account": {
+                        "subject": "google-sub-e2e",
+                        "email": "e2e@example.com"
+                    },
+                    "tokens": {
+                        "access_token": "ya29.expired-before-stream",
+                        "refresh_token": "1//vertex-e2e-refresh",
+                        "id_token": "vertex-e2e-id",
+                        "expires_at": (now - chrono::TimeDelta::minutes(5)).to_rfc3339(),
+                        "scopes": [
+                            "openid",
+                            "email",
+                            "https://www.googleapis.com/auth/cloud-platform.read-only"
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let vertex_auth = crate::auth::VertexAuth::with_test_refresh(
+        crate::auth::AuthStore::new(directory.path().into()),
+        "ya29.refreshed-vertex-bearer",
+        Arc::new(move || now),
+    );
+    let gateway = RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()])
+        .unwrap()
+        .with_vertex_auth(vertex_auth);
+    let first_turn = gateway.open_turn();
+    let second_turn = gateway.open_turn();
+    let mut resolved = first_turn
+        .resolve(&ModelTarget::test_target("vertex", "gemini-2.5-flash"))
+        .await
+        .expect("过期但已登录的 Vertex 应通过准入解析，刷新延迟到发送前");
+    assert_eq!(
+        resolved.provider.base_url,
+        "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/google",
+        "生产配置必须按 (project, location) 生成官方 Vertex 端点"
+    );
+
+    let mut server = Server::start(true).await;
+    // 仅测试内部发送入口；生产固定官方 endpoint 不提供改写开关。
+    resolved.provider.base_url = server.url.clone();
+    let sse_body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello \"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"vertex\"},{\"functionCall\":{\"id\":\"call-1\",\"name\":\"lookup\",\"args\":{\"city\":\"Tokyo\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":7}}\n\n"
+    );
+    server.respond(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse_body}",
+            sse_body.len()
+        ),
+        false,
+    );
+
+    let mut req = request("vertex");
+    req.target = ModelTarget::test_target("vertex", "gemini-2.5-flash");
+    let mut stream = resolved
+        .stream_chat(req, Arc::new(crate::NoImages), StreamControl::default())
+        .await
+        .expect("Vertex OAuth 刷新后应成功建立 generate-content 流");
+    let mut texts = String::new();
+    let mut finished_reply = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            LlmEvent::Delta(crate::LiveDelta::Text(delta)) => texts.push_str(&delta),
+            LlmEvent::Finished {
+                outcome: ReplyOutcome::Complete { message },
+                ..
+            } => {
+                finished_reply = Some(message);
+            }
+            LlmEvent::Finished { outcome, .. } => panic!("预期流正常完成，实际结局：{outcome:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(texts, "hello vertex", "流式文本增量应完整拼接");
+    let reply = finished_reply.expect("应收到完整回复结局");
+    assert!(
+        reply.as_message().parts.iter().any(|part| matches!(
+            &part.semantic,
+            lattice_conversation::MessageSemantic::ToolCall { call }
+                if call.name == "lookup" && call.arguments == json!({"city": "Tokyo"})
+        )),
+        "流式响应中的 functionCall 应解析为 ToolCall：{:?}",
+        reply.as_message().parts
+    );
+
+    let received = server.next().await;
+    assert_eq!(
+        received.path, "/v1/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+        "Vertex 应使用 generate-content 流式路径"
+    );
+    assert_eq!(
+        received.headers.get("authorization").map(String::as_str),
+        Some("Bearer ya29.refreshed-vertex-bearer"),
+        "Vertex 必须携带刷新后的 OAuth Bearer 凭据"
+    );
+    assert_eq!(
+        received
+            .headers
+            .get("x-goog-user-project")
+            .map(String::as_str),
+        Some("quota-proj-42"),
+        "配置 quota_project 时必须附加 x-goog-user-project 请求头"
+    );
+    assert!(
+        !received.headers.contains_key("x-goog-api-key"),
+        "Vertex OAuth 请求不得附带 AI Studio 的 x-goog-api-key 头"
+    );
+
+    // 网关与所有 Turn 共享同一个 VertexAuth 生命周期：shutdown 后拒绝后续发送与登出。
+    gateway.vertex_auth().shutdown().await.unwrap();
+    assert!(
+        second_turn
+            .configuration
+            .vertex_auth
+            .logout()
+            .await
+            .is_err()
+    );
+    let mut blocked_req = request("vertex");
+    blocked_req.target = ModelTarget::test_target("vertex", "gemini-2.5-flash");
+    assert!(
+        resolved
+            .stream_chat(
+                blocked_req,
+                Arc::new(crate::NoImages),
+                StreamControl::default()
+            )
+            .await
+            .is_err(),
+        "VertexAuth shutdown 后不得再发出请求"
+    );
+    assert!(server.received.try_recv().is_err());
+}
