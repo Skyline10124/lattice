@@ -80,7 +80,7 @@ status: proposed
 | CXP 网关 | LATTICE 中与 CXP 节点交互的一层（`lattice-cxp-gateway`）：解析 `nodes.toml`，每轮连接与核对节点，发出 `execute` 与 `cancel`，断线后对账 |
 | `act` 执行器 | LATTICE 的生产 `ToolExecutor`（`lattice-server`）：向模型提供 `act`，启动 `lattice-act`，把子调用交协调层记录后经 CXP 网关分发 |
 
-- CXP 以 lancet-protocol v1 的模型为核心：`node_id`、`catalog_digest`、按调用身份的严格零重放、围栏、五种结局（Succeeded、Failed、Cancelled、Deadline、Indeterminate）、回执，以及 `settle_grace_ms` 内结算与对账，语义不变。技能经 CXP 节点接入（第 9 节），不进入协议核心。
+- CXP 以 lancet-protocol v1 的模型为核心：`node_id`、`catalog_digest`、按调用身份的严格零重放、围栏、五种结局（Succeeded、Failed、Cancelled、Deadline、Indeterminate）、回执，以及 `settle_grace_ms` 内结算与对账，节点一侧的语义不变。技能经 CXP 节点接入（第 9 节），不进入协议核心。
 - 传输与帧沿用 v1：Unix 域套接字；4 字节大端长度前缀，后接 UTF-8 JSON，单帧负载至多 8 MiB；请求带 `request_id` 多路复用。
 - LATTICE 后台经 CXP 网关作为唯一的 CXP 客户端。CXP 节点由用户的 systemd 用户服务托管，网关只连接，不启动。
 
@@ -95,6 +95,7 @@ v2 相对 lancet-protocol v1 的变化：
 | `execute` | `tool` 与 `arguments` | `handle`（这次操作作用的句柄名）、`method` 与 `arguments`；`arguments` 只含普通值 |
 | `labels` | `execute` 带调用方的不透明记账标签，节点原样写入回执 | 删除。没有读取方；调用属于哪个会话、哪一轮，由 `call_id` 中的 `invocation_id` 在会话库中查到 |
 | 回执 | 带 `steps: [{tool, outcome}]` | 去掉 `steps`：一次 `execute` 就是一次操作 |
+| 调用方的等待 | 等满 `remaining_ms + settle_grace_ms` 加传输余量，仍无回复时对账；查得 `Pending` 时再等 `settle_grace_ms` 重查 | 每个在途调用一个结算期限，回复、重连与对账都在期限内完成（第 5 节） |
 | `MAX_OUTPUT_LIMIT` | 8,372,092 字节 | 按 v2 成功回复的包装重新计算：帧上限减去回执摘要上限（16 KiB）与固定包装 |
 
 ```text
@@ -180,12 +181,14 @@ nodes = ["notes"]
 
 ```text
 act 执行器.open_turn(session, workspace):
-    mounts := 网关.open(workspace)                     # 拒绝原样上报
+    期限 := 现在 + 10 秒                               # 整个准备阶段共用
+    mounts := 网关.open(workspace, 期限)               # 拒绝原样上报
     if mounts 为空: → 空目录
     desc := lattice-act 渲染的 act 说明                 # 各挂载的句柄、方法与类型，加技能索引
+                                                       # 到期仍未渲染完 → SIGKILL 该进程，拒绝
     → TurnTools { specs: [act], mounts }
 
-网关.open(workspace):
+网关.open(workspace, 期限):                            # 每一步至多等到期限，到期 → 拒绝
     mounts := nodes.toml 中匹配 workspace 的节点列表
     for m in mounts:
         连接 m.socket                                  # 失败 → 拒绝
@@ -196,13 +199,15 @@ act 执行器.open_turn(session, workspace):
     for 每个挂载的每个目录句柄:
         if 它与 LATTICE 的配置目录或状态根相同或互为祖先: → 拒绝
     → 本轮的挂载：各自的连接、node_id、catalog_digest 与 describe 结果
-拒绝：提交在接受前被拒，配置错误写明挂载名、路径与原因
+拒绝：关闭本轮已建立的连接；提交在接受前被拒，配置错误写明挂载名、路径或停在哪一步，以及原因
 ```
 
 - 路径按真实路径、以路径分量比较：`/x/a` 与 `/x/ab` 不重叠。同一 CXP 节点内的重叠由节点自己检查。
 - `act` 的 `ToolSpec`：名字为 `act`；`input_schema` 只含字符串字段 `script`；`description` 是渲染结果；`tool_identity` 是 CXP 版本与各挂载 `{ name, node_id, catalog_digest }` 的规范 JSON。目录随接受事务冻结，所以每一轮用到的节点实例与目录都记在会话库里。
 - 任一挂载不可用时整轮拒绝，不静默去掉它。
-- 每个挂载在一轮中用一条连接：开轮时建立，用到本轮结束。断开后按第 5 节重连；重连时 `node_id` 必须与开轮时相同，不同时按连不上处理。
+- 每个挂载在一轮中用一条连接：开轮时建立；开轮被拒时随即关闭，开轮成功后归这一轮的 `TurnTools`，随它释放而关闭，提交在接受前因其他原因被拒时也是如此。断开后按第 5 节重连；重连时 `node_id` 必须与开轮时相同，不同时按连不上处理。
+- 准备期限：准备期间协调层一直持有会话执行锁，Turn deadline 要到接受之后才开始计时，所以准备阶段另有期限，自 `open_turn` 开始 10 秒。读取 `nodes.toml`、各挂载的连接、`hello`、`describe` 与说明渲染共用这个期限；节点接受连接后不回复时，提交到期被拒，锁随之释放。
+- 准备期间的取消：取消载体在准备之前已经建立（[取消与退出](../architecture/session/recovery.md#取消与退出)），准备照常进行，至多到期限为止。准备成功时，轮次接受后在第一次模型请求之前看到取消，以 Cancelled 关闭，与接受前到达的其他取消相同；准备失败时提交被拒。
 
 ### 4. `act`：模型唯一的工具
 
@@ -241,6 +246,7 @@ act 的结局:
     elif 某个子调用经对账仍不确定:    Indeterminate                    # 停止批次
     elif 取消标志已触发:              Cancelled
     elif 本轮 deadline 已到:          Deadline
+    elif 某个子调用的返回数据不可取:  Failed(result_unavailable)       # 回执已过期，见第 5 节
     elif lattice-act 超出内存上限:    Failed(memory_limit_exceeded)
     elif lattice-act 异常退出:        Failed(act_runtime_error)        # 诊断写明退出状态
     elif 脚本正常 return:
@@ -249,7 +255,7 @@ act 的结局:
         # 解析或静态检查失败、运行期错误、fail()、子调用没有成功、超出子调用上限
 ```
 
-- 取消、deadline 与不确定时，`act` 执行器向 `lattice-act` 发 `SIGKILL`。
+- 取消、deadline、不确定与返回数据不可取时，`act` 执行器向 `lattice-act` 发 `SIGKILL`。
 - `script_error` 的消息写明出错的行；由子调用引起时，另写明子调用的序号、方法与它的 `ToolError`。
 
 ### 5. 子调用：先记录，再分发
@@ -287,33 +293,45 @@ sequenceDiagram
 | 阶段 | 写入内容 | 停在这里时的结论 |
 | --- | --- | --- |
 | `Dispatched` | 序号、挂载、句柄与方法；参数规范 JSON 的预览（按 UTF-8 字符边界截到 1 KiB）与完整字节数 | 结果未知 |
-| `Settled` | CXP 结局；Succeeded 带 `content` 的字节数（`content` 交给脚本，不保存）；Failed 带 `ToolError`；回执摘要中的 effect 条目与 `truncated` | 记录的结局 |
+| `Settled` | CXP 结局；返回数据：Succeeded 带 `content` 的字节数（`content` 交给脚本，不保存），Failed 带 `ToolError`，回执已过期时记为不可取；已知的 effect 条目及其完整性：完整、截断或不可取（第 7 节） | 记录的结局 |
 
 - CXP 网关把回执中的字段逐项转为 LATTICE 自己的类型，会话库只保存这些类型，不保存协议原文；CXP 升版不因此升会话库格式。
 - `act` 执行器先经协调层提交 `Dispatched`，再经网关发 `execute`；提交 `Settled` 之后，才把结果交回脚本。两次写入都是必要收尾，不受 Turn deadline 约束；写入失败按[事务失败](../architecture/session/concurrency.md#事务与一致性)处理，`act` 执行器随即结束 `act`，不再分发。
 - 每次 `act` 至多 256 个子调用。第 257 次不分发、不记录，脚本在该处中止，`act` 以 `script_error` 失败，消息写明超出子调用上限。
 - 每次 `execute`：`remaining_ms` 为本轮 deadline 的剩余时间；`output_limit` 为 `MAX_OUTPUT_LIMIT`；`catalog_digest` 为开轮时冻结的值。
-- 节点以 `rejected` 回复 `CatalogMismatch` 或 `InvalidRequest` 时，子调用记为 Failed，确定未执行；回复 `DuplicateInvocation` 时按下面的对账规则收敛。
 - 网关与 `act` 执行器都不重发子调用。
 
-中断与对账：
-
-| 情形 | 动作 | 子调用记为 |
-| --- | --- | --- |
-| 取消标志触发 | `act` 执行器让网关对在途子调用发 `cancel`，网关至多等 `settle_grace_ms` | 节点给出的结局 |
-| 到达本轮 deadline | 节点在 `remaining_ms` 耗尽后的 `settle_grace_ms` 内结算；网关至多等 `remaining_ms + settle_grace_ms` | 节点给出的结局 |
-| 两次子调用之间取消或到达 deadline | `act` 执行器直接结束 `act` | — |
-| 连接断开，或等满上限仍无回复 | 网关在 `settle_grace_ms` 内重连、核对 `node_id`、查询 `receipt` | 见下 |
+中断与对账：每个在途子调用只有一个结算期限，按网关的单调时钟计。节点承诺在预算耗尽、收到 `cancel` 或连接断开之后的 `settle_grace_ms` 内结算，所以期限从三者中最早发生的一个算起：
 
 ```text
-match receipt(call_id):
-    NeverExecuted       → Failed(not_executed)，确定未执行
-    Settled { receipt } → 回执中的结局与 effect
-    Expired { outcome } → 结局种类；effect 标为不完整
-    Pending、连不上或 node_id 不同，满 settle_grace_ms 仍如此
-                        → Indeterminate，act 随之为 Indeterminate
+结算期限 = T + settle_grace_ms + 1 秒
+    T：本轮 deadline、取消标志触发与网关发现连接断开三者中最早的时刻
+    settle_grace_ms：该挂载在 hello_ok 中报告的值
+    1 秒：传输余量，覆盖请求与回复在套接字上的传递
 ```
 
+| 情形 | 动作 |
+| --- | --- |
+| 取消标志触发 | `act` 执行器让网关对在途子调用发 `cancel` |
+| 到达本轮 deadline | 节点在 `remaining_ms` 耗尽时自行停止，网关不另发请求 |
+| 连接断开 | 节点按取消处理在途调用；网关重连、核对 `node_id`、查询 `receipt` |
+| 两次子调用之间取消或到达 deadline | `act` 执行器直接结束 `act`，没有在途子调用 |
+
+网关按下面的规则得出子调用的结算，最迟在结算期限到时得出：
+
+```text
+execute_result                                  → 其中的结局、返回数据与回执摘要
+rejected { CatalogMismatch | InvalidRequest }   → Failed，确定未执行
+rejected { DuplicateInvocation }                → 查询 receipt
+receipt → NeverExecuted                         → Failed(not_executed)，确定未执行
+receipt → Settled { receipt }                   → 回执中的结局与返回数据；effect 按回执摘要的规则截取
+receipt → Expired { outcome }                   → 结局种类；返回数据与 effect 不可取
+receipt → Pending                               → 期限之前重查
+期限到时仍没有结算（没有回复、Pending、连不上或 node_id 不同）
+                                                → Indeterminate，act 随之为 Indeterminate
+```
+
+- `Expired` 表示回执在对账之前已过节点的保留期，只剩结局种类。子调用按这个结局写入 `Settled`，返回数据与 effect 都记为不可取。结局为 Succeeded 或 Failed 时，脚本等待的返回值或原错误已不存在：`act` 执行器结束脚本，`act` 以 `result_unavailable` 失败，消息写明子调用的序号、方法、结局种类与回执已过期。其余结局按第 4 节的规则处理。
 - 后台在 `act` 中途退出时，已提交的记录照常可读；`Dispatched` 而未 `Settled` 的子调用读作结果未知，槽位按现有规则读作 `Indeterminate(NoResult)`。不事后补查（第 14 节）。
 
 ### 6. 槽位结局：一套规则
@@ -329,10 +347,10 @@ match receipt(call_id):
 | `Indeterminate` | `Indeterminate(Reported)` | 停止，Step 以 `Stop { InvocationIndeterminate }` 关闭 |
 
 - `Cancelled` 与 `Deadline` 表示执行器已经结算这次调用。`act` 只在全部子调用都已结算时返回它们，否则返回 `Indeterminate`。
-- 外部效果：有子调用记录的槽位以记录为准，`Dispatched` 而未 `Settled` 的子调用效果未知；没有子调用记录的槽位，Succeeded、Failed、Cancelled 与 Deadline 都是“可能已发生”。
+- 外部效果：有子调用记录的槽位以记录为准，effect 完整的子调用只发生了记录中的条目，其余子调用在已知条目之外可能还有（第 7 节）；没有子调用记录的槽位，Succeeded、Failed、Cancelled 与 Deadline 都是“可能已发生”。
 - `IndeterminateCause` 只剩 `NoResult` 与 `Reported`，删除 `Cancelled`。`Registered` 读作 NotExecuted、`Started` 读作 `Indeterminate(NoResult)` 的规则不变。
 - [执行中 Step 的停止原因](../architecture/session/steps.md#执行中-step-的停止原因)的第一步改为：按片段顺序找第一个停止批次的终态，Cancelled 得到 `Cancelled`，Deadline 得到 `Deadline`，`Indeterminate(Reported)` 得到 `InvocationIndeterminate { invocation_id }`。
-- Deadline 的终态与其余终态一样是必要收尾，所以一轮可能比 deadline 晚至多一个 `settle_grace_ms` 结束。
+- 到达 deadline 或取消之后，等待在途子调用结算至多用 `settle_grace_ms` 加 1 秒（第 5 节的结算期限）。之后写入的 `Settled` 与槽位终态是必要收尾，不受 deadline 约束，耗时另计。
 
 执行器契约（修订 ADR 0009 第 2 节）：
 
@@ -351,15 +369,24 @@ subcalls.settle(序号, 子调用的结算)          # 协调层补全记录并�
 - 有子调用记录的槽位，投影为 `{"content": R, "effects": E}`。R 是按上一条规则得出的投影：Succeeded 的值、Failed 的 `{"error": …}` 或固定文案。E 由子调用记录派生，不存储：
 
 ```text
-E = 按序号列出 effect 非空或未知的子调用:
-    { "call": "<挂载>.<句柄>.<方法>", "effects": [ { "handle", "kind", "changes": [ { "target", "action", "residue" } ] } ] }
-  | { "call": "<挂载>.<句柄>.<方法>", "effects": "unknown" }      # 未结算，或结局为 Indeterminate
+E = 按序号列出子调用，effect 确定完整且为空的除外:
+    { "call": "<挂载>.<句柄>.<方法>",
+      "effects": [ { "handle", "kind", "changes": [ { "target", "action", "residue" } ] } ],   # 已知条目，可能为空
+      "incomplete": "<原因>" }                                                               # 只在不完整时出现
 ```
 
-- E 不含 `diff`；回执摘要被截断的子调用，条目带 `"truncated": true`。E 的紧凑 JSON 超过 65,536 字节时，按序保留放得下的条目，末尾加 `{"omitted": <条目数>}`。
+| `incomplete` | 条件 | `effects` 列出 |
+| --- | --- | --- |
+| `indeterminate` | 记录停在 `Dispatched`，或结局为 Indeterminate | 已知的条目 |
+| `truncated` | 回执摘要被截断 | 摘要保留的条目 |
+| `unavailable` | 节点的回复没有附回执摘要，或对账时回执已过期 | 空列表 |
+
+- 有 `incomplete` 时，实际的 effect 可能多于列出的条目。几个条件同时成立时，取表中靠前的一个。
+- 确定未执行的子调用（`rejected` 的 `CatalogMismatch` 与 `InvalidRequest`，回执查得 `NeverExecuted`）effect 完整且为空。
+- E 不含 `diff`。E 的紧凑 JSON 超过 65,536 字节时，按序保留放得下的条目，末尾加 `{"omitted": <条目数>}`。
 - ContextOp：`ReplaceToolResult` 只替换 R；E 不受任何 ContextOp 改写，只随整次调用一起移出（`OmitInvocation`，或整步的 `OmitNode` 与 `ReplaceStep`）。R 与 E 的说法不一致时以 E 为准，它来自不可变的子调用记录。
 - provider 的错误标记仍只用于 Failed。
-- 显示：Step 条目带各槽位的子调用记录，每次记录提交后整条重推，观察者变慢时只少收中间版本（[ADR 0008 第 3 节](0008-backend-api-commands-view-queries.md#3-视图按会话推送现在是什么)、[第 5 节](0008-backend-api-commands-view-queries.md#5-大小交给连接层)）。TUI 在 `act` 的工具块下按序号逐行显示子调用，写作 `<挂载>.<句柄>.<方法> <参数预览> · <状态>`，状态规则同[工具行](../architecture/tui/transcript.md#正文与工具行)；已结算的子调用下列出 effect 的 `<action> <target>`。实时观察与重新打开看到同一份条目。
+- 显示：Step 条目带各槽位的子调用记录，每次记录提交后整条重推，观察者变慢时只少收中间版本（[ADR 0008 第 3 节](0008-backend-api-commands-view-queries.md#3-视图按会话推送现在是什么)、[第 5 节](0008-backend-api-commands-view-queries.md#5-大小交给连接层)）。TUI 在 `act` 的工具块下按序号逐行显示子调用，写作 `<挂载>.<句柄>.<方法> <参数预览> · <状态>`，状态规则同[工具行](../architecture/tui/transcript.md#正文与工具行)；子调用下列出已知 effect 的 `<action> <target>`，不完整时另起一行写明原因。实时观察与重新打开看到同一份条目。
 
 ### 8. `lattice-act` 的约束
 
@@ -370,9 +397,9 @@ E = 按序号列出 effect 非空或未知的子调用:
 | 系统调用 | 启动后、读取管道之前，设置 `no_new_privs` 并装入 seccomp 白名单：只允许对已打开的 fd（stdin、stdout、stderr）读写、内存的分配与释放、退出，以及运行时必需的少数调用；打开文件、建立套接字、创建进程或线程、exec 都会使进程被杀。白名单的精确列表由合同规定 |
 | 内存 | 计数的 `#[global_allocator]`：存活分配合计至多 128 MiB（134,217,728 字节），与 lancet 原 WASM 解释器的上限相同。超出时拒绝这次分配，向 stderr 写一行固定文字，以专用退出码 `_exit`；这条路径本身不分配内存 |
 | 时间 | deadline 与取消由 `act` 执行器发 `SIGKILL`；白名单保证它始终是单个进程 |
-| 回收 | 后台由 systemd 托管，后台退出时 `lattice.service` 的 cgroup 回收残留的 `lattice-act` |
+| 停机与回收 | `lattice.service` 设 `KillMode=mixed`：停机时 systemd 只向后台主进程发 SIGTERM。后台排空期间，`lattice-act` 照常运行，由 `act` 执行器在 `act` 结束、取消、deadline 或写入失败时结束；后台退出后，systemd 以 SIGKILL 回收 cgroup 中残留的 `lattice-act` |
 
-- 不设 cgroup，不设 rlimit，不改 `lattice.service`。
+- 不设 cgroup，不设 rlimit。`lattice.service` 只增加 `KillMode=mixed`：默认的 `control-group` 在停机时同时向 `lattice-act` 发 SIGTERM，在途脚本立即以 `act_runtime_error` 结束，等不到后台[排空](../architecture/session/recovery.md#停止后台)。
 - 计数的是请求的字节数，不是 RSS：碎片与二进制本身的占用不计入。
 - 绕过分配器（直接 `mmap`）须先攻破解释器；即使如此，白名单仍禁止一切 I/O，最坏是耗尽内存。
 - 白名单与 Rust 标准库、分配器和 `starlark` 的版本相关，漏掉的系统调用表现为进程被杀；测试在过滤器下运行真实脚本。
@@ -452,7 +479,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | 阶段 | 仓库 | 内容 | 验证 |
 | --- | --- | --- | --- |
 | 1 | lattice | `lattice-cxp`：v2 类型、帧、摘要、形状快照与边界门禁；不改行为 | 单元测试：帧上限、形状校验（含技能索引上限）、摘要稳定、回执摘要截断、`MAX_OUTPUT_LIMIT` 的成功回复装得进一帧；`cargo xtask crate-boundary` |
-| 2 | lattice | 逐步合入，每一步在没有 `nodes.toml` 时都不改变行为：会话库升版、投影与 TUI；`lattice-act`；CXP 网关与 `nodes.toml`；`act` 执行器 | 测试假工具覆盖新结局与升版转换；`lattice-act` 在过滤器下运行真实脚本，覆盖内存超限的退出码与 `SIGKILL`；system harness 用本仓库测试专用的假 CXP v2 节点，覆盖开轮拒绝（版本、重叠、技能索引超限）、子调用记录、取消、deadline、断连对账与崩溃后的读出 |
+| 2 | lattice | 逐步合入，每一步在没有 `nodes.toml` 时都不改变行为：会话库升版、投影与 TUI；`lattice-act`；CXP 网关与 `nodes.toml`；`act` 执行器 | 测试假工具覆盖新结局与升版转换；`lattice-act` 在过滤器下运行真实脚本，覆盖内存超限的退出码与 `SIGKILL`；system harness 用本仓库测试专用的假 CXP v2 节点，覆盖开轮拒绝（版本、重叠、技能索引超限、准备超时）、子调用记录、取消、deadline、断连对账（含回执过期）与崩溃后的读出；`fast_daemon_install` 核对 unit 中的 `KillMode=mixed` |
 | 3 | lancet | v2 节点（lancet ADR 0004）。与 LATTICE 端到端通过后合入；此前 lancet `main` 保持 v1 | 真实 `lancet-node` 与 LATTICE 的端到端 `act` |
 
 ### 14. 范围之外
@@ -500,6 +527,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | 每个子调用在会话库中另设“步” | 新概念，与 Step 冲突 |
 | 子调用作为带 InvocationId 的子槽位 | 槽位与 invocation 一一对应；子调用在回复中没有 ToolCall 片段，模型看不到它 |
 | 子调用只作为终态中的回执，进度另走临时推送 | 同一事实两条路径；崩溃后临时内容消失；参数与结果画不出来 |
+| `lattice-act` 忽略 SIGTERM，unit 保持默认的 `control-group` | 后台崩溃后，systemd 向整个 cgroup 发 SIGTERM，等满 `TimeoutStopSec`（排空上限加 30 秒）才发 SIGKILL；仍在求值的 `lattice-act` 会把重启推迟这么久 |
 | `lattice-act` 的内存用 `RLIMIT_AS`、`lattice.service` 的 `MemoryMax=` 或每次 `act` 一个 cgroup 叶组限制 | `RLIMIT_AS` 限的是地址空间；`MemoryMax=` 是后台与全部 `act` 共用的上限，限不住单个 `act`；叶组要复制 lancet 约 520 行 cgroup 代码，只为管住一个单进程的子进程 |
 | 用 FUSE 给出统一的文件视图，处理跨节点的别名 | 非特权的 `FUSE_PASSTHROUGH` 不可用（lancet ADR 0002 实测）；LATTICE 会进入文件 I/O 路径；别名问题依旧 |
 | 要求各 CXP 节点的句柄名全局唯一，冲突时报错或自动加前缀 | 挂载名下的命名空间更简单；别名问题仍要按真实路径核对 |
@@ -525,6 +553,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `lattice-context`、`lattice-llm` | 有子调用记录的槽位投影为 `{content, effects}`；新增两条固定文案；上下文大小计入 effects |
 | `lattice-ipc` | Step 条目中槽位的形状变化，协议版本递增 |
 | `lattice-tui` | 子调用行与新结局的显示 |
+| `lattice-cli` | `daemon install` 写入的 unit 增加 `KillMode=mixed`；`install.sh` 升级时会重新执行 `lattice daemon install`，已安装的 unit 随之更新 |
 | `xtask` | 第 12 节的门禁 |
 | `install.sh` 与发布包 | 增加 `lattice-act`，与 `lattice`、`lattice-daemon` 装在同一目录 |
 | 测试 | 假执行器的 `Cancelled` 与 `Deadline` 改为写终态，相关场景的断言随之修改；新增测试专用的假 CXP v2 节点 |
@@ -540,16 +569,17 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 ### 行为
 
 - 工作区映射到 CXP 节点的会话，模型请求带 `act`；其余会话与今天相同。
-- CXP 节点不可用、版本不符、路径重叠或技能索引超限时，提交在接受前被拒，诊断写明挂载与原因。
-- 被取消或超时的 `act` 写入 Cancelled 或 Deadline 终态，模型与 TUI 都能看到已发生的 effect。
-- 一轮可能比 deadline 晚至多一个 `settle_grace_ms` 结束。
+- CXP 节点不可用、版本不符、路径重叠、技能索引超限，或开轮准备超过 10 秒时，提交在接受前被拒，诊断写明挂载与原因。
+- 被取消或超时的 `act` 写入 Cancelled 或 Deadline 终态，模型与 TUI 都能看到已发生的 effect；effect 不完整的子调用标明原因。
+- 到达 deadline 后，等待在途子调用结算至多再用 `settle_grace_ms` 加 1 秒，随后的必要写入另计。
+- 停机排空期间 `act` 照常运行：`lattice.service` 的 SIGTERM 只发给后台主进程。
 - IM 发起的轮次按 IM 工作区的映射使用 CXP 节点。
 
 ### 合同（随实施修订）
 
 - 新增 CXP 合同目录 `docs/architecture/cxp/`：协议（由 lancet 的协议合同迁入并改为 v2）、`act` 执行器与 `lattice-act`、CXP 网关（节点配置、开轮与对账）。
 - [Step 执行与结果保存](../architecture/session/steps.md)：结局表、子调用记录与停止原因。
-- [Turn 的接受与模型步骤](../architecture/session/acceptance.md)：配置目录增加 `nodes.toml`，工具目录的来源，配置拒绝的原因。
+- [Turn 的接受与模型步骤](../architecture/session/acceptance.md)：配置目录增加 `nodes.toml`，工具目录的来源与开轮准备的期限，配置拒绝的原因。
 - [重开、取消与未完成状态](../architecture/session/recovery.md)：取消与 deadline 写入终态，崩溃后子调用的读出。
 - [对话数据与模型投影](../architecture/session/conversation.md)：有子调用记录的槽位的投影。
 - [会话与 Turn](../architecture/session/README.md)、[私有存储与持久化](../architecture/storage.md)：槽位与格式版本。
@@ -557,6 +587,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 - [对话记录与工具显示](../architecture/tui/transcript.md)：子调用行与新结局。
 - [IM 网关](../architecture/im.md)：IM 发起的轮次的工具。
 - [测试工程](../development/testing.md)：测试专用的假 CXP 节点。
+- [`lattice daemon install` 场景](../development/scenarios/harness/daemon-install.md)：unit 内容增加 `KillMode=mixed`。
 - [领域术语](../reference/glossary.md)：新增 CXP、CXP 节点、CXP 网关、挂载、操作、子调用、`act` 与 `act` 执行器；修订 Tool、ToolExecutor、ToolOutcome 与调用槽位；删除 NoTools。
 
 ### 与其他 ADR 的关系
@@ -570,7 +601,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | [ADR 0009 第 2 节](0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor) | 修订：`Cancelled` 与 `Deadline` 写入终态；执行器把子调用的分发与结算交给协调层提交；生产执行器由 `NoTools` 改为 `lattice-server` 中的 `act` 执行器，它经 CXP 网关访问节点 |
 | [ADR 0009 第 7 节](0009-remove-legacy-lancet-tool-executor.md#7-新-lancet-的接回边界) | 落实：本 ADR 即接回 ADR，四件事见第 11 节 |
 | [ADR 0010 第 4 节](0010-protocol-adapters-and-configured-providers.md#4-全局配置与凭据) | 扩展：配置目录增加 `nodes.toml`；项目目录不提供 CXP 节点 |
-| [ADR 0011 第 3 节](0011-im-gateway-inside-backend.md#3-后台由-systemd-user-service-托管) | 沿用：后台退出时，unit 的 cgroup 回收 `lattice-act` |
+| [ADR 0011 第 3 节](0011-im-gateway-inside-backend.md#3-后台由-systemd-user-service-托管) | 修订：unit 增加 `KillMode=mixed`，停机时 SIGTERM 只发给后台主进程；后台退出后，systemd 以 SIGKILL 回收残留的 `lattice-act` |
 | [ADR 0011 第 14 节](0011-im-gateway-inside-backend.md#14-工具) | 落实：IM 发起的轮次按 IM 工作区的映射使用 CXP 节点，不按发送者区分 |
 | [ADR 0014](0014-model-context-domain.md) | 扩展：工具结果的投影增加 `effects`；ContextOp 不能改写它 |
 | [ADR 0015 第 2 节](0015-retain-sessions-across-store-format-upgrades.md#2-每次升版登记一份转换) | 沿用：升版时登记转换 |
