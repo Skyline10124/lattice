@@ -2316,6 +2316,7 @@ dependencies = [
  "lattice-server",
  "lattice-store",
  "net-guard",
+ "pulldown-cmark",
  "reqwest",
  "rustix",
  "serde",
@@ -2326,6 +2327,8 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
+ "url",
  "uuid",
  "zeroize",
 ]

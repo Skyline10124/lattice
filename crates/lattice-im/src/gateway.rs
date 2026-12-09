@@ -35,11 +35,14 @@ use crate::{
     config::TelegramGatewayConfig,
     identity::{ChatKey, InboundId, new_session_id, new_turn_id, telegram_channel},
     ledger::{InboundRecord, Ledger, LedgerError, LedgerPublicationGuard, LedgerPublicationLatch},
-    media::{IncomingMediaItem, MediaBatchOutcome, prepare_media_turn},
+    media::{
+        IncomingMediaItem, MediaBatchOutcome, download_preflighted_media, preflight_media_batch,
+    },
     redact::ImRedactor,
     reply::{
-        ActiveDrafts, ChatDraftThrottleMap, DraftLease, SendInterrupted, compose_final_reply,
-        drive_turn_drafts, send_text_reliably, sleep_or_stop, wait_stop_signal,
+        ActiveDrafts, ChatDraftThrottleMap, ChatTypingThrottleMap, DraftLease, SendDisposition,
+        SendInterrupted, TypingLease, compose_final_reply, drive_turn_drafts, drive_typing_loop,
+        send_formatted_reliably, send_text_reliably, sleep_or_stop, wait_stop_signal,
     },
     telegram::{
         LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
@@ -240,6 +243,7 @@ impl InitializedImGateway {
             chat_queues: Arc::clone(&chat_queues),
             active_drafts: Arc::new(ActiveDrafts::default()),
             draft_throttles: ChatDraftThrottleMap::default(),
+            typing_throttles: ChatTypingThrottleMap::default(),
             shutdown_rx: shutdown_rx.clone(),
             spawn_tx,
             #[cfg(test)]
@@ -751,6 +755,7 @@ struct GatewayRuntime {
     chat_queues: Arc<ChatAdmissionQueues>,
     active_drafts: Arc<ActiveDrafts>,
     draft_throttles: ChatDraftThrottleMap,
+    typing_throttles: ChatTypingThrottleMap,
     shutdown_rx: watch::Receiver<bool>,
     spawn_tx: mpsc::UnboundedSender<BoxTask>,
     #[cfg(test)]
@@ -769,6 +774,34 @@ impl GatewayRuntime {
         let _ = self
             .spawn_tx
             .send(Box::pin(lattice_server::scoped_component_future(fut)));
+    }
+
+    fn start_typing(self: &Arc<Self>, chat: &ChatKey) -> TypingLease {
+        let (lease, cancel_rx) = TypingLease::new();
+        let rt = Arc::clone(self);
+        let chat = chat.clone();
+        self.spawn_tracked(async move {
+            drive_typing_loop(
+                &chat,
+                rt.io.as_ref(),
+                &rt.typing_throttles,
+                cancel_rx,
+                rt.shutdown_rx.clone(),
+            )
+            .await;
+        });
+        lease
+    }
+
+    async fn clear_typing_cooldown_on_delivered(
+        &self,
+        chat: &ChatKey,
+        res: Result<SendDisposition, SendInterrupted>,
+    ) -> Result<SendDisposition, SendInterrupted> {
+        if res == Ok(SendDisposition::Delivered) {
+            self.typing_throttles.clear_soft_cooldown(chat).await;
+        }
+        res
     }
 
     fn ack_update(&self, id: &InboundId) {
@@ -1363,32 +1396,47 @@ impl GatewayRuntime {
                         item.merged_inbound_ids,
                         item.chat,
                         vec![UserInputPart::Text { text }],
+                        None,
                     )
                     .await
                 }
                 LedgerInboundAction::SubmitMedia(ref media_items) => {
-                    match prepare_media_turn(
-                        self.io.as_ref(),
-                        media_items,
-                        self.shutdown_rx.clone(),
-                    )
-                    .await
-                    {
-                        MediaBatchOutcome::Interrupted => false,
+                    let (media_outcome, typing_lease) = match preflight_media_batch(media_items) {
+                        Err(reason) => (MediaBatchOutcome::Rejected(reason), None),
+                        Ok(batch) => {
+                            let lease = self.start_typing(&item.chat);
+                            let outcome = download_preflighted_media(
+                                self.io.as_ref(),
+                                batch,
+                                self.shutdown_rx.clone(),
+                            )
+                            .await;
+                            (outcome, Some(lease))
+                        }
+                    };
+                    match media_outcome {
+                        MediaBatchOutcome::Interrupted => {
+                            drop(typing_lease);
+                            false
+                        }
                         MediaBatchOutcome::Rejected(reason) => {
+                            drop(typing_lease);
                             let all_ids = item.all_inbound_ids();
                             self.ack_updates(&all_ids);
                             item.clear_all();
                             let chat_for_reply = item.chat;
                             let rt = Arc::clone(self);
                             self.spawn_tracked(async move {
-                                let _ = send_text_reliably(
+                                let res = send_text_reliably(
                                     rt.io.as_ref(),
                                     &chat_for_reply,
                                     &reason,
                                     rt.shutdown_rx.clone(),
                                 )
                                 .await;
+                                let _ = rt
+                                    .clear_typing_cooldown_on_delivered(&chat_for_reply, res)
+                                    .await;
                             });
                             !self.is_stopping()
                         }
@@ -1399,6 +1447,7 @@ impl GatewayRuntime {
                                 item.merged_inbound_ids,
                                 item.chat,
                                 parts,
+                                typing_lease,
                             )
                             .await
                         }
@@ -1451,13 +1500,14 @@ impl GatewayRuntime {
         // 台账重置已完成，确认提示异步投递，不阻塞同 chat 后续消息准入。
         let rt = Arc::clone(self);
         self.spawn_tracked(async move {
-            let _ = send_text_reliably(
+            let res = send_text_reliably(
                 rt.io.as_ref(),
                 &chat,
                 NEW_RESET_REPLY,
                 rt.shutdown_rx.clone(),
             )
             .await;
+            let _ = rt.clear_typing_cooldown_on_delivered(&chat, res).await;
         });
         true
     }
@@ -1469,6 +1519,7 @@ impl GatewayRuntime {
         merged_inbound_ids: Vec<InboundId>,
         chat: ChatKey,
         parts: Vec<UserInputPart>,
+        typing_lease: Option<TypingLease>,
     ) -> bool {
         let existing_binding = self.ledger.bound_session(&chat).await;
         let is_new = existing_binding.is_none();
@@ -1536,6 +1587,7 @@ impl GatewayRuntime {
 
         match submit_result {
             Ok(turn_handle) => {
+                let typing_lease = typing_lease.unwrap_or_else(|| self.start_typing(&chat));
                 if let Err(err) = self.ledger.mark_accepted(&primary_inbound_id).await {
                     tracing::error!(
                         inbound_id = %primary_inbound_id,
@@ -1552,11 +1604,13 @@ impl GatewayRuntime {
                         chat,
                         turn_handle,
                         draft_lease,
+                        typing_lease,
                     )
                     .await;
                 });
             }
             Err(err) if err.kind == LocalErrorKind::Stopping || err.recovery.is_some() => {
+                drop(typing_lease);
                 // 准入结果未确认：保持在单对话工作循环中等待按 TurnId 查询得出确定结论后再放行后续消息。
                 let mut no_startup_guard = None;
                 self.resolve_registered_until_settled(
@@ -1569,11 +1623,16 @@ impl GatewayRuntime {
                 .await;
             }
             Err(err) => {
+                drop(typing_lease);
                 // 明确拒绝：立即放行单对话队列，在后台任务中回复拒绝原因并将首条台账记为 Delivered。
                 let reply = describe_local_error(&err, &self.redactor);
                 let rt = Arc::clone(self);
                 self.spawn_tracked(async move {
-                    if send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone())
+                    let res =
+                        send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone())
+                            .await;
+                    if rt
+                        .clear_typing_cooldown_on_delivered(&chat, res)
                         .await
                         .is_ok()
                         && let Err(ledger_err) = rt
@@ -1644,6 +1703,7 @@ impl GatewayRuntime {
         chat: ChatKey,
         mut turn: InProcessTurn,
         draft_lease: DraftLease,
+        typing_lease: TypingLease,
     ) {
         drive_turn_drafts(
             &mut turn,
@@ -1651,6 +1711,7 @@ impl GatewayRuntime {
             draft_lease.draft_id(),
             self.io.as_ref(),
             &self.draft_throttles,
+            typing_lease,
             self.shutdown_rx.clone(),
         )
         .await;
@@ -1668,15 +1729,18 @@ impl GatewayRuntime {
 
         match outcome_res {
             Ok(outcome) => {
-                let final_text = compose_final_reply(&outcome, &self.redactor);
-                if send_text_reliably(
+                let final_reply = compose_final_reply(&outcome, &self.redactor);
+                let res = send_formatted_reliably(
                     self.io.as_ref(),
                     &chat,
-                    &final_text,
+                    &final_reply,
                     self.shutdown_rx.clone(),
                 )
-                .await
-                .is_ok()
+                .await;
+                if self
+                    .clear_typing_cooldown_on_delivered(&chat, res)
+                    .await
+                    .is_ok()
                     && let Err(err) = self.ledger.mark_delivered(&inbound_id, Utc::now()).await
                 {
                     tracing::error!(
@@ -1833,11 +1897,11 @@ impl GatewayRuntime {
                     };
                     match outcome_res {
                         Ok(outcome) => {
-                            let final_text = compose_final_reply(&outcome, &self.redactor);
-                            return match send_text_reliably(
+                            let final_reply = compose_final_reply(&outcome, &self.redactor);
+                            return match send_formatted_reliably(
                                 self.io.as_ref(),
                                 chat,
-                                &final_text,
+                                &final_reply,
                                 self.shutdown_rx.clone(),
                             )
                             .await
