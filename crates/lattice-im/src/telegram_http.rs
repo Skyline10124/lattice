@@ -17,8 +17,8 @@ use crate::{
     redact::ImRedactor,
     telegram::{
         ALLOWED_UPDATES, OffsetTracker, RawUpdateEnvelope, TelegramApiError, TelegramBotCommand,
-        TelegramBotCommandScope, TelegramDownloadError, TelegramIo, TelegramPollBatch,
-        chat_id_from_key,
+        TelegramBotCommandScope, TelegramChatAction, TelegramDownloadError, TelegramIo,
+        TelegramMessageEntity, TelegramPollBatch, chat_id_from_key,
     },
 };
 
@@ -205,10 +205,22 @@ struct GetUpdatesRequest<'a> {
     allowed_updates: &'a [&'static str],
 }
 
+fn is_empty_entity_slice(entities: &[TelegramMessageEntity]) -> bool {
+    entities.is_empty()
+}
+
 #[derive(Serialize)]
 struct SendMessageRequest<'a> {
     chat_id: i64,
     text: &'a str,
+    #[serde(skip_serializing_if = "is_empty_entity_slice")]
+    entities: &'a [TelegramMessageEntity],
+}
+
+#[derive(Serialize)]
+struct SendChatActionRequest {
+    chat_id: i64,
+    action: TelegramChatAction,
 }
 
 #[derive(Serialize)]
@@ -217,6 +229,8 @@ struct SendMessageDraftRequest<'a> {
     draft_id: i64,
     text: &'a str,
     can_stop: bool,
+    #[serde(skip_serializing_if = "is_empty_entity_slice")]
+    entities: &'a [TelegramMessageEntity],
 }
 
 #[derive(Serialize)]
@@ -527,13 +541,31 @@ impl TelegramHttpClient {
         self.check_unit_action_envelope(method, retry_after.as_deref(), &payload_bytes, &envelope)
     }
 
-    async fn post_unit_action<B: Serialize + Sync>(
+    async fn set_my_commands_with_base(
         &self,
-        method: &str,
-        body: &B,
+        client: &reqwest::Client,
+        base_url: &str,
+        commands: &[TelegramBotCommand],
+        scope: TelegramBotCommandScope,
     ) -> Result<(), TelegramApiError> {
-        let client = self.get_or_build_client().await?;
-        self.post_unit_action_with_base(&client, TELEGRAM_API_BASE_URL, method, body)
+        let body = SetMyCommandsRequest { commands, scope };
+        self.post_unit_action_with_base(client, base_url, "setMyCommands", &body)
+            .await
+    }
+
+    async fn send_chat_action_with_base(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        chat: &ChatKey,
+        action: TelegramChatAction,
+    ) -> Result<(), TelegramApiError> {
+        let chat_id = chat_id_from_key(chat).map_err(|reason| TelegramApiError::Rejected {
+            status: 400,
+            diagnostic: reason.to_owned(),
+        })?;
+        let body = SendChatActionRequest { chat_id, action };
+        self.post_unit_action_with_base(client, base_url, "sendChatAction", &body)
             .await
     }
 
@@ -543,12 +575,17 @@ impl TelegramHttpClient {
         base_url: &str,
         chat: &ChatKey,
         text: &str,
+        entities: &[TelegramMessageEntity],
     ) -> Result<(), TelegramApiError> {
         let chat_id = chat_id_from_key(chat).map_err(|reason| TelegramApiError::Rejected {
             status: 400,
             diagnostic: reason.to_owned(),
         })?;
-        let body = SendMessageRequest { chat_id, text };
+        let body = SendMessageRequest {
+            chat_id,
+            text,
+            entities,
+        };
         let response = self
             .send_post_json_response(client, base_url, "sendMessage", ACTION_TIMEOUT, &body)
             .await?;
@@ -591,15 +628,13 @@ impl TelegramHttpClient {
         )
     }
 
-    async fn set_my_commands_with_base(
+    async fn send_message_draft_with_base(
         &self,
         client: &reqwest::Client,
         base_url: &str,
-        commands: &[TelegramBotCommand],
-        scope: TelegramBotCommandScope,
+        body: &SendMessageDraftRequest<'_>,
     ) -> Result<(), TelegramApiError> {
-        let body = SetMyCommandsRequest { commands, scope };
-        self.post_unit_action_with_base(client, base_url, "setMyCommands", &body)
+        self.post_unit_action_with_base(client, base_url, "sendMessageDraft", body)
             .await
     }
 
@@ -780,13 +815,32 @@ impl TelegramIo for TelegramHttpClient {
             .is_acked_inbound(inbound_id)
     }
 
-    async fn send_message(&self, chat: &ChatKey, text: &str) -> Result<(), TelegramApiError> {
+    async fn send_message(
+        &self,
+        chat: &ChatKey,
+        text: &str,
+        entities: &[TelegramMessageEntity],
+    ) -> Result<(), TelegramApiError> {
         let _ = chat_id_from_key(chat).map_err(|reason| TelegramApiError::Rejected {
             status: 400,
             diagnostic: reason.to_owned(),
         })?;
         let client = self.get_or_build_client().await?;
-        self.send_message_with_base(&client, TELEGRAM_API_BASE_URL, chat, text)
+        self.send_message_with_base(&client, TELEGRAM_API_BASE_URL, chat, text, entities)
+            .await
+    }
+
+    async fn send_chat_action(
+        &self,
+        chat: &ChatKey,
+        action: TelegramChatAction,
+    ) -> Result<(), TelegramApiError> {
+        let _ = chat_id_from_key(chat).map_err(|reason| TelegramApiError::Rejected {
+            status: 400,
+            diagnostic: reason.to_owned(),
+        })?;
+        let client = self.get_or_build_client().await?;
+        self.send_chat_action_with_base(&client, TELEGRAM_API_BASE_URL, chat, action)
             .await
     }
 
@@ -795,19 +849,23 @@ impl TelegramIo for TelegramHttpClient {
         chat: &ChatKey,
         draft_id: i64,
         text: &str,
+        entities: &[TelegramMessageEntity],
         can_stop: bool,
     ) -> Result<(), TelegramApiError> {
         let chat_id = chat_id_from_key(chat).map_err(|reason| TelegramApiError::Rejected {
             status: 400,
             diagnostic: reason.to_owned(),
         })?;
+        let client = self.get_or_build_client().await?;
         let body = SendMessageDraftRequest {
             chat_id,
             draft_id,
             text,
             can_stop,
+            entities,
         };
-        self.post_unit_action("sendMessageDraft", &body).await
+        self.send_message_draft_with_base(&client, TELEGRAM_API_BASE_URL, &body)
+            .await
     }
 
     async fn download_file(
@@ -1864,6 +1922,358 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn send_chat_action_posts_expected_payload_classifies_errors_and_never_leaks_token() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        const SECRET_TOKEN: &str = "777888:ULTRA_SECRET_TYPING_TOKEN";
+        let token = ImToken::parse(SECRET_TOKEN).unwrap();
+        let redactor = ImRedactor::new([token.clone()]);
+        let tg_client = TelegramHttpClient::new(token, Vec::new(), redactor);
+        let raw_http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let chat = ChatKey::from_platform_id("tg", "42");
+
+        // 0. 非法 ChatKey 在发起 HTTP 请求前即返回 400 Rejected
+        let bad_chat = ChatKey::from_platform_id("other", "42");
+        let bad_err = tg_client
+            .send_chat_action(&bad_chat, TelegramChatAction::Typing)
+            .await
+            .expect_err("非 Telegram 身份键应直接返回 Rejected");
+        assert!(matches!(
+            bad_err,
+            TelegramApiError::Rejected { status: 400, .. }
+        ));
+
+        // 1. 正常发送 typing：核验请求行与 JSON 载荷
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (req_line, req_body) = read_raw_http_head_and_body(&mut sock).await;
+                let json = r#"{"ok":true,"result":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                (req_line, req_body)
+            });
+
+            tg_client
+                .send_chat_action_with_base(&raw_http, &base, &chat, TelegramChatAction::Typing)
+                .await
+                .expect("sendChatAction 返回 ok=true 应成功");
+            let (req_line, req_body) = srv.await.unwrap();
+            assert_eq!(
+                req_line,
+                format!("POST /bot{SECRET_TOKEN}/sendChatAction HTTP/1.1")
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&req_body).expect("请求体应为合法 JSON");
+            assert_eq!(
+                parsed,
+                serde_json::json!({
+                    "chat_id": 42,
+                    "action": "typing"
+                })
+            );
+        }
+
+        // 2. 错误状态码、HTTP 200 ok=false 与 429 截断响应分类及零凭据泄露
+        let cases = [
+            ("http_429_body", {
+                let body = format!(
+                    r#"{{"ok":false,"error_code":429,"description":"Too Many Requests {SECRET_TOKEN}","parameters":{{"retry_after":9}}}}"#
+                );
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("http_503", {
+                let body = format!("unavailable {SECRET_TOKEN}");
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("http_400", {
+                let body = format!(
+                    r#"{{"ok":false,"error_code":400,"description":"Bad Request: chat not found {SECRET_TOKEN}"}}"#
+                );
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("http_403", {
+                let body = format!(
+                    r#"{{"ok":false,"error_code":403,"description":"Forbidden {SECRET_TOKEN}"}}"#
+                );
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("http_401", {
+                let body = format!(
+                    r#"{{"ok":false,"error_code":401,"description":"Unauthorized {SECRET_TOKEN}"}}"#
+                );
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+            ("ok_false_no_code", {
+                let body = format!(r#"{{"ok":false,"description":"transient {SECRET_TOKEN}"}}"#);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }),
+        ];
+
+        for (label, raw_resp) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_raw_http_head_and_body(&mut sock).await;
+                sock.write_all(raw_resp.as_bytes()).await.unwrap();
+            });
+
+            let err = tg_client
+                .send_chat_action_with_base(&raw_http, &base, &chat, TelegramChatAction::Typing)
+                .await
+                .expect_err("异常响应必须返回错误");
+            srv.await.unwrap();
+            assert!(
+                !err.diagnostic().contains(SECRET_TOKEN),
+                "场景 {label} 错误诊断不得泄露凭据: {}",
+                err.diagnostic()
+            );
+            match label {
+                "http_429_body" => assert!(matches!(
+                    err,
+                    TelegramApiError::RateLimited {
+                        retry_after: Some(d),
+                        ..
+                    } if d == Duration::from_secs(9)
+                )),
+                "http_503" | "ok_false_no_code" => {
+                    assert!(matches!(err, TelegramApiError::Retryable { .. }))
+                }
+                "http_400" => assert!(matches!(
+                    err,
+                    TelegramApiError::Rejected { status: 400, .. }
+                )),
+                "http_403" => assert!(matches!(
+                    err,
+                    TelegramApiError::Rejected { status: 403, .. }
+                )),
+                "http_401" => assert!(matches!(
+                    err,
+                    TelegramApiError::UnauthorizedOrInvalid { status: 401, .. }
+                )),
+                _ => unreachable!(),
+            }
+        }
+
+        // 3. 传输层连接拒绝：经 without_url + ImRedactor 后不泄露凭据或路径
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_base = format!("http://{closed_addr}");
+
+        let err = tg_client
+            .send_chat_action_with_base(&raw_http, &closed_base, &chat, TelegramChatAction::Typing)
+            .await
+            .expect_err("已关闭端口应返回传输层可重试错误");
+        match err {
+            TelegramApiError::Retryable { diagnostic } => {
+                assert!(
+                    !diagnostic.contains(SECRET_TOKEN),
+                    "连接失败诊断不得泄露凭据: {diagnostic}"
+                );
+                assert!(
+                    !diagnostic.contains("/sendChatAction"),
+                    "without_url 应剥离含凭据的请求路径: {diagnostic}"
+                );
+            }
+            other => panic!("连接失败应归类为 Retryable，实际: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_and_draft_omit_empty_entities_and_serialize_non_empty_entities_without_parse_mode()
+     {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        use crate::telegram::TelegramEntityKind;
+
+        const SECRET_TOKEN: &str = "112233:SECRET_ENTITY_WIRE_TOKEN";
+        let token = ImToken::parse(SECRET_TOKEN).unwrap();
+        let redactor = ImRedactor::new([token.clone()]);
+        let tg_client = TelegramHttpClient::new(token, Vec::new(), redactor);
+        let raw_http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let chat = ChatKey::from_platform_id("tg", "42");
+
+        async fn serve_ok_once() -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (req_line, req_body) = read_raw_http_head_and_body(&mut sock).await;
+                let json = r#"{"ok":true,"result":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                (req_line, req_body)
+            });
+            (base, srv)
+        }
+
+        // 1. 纯文本 sendMessage：不带 entities 与 parse_mode
+        {
+            let (base, srv) = serve_ok_once().await;
+            tg_client
+                .send_message_with_base(&raw_http, &base, &chat, "纯文本", &[])
+                .await
+                .unwrap();
+            let (req_line, req_body) = srv.await.unwrap();
+            assert_eq!(
+                req_line,
+                format!("POST /bot{SECRET_TOKEN}/sendMessage HTTP/1.1")
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&req_body).unwrap();
+            assert_eq!(parsed, serde_json::json!({"chat_id": 42, "text": "纯文本"}));
+            assert!(parsed.get("entities").is_none());
+            assert!(parsed.get("parse_mode").is_none());
+        }
+
+        // 2. 富文本 sendMessage：携带精确 entities 数组，不含 parse_mode 或空可选字段
+        {
+            let (base, srv) = serve_ok_once().await;
+            let entities = vec![
+                TelegramMessageEntity {
+                    kind: TelegramEntityKind::Bold,
+                    offset: 0,
+                    length: 2,
+                    url: None,
+                    language: None,
+                },
+                TelegramMessageEntity {
+                    kind: TelegramEntityKind::TextLink,
+                    offset: 3,
+                    length: 2,
+                    url: Some("https://example.com/".into()),
+                    language: None,
+                },
+                TelegramMessageEntity {
+                    kind: TelegramEntityKind::Pre,
+                    offset: 6,
+                    length: 4,
+                    url: None,
+                    language: Some("rust".into()),
+                },
+            ];
+            tg_client
+                .send_message_with_base(&raw_http, &base, &chat, "加粗 链接\nmain", &entities)
+                .await
+                .unwrap();
+            let (_, req_body) = srv.await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&req_body).unwrap();
+            assert_eq!(
+                parsed,
+                serde_json::json!({
+                    "chat_id": 42,
+                    "text": "加粗 链接\nmain",
+                    "entities": [
+                        {"type": "bold", "offset": 0, "length": 2},
+                        {"type": "text_link", "offset": 3, "length": 2, "url": "https://example.com/"},
+                        {"type": "pre", "offset": 6, "length": 4, "language": "rust"}
+                    ]
+                })
+            );
+            assert!(parsed.get("parse_mode").is_none());
+        }
+
+        // 3. 初始空草稿 sendMessageDraft：不带 entities
+        {
+            let (base, srv) = serve_ok_once().await;
+            let body = SendMessageDraftRequest {
+                chat_id: 42,
+                draft_id: 7,
+                text: "",
+                can_stop: true,
+                entities: &[],
+            };
+            tg_client
+                .send_message_draft_with_base(&raw_http, &base, &body)
+                .await
+                .unwrap();
+            let (req_line, req_body) = srv.await.unwrap();
+            assert_eq!(
+                req_line,
+                format!("POST /bot{SECRET_TOKEN}/sendMessageDraft HTTP/1.1")
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&req_body).unwrap();
+            assert_eq!(
+                parsed,
+                serde_json::json!({"chat_id": 42, "draft_id": 7, "text": "", "can_stop": true})
+            );
+            assert!(parsed.get("entities").is_none());
+            assert!(parsed.get("parse_mode").is_none());
+        }
+
+        // 4. 富文本草稿 sendMessageDraft：携带 entities 且不带 parse_mode
+        {
+            let (base, srv) = serve_ok_once().await;
+            let entities = vec![TelegramMessageEntity {
+                kind: TelegramEntityKind::Code,
+                offset: 0,
+                length: 4,
+                url: None,
+                language: None,
+            }];
+            let body = SendMessageDraftRequest {
+                chat_id: 42,
+                draft_id: 7,
+                text: "test",
+                can_stop: true,
+                entities: &entities,
+            };
+            tg_client
+                .send_message_draft_with_base(&raw_http, &base, &body)
+                .await
+                .unwrap();
+            let (_, req_body) = srv.await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&req_body).unwrap();
+            assert_eq!(
+                parsed,
+                serde_json::json!({
+                    "chat_id": 42,
+                    "draft_id": 7,
+                    "text": "test",
+                    "can_stop": true,
+                    "entities": [{"type": "code", "offset": 0, "length": 4}]
+                })
+            );
+            assert!(parsed.get("parse_mode").is_none());
+        }
+    }
+
     #[derive(Clone, Default)]
     struct TestLogBuffer(std::sync::Arc<StdMutex<String>>);
 
@@ -1942,7 +2352,7 @@ mod tests {
             });
 
             tg_client
-                .send_message_with_base(&raw_http, &base, &chat, "晚安")
+                .send_message_with_base(&raw_http, &base, &chat, "晚安", &[])
                 .await
                 .expect("sendMessage 收到 200 响应头后读体中断应视为已送达不再重发");
             let (req_line, req_body) = srv.await.unwrap();
@@ -1984,7 +2394,7 @@ mod tests {
             });
 
             tg_client
-                .send_message_with_base(&raw_http, &base, &chat, "晚安")
+                .send_message_with_base(&raw_http, &base, &chat, "晚安", &[])
                 .await
                 .expect("sendMessage 收到 200 响应头但 JSON 不完整应视为已送达不再重发");
             srv.await.unwrap();
@@ -2038,7 +2448,7 @@ mod tests {
             });
 
             let err = tg_client
-                .send_message_with_base(&raw_http, &base, &chat, "晚安")
+                .send_message_with_base(&raw_http, &base, &chat, "晚安", &[])
                 .await
                 .expect_err("明确错误响应不得误判为已送达");
             srv.await.unwrap();
@@ -2140,7 +2550,7 @@ mod tests {
                 .unwrap();
 
             tg_client
-                .send_message_with_base(&h2_http, &base, &chat, "重试测试")
+                .send_message_with_base(&h2_http, &base, &chat, "重试测试", &[])
                 .await
                 .expect("REFUSED_STREAM 应由协议层重发并成功");
             assert_eq!(
@@ -2186,7 +2596,7 @@ mod tests {
                 .unwrap();
 
             let err = tg_client
-                .send_message_with_base(&h2_http, &base, &chat, "不重发测试")
+                .send_message_with_base(&h2_http, &base, &chat, "不重发测试", &[])
                 .await
                 .expect_err("INTERNAL_ERROR 不应由协议层静默重发成功");
             assert!(matches!(err, TelegramApiError::Retryable { .. }));
