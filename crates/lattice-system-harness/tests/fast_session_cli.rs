@@ -69,15 +69,9 @@ fn session_queries_and_rewind_preserve_the_tree_across_restart() {
         assert!(tree.is_clean_exit(0));
         let text = String::from_utf8(tree.stdout).unwrap();
         assert!(text.contains("current=4"));
-        for node in [
-            "  0 root",
-            "    1 input",
-            "      2 step 0",
-            "    3 input",
-            "    * 4 step 0",
-        ] {
+        for node in ["0 root", "1 input", "2 step 0", "3 input", "* 4 step 0"] {
             assert!(
-                text.lines().any(|line| line == node),
+                text.lines().any(|line| line.ends_with(node)),
                 "缺少预期会话树节点行 `{node}`：{text}"
             );
         }

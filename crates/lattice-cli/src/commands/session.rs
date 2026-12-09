@@ -1171,43 +1171,71 @@ fn render_log(log: &lattice_local::SessionLog) -> String {
         log.unclosed_turn
             .map_or_else(|| "none".into(), |id| id.to_string())
     );
-    let mut children = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for row in &log.nodes {
-        children.entry(row.node.parent).or_default().push(row);
+    let mut children = std::collections::BTreeMap::<_, Vec<usize>>::new();
+    for (idx, row) in log.nodes.iter().enumerate() {
+        children.entry(row.node.parent).or_default().push(idx);
     }
-    let mut stack: Vec<_> = children
+
+    let push_rails = |out: &mut String, rail_depth: usize| {
+        for _ in 0..rail_depth {
+            out.push_str("│ ");
+        }
+    };
+
+    // 同一节点的所有分叉在紧邻该节点的一行内同时分出（如 `├─╮`、`├─┬─╮`），
+    // 按最右分支优先的栈顺序输出：每次展开时当前纵线总是最右侧活动列，
+    // 线性延续与最新分支留在当前纵线上不右移，也不出现交叉线。
+    let mut stack: Vec<(usize, usize)> = children
         .get(&None)
         .into_iter()
         .flatten()
         .rev()
-        .map(|row| (*row, 0))
+        .map(|&idx| (idx, 0))
         .collect();
-    while let Some((row, depth)) = stack.pop() {
+    while let Some((idx, rail_depth)) = stack.pop() {
+        let row = &log.nodes[idx];
         let kind = match row.node.kind {
             lattice_local::NodeKind::Root => "root".into(),
             lattice_local::NodeKind::Input => "input".into(),
             lattice_local::NodeKind::ContextOp => "context_op".into(),
             lattice_local::NodeKind::Step { ordinal } => format!("step {ordinal}"),
         };
-        let _ = writeln!(
-            text,
-            "{}{} {} {kind}",
-            "  ".repeat(depth),
-            if row.current { "*" } else { " " },
-            row.node.id.0
-        );
+        let marker = if row.current { "*" } else { "○" };
+        push_rails(&mut text, rail_depth);
+        let _ = writeln!(text, "{marker} {} {kind}", row.node.id.0);
+
+        let node_children = children
+            .get(&Some(row.node.id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if let Some(turn) = &row.turn_start {
+            let continuation = if node_children.is_empty() {
+                "  "
+            } else {
+                "│ "
+            };
+            push_rails(&mut text, rail_depth);
             let _ = writeln!(
                 text,
-                "{}turn {} agent={} summary={}",
-                "  ".repeat(depth + 1),
+                "{continuation}turn {} agent={} summary={}",
                 turn.turn_id,
                 turn.agent_name,
                 serde_json::to_string(&turn.summary).expect("summary")
             );
         }
-        if let Some(rows) = children.get(&Some(row.node.id)) {
-            stack.extend(rows.iter().rev().map(|child| (*child, depth + 1)));
+
+        if node_children.len() >= 2 {
+            push_rails(&mut text, rail_depth);
+            text.push('├');
+            for _ in 0..(node_children.len() - 2) {
+                text.push_str("─┬");
+            }
+            text.push_str("─╮\n");
+        }
+        // 最新分支（最后一个子节点）留在当前纵线 rail_depth 上最后输出，
+        // 更早的分叉依次占 rail_depth + 1.. 并按创建顺序自右向左依次收束。
+        for (offset, &child) in node_children.iter().rev().enumerate() {
+            stack.push((child, rail_depth + offset));
         }
     }
     text
@@ -1666,12 +1694,12 @@ mod session_cli {
         })).unwrap();
         let text = render_log(&log);
         assert!(text.contains("current=4 agent=beta"));
-        assert!(text.contains("  0 root"));
-        assert!(text.contains("    1 input"));
-        assert!(text.contains("      2 step 0"));
-        assert!(text.contains("        5 context_op"));
-        assert!(text.contains("    3 input"));
-        assert!(text.contains("    * 4 step 0"));
+        assert!(text.contains("0 root"));
+        assert!(text.contains("1 input"));
+        assert!(text.contains("2 step 0"));
+        assert!(text.contains("5 context_op"));
+        assert!(text.contains("3 input"));
+        assert!(text.contains("* 4 step 0"));
         assert!(text.contains("cancelled notice"));
         assert!(text.contains("alpha"));
     }
