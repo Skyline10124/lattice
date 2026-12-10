@@ -105,6 +105,12 @@ pub(super) fn configuration_requirement(
         lattice_llm::ConfigurationRequirement::ChatgptLogin => {
             lattice_ipc::ConfigurationRequirement::ChatgptLogin
         }
+        lattice_llm::ConfigurationRequirement::VertexClient => {
+            lattice_ipc::ConfigurationRequirement::VertexClient
+        }
+        lattice_llm::ConfigurationRequirement::VertexLogin => {
+            lattice_ipc::ConfigurationRequirement::VertexLogin
+        }
     }
 }
 
@@ -392,6 +398,16 @@ mod tests {
                 lattice_llm::ConfigurationRequirement::ChatgptLogin,
                 lattice_ipc::ConfigurationRequirement::ChatgptLogin,
             ),
+            (
+                "requirement/vertex_client",
+                lattice_llm::ConfigurationRequirement::VertexClient,
+                lattice_ipc::ConfigurationRequirement::VertexClient,
+            ),
+            (
+                "requirement/vertex_login",
+                lattice_llm::ConfigurationRequirement::VertexLogin,
+                lattice_ipc::ConfigurationRequirement::VertexLogin,
+            ),
         ] {
             assert_eq!(
                 configuration_requirement(llm_req),
@@ -431,6 +447,24 @@ mod tests {
                 },
                 lattice_ipc::Availability::Unconfigured {
                     requirement: lattice_ipc::ConfigurationRequirement::ChatgptLogin,
+                },
+            ),
+            (
+                "availability/unconfigured_vertex_client",
+                lattice_llm::Availability::Unconfigured {
+                    requirement: lattice_llm::ConfigurationRequirement::VertexClient,
+                },
+                lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexClient,
+                },
+            ),
+            (
+                "availability/unconfigured_vertex_login",
+                lattice_llm::Availability::Unconfigured {
+                    requirement: lattice_llm::ConfigurationRequirement::VertexLogin,
+                },
+                lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexLogin,
                 },
             ),
             (
@@ -741,6 +775,56 @@ mod tests {
                 ),
             },
             "provider_auth_status/unconfigured_declaration 转换结果不符"
+        );
+        assert_eq!(
+            provider_auth_status(
+                providers_path,
+                lattice_llm::auth::ProviderAuthStatus {
+                    provider: "vertex".to_owned(),
+                    availability: lattice_llm::Availability::Unconfigured {
+                        requirement: lattice_llm::ConfigurationRequirement::VertexClient,
+                    },
+                    email: None,
+                    expires_at: None,
+                },
+            ),
+            lattice_ipc::ProviderAuthStatus {
+                provider: "vertex".to_owned(),
+                availability: lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexClient,
+                },
+                email: None,
+                expires_at: None,
+                diagnostic: Some(
+                    "Vertex OAuth client is not configured; run lattice auth set vertex".to_owned()
+                ),
+            },
+            "provider_auth_status/unconfigured_vertex_client 转换结果不符"
+        );
+        assert_eq!(
+            provider_auth_status(
+                providers_path,
+                lattice_llm::auth::ProviderAuthStatus {
+                    provider: "vertex".to_owned(),
+                    availability: lattice_llm::Availability::Unconfigured {
+                        requirement: lattice_llm::ConfigurationRequirement::VertexLogin,
+                    },
+                    email: None,
+                    expires_at: None,
+                },
+            ),
+            lattice_ipc::ProviderAuthStatus {
+                provider: "vertex".to_owned(),
+                availability: lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexLogin,
+                },
+                email: None,
+                expires_at: None,
+                diagnostic: Some(
+                    "Vertex is not signed in; run lattice auth login vertex".to_owned()
+                ),
+            },
+            "provider_auth_status/unconfigured_vertex_login 转换结果不符"
         );
 
         let auth_status_full = lattice_llm::auth::AuthStatus {

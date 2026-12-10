@@ -823,3 +823,50 @@ input = ['image', 'text', 'image', 'audio', 'video']
         );
     }
 }
+
+#[test]
+fn google_vertex_catalog_filters_out_third_party_provider_models() {
+    let source = json!({
+        "google-vertex": {
+            "id": "google-vertex",
+            "npm": "@ai-sdk/google-vertex",
+            "models": {
+                "gemini-4-carbon": {
+                    "id": "gemini-4-carbon",
+                    "name": "Gemini 4 Carbon",
+                    "limit": { "context": 1048576, "output": 65536 }
+                },
+                "gemini-explicit-google": {
+                    "id": "gemini-explicit-google",
+                    "provider": { "npm": "@ai-sdk/google-vertex" }
+                },
+                "claude-sonnet-4-6@default": {
+                    "id": "claude-sonnet-4-6@default",
+                    "provider": { "npm": "@ai-sdk/google-vertex/anthropic" }
+                },
+                "deepseek-ai/deepseek-v4.1-flash-maas": {
+                    "id": "deepseek-ai/deepseek-v4.1-flash-maas",
+                    "provider": { "npm": "@ai-sdk/openai-compatible" }
+                },
+                "mistral-medium-3": {
+                    "id": "mistral-medium-3",
+                    "provider": { "npm": "@ai-sdk/mistral" }
+                }
+            }
+        }
+    });
+    let normalized = snapshot_from_json(&serde_json::to_vec(&source).unwrap()).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+    let models = parsed["google-vertex"]["models"].as_object().unwrap();
+    let keys: BTreeSet<_> = models.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["gemini-4-carbon", "gemini-explicit-google"]),
+        "google-vertex 快照应仅保留 Google 官方模型并过滤第三方 provider 模型"
+    );
+    assert_eq!(
+        snapshot_from_json(&normalized).unwrap(),
+        normalized,
+        "过滤后的 google-vertex 快照再次规范化应保持幂等"
+    );
+}

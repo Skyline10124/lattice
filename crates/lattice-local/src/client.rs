@@ -12,7 +12,7 @@ use lattice_ipc::{
     LocalErrorKind, LocalHistory, ModelCandidateQuery, ModelCandidates, NodeId, RecoveryCause,
     Request, Response, Result, RevocationStatus, SessionHead, SessionId, SessionListRow,
     SessionLog, SessionRecord, SessionUsage, TriggerRequest, TurnDetail, TurnId, TurnLookup,
-    TurnRequest, ViewUpdate, ipc, require_chatgpt,
+    TurnRequest, ViewUpdate, ipc, require_login_provider,
 };
 use lattice_store::StateLayout;
 use tokio::net::UnixStream;
@@ -344,7 +344,7 @@ impl LocalClient {
     }
 
     pub async fn auth_login(&self, provider: &str) -> Result<LocalAuthLogin> {
-        require_chatgpt(provider)?;
+        require_login_provider(provider)?;
         let mut stream = endpoint::connect(self.layout.clone()).await?;
         ipc::write_request(
             &mut stream,
@@ -357,6 +357,7 @@ impl LocalClient {
     }
 
     pub async fn auth_logout(&self, provider: &str) -> Result<RevocationStatus> {
+        require_login_provider(provider)?;
         match self
             .call(Request::AuthLogout {
                 provider: provider.into(),

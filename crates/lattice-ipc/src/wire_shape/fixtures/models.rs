@@ -186,6 +186,8 @@ pub(super) fn register(book: &mut CaseBook) {
             ("declaration", ConfigurationRequirement::Declaration => ConfigurationRequirement::Declaration),
             ("api_key", ConfigurationRequirement::ApiKey => ConfigurationRequirement::ApiKey),
             ("chatgpt_login", ConfigurationRequirement::ChatgptLogin => ConfigurationRequirement::ChatgptLogin),
+            ("vertex_client", ConfigurationRequirement::VertexClient => ConfigurationRequirement::VertexClient),
+            ("vertex_login", ConfigurationRequirement::VertexLogin => ConfigurationRequirement::VertexLogin),
         }
     );
 

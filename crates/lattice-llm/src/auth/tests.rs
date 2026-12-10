@@ -50,7 +50,8 @@ fn login_transaction_preserves_other_keys_and_distinguishes_stale_registration()
     let host_value = host.0.clone();
     assert!(
         store
-            .replace_chatgpt(
+            .replace_provider(
+                "chatgpt",
                 &expected,
                 format::Credential::Chatgpt {
                     host_id: host,
@@ -67,7 +68,8 @@ fn login_transaction_preserves_other_keys_and_distinguishes_stale_registration()
     store.set("openai", "parallel-test-key").unwrap();
     assert!(
         store
-            .replace_chatgpt(
+            .replace_provider(
+                "chatgpt",
                 &expected,
                 format::Credential::Chatgpt {
                     host_id: Secret(host_value.clone()),
@@ -86,7 +88,8 @@ fn login_transaction_preserves_other_keys_and_distinguishes_stale_registration()
     );
     let before = fs::read(store.directory.join("auth.json")).unwrap();
     let mut publication_checked = false;
-    let conflict = store.replace_chatgpt(
+    let conflict = store.replace_provider(
+        "chatgpt",
         &expected,
         format::Credential::Chatgpt {
             host_id: Secret(host_value),
@@ -607,6 +610,192 @@ fn private_file_errors_preserve_english_auth_error_surface() {
             AuthError::from(input).to_string(),
             expected,
             "PrivateFileError 转换后的英文诊断文案必须保持不变"
+        );
+    }
+}
+
+pub(crate) fn vertex() -> serde_json::Value {
+    serde_json::json!({
+        "type": "vertex",
+        "client_id": "vertex-client-id-123.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-vertex-client-secret-456",
+        "project": "demo-proj",
+        "location": "global",
+        "account": {
+            "subject": "google-sub-789",
+            "email": "dev@example.com"
+        },
+        "tokens": {
+            "access_token": "ya29.vertex-access-secret",
+            "refresh_token": "1//vertex-refresh-secret",
+            "id_token": "vertex-id-token-secret",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "scopes": ["openid", "email", "https://www.googleapis.com/auth/cloud-platform.read-only"]
+        }
+    })
+}
+
+#[test]
+fn vertex_client_and_token_lifecycle_validation_and_redaction() {
+    let (_directory, store) = fixture();
+    // 无需 providers.toml，默认即提示缺少 vertex_client。
+    assert_eq!(
+        state(&store, "vertex"),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexClient
+        }
+    );
+
+    // 1. 支持多行 Google Desktop client (`installed`) JSON 录入，自动读取 project_id 并默认 location = "global"
+    let installed_json = r#"{
+        "installed": {
+            "client_id": "cid-1.apps.googleusercontent.com",
+            "project_id": "my-oauth-proj",
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "client_secret": "secret-alpha-123",
+            "redirect_uris": ["http://localhost"]
+        }
+    }"#;
+    store.set("vertex", installed_json).unwrap();
+    assert_eq!(
+        state(&store, "vertex"),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexLogin
+        }
+    );
+    let credentials = store.load().unwrap();
+    assert!(credentials.vertex_client_configured());
+    assert!(!credentials.vertex_logged_in());
+    assert_eq!(
+        credentials.vertex_endpoint(),
+        Some(("my-oauth-proj", "global", None)),
+        "installed JSON 应提取 project_id 并在省略 location 时默认回退 global"
+    );
+    assert_eq!(
+        credentials.redact("leak cid-1.apps.googleusercontent.com and secret-alpha-123"),
+        "leak [REDACTED] and [REDACTED]",
+        "vertex 的 client_id 与 client_secret 必须进入脱敏列表"
+    );
+
+    // 2. 写入完整登录态后，状态应反映 ready、email 与 expires_at，且全部字段参与脱敏
+    write(
+        &store,
+        serde_json::json!({
+            "version": 1,
+            "providers": {
+                "vertex": vertex()
+            }
+        })
+        .to_string(),
+    );
+    let row = store
+        .status()
+        .unwrap()
+        .providers
+        .into_iter()
+        .find(|row| row.provider == "vertex")
+        .unwrap();
+    assert_eq!(row.availability, Availability::Ready);
+    assert_eq!(row.email.as_deref(), Some("dev@example.com"));
+    assert_eq!(row.expires_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+    let loaded = store.load().unwrap();
+    assert_eq!(
+        loaded.redact(
+            "id=vertex-client-id-123.apps.googleusercontent.com sec=GOCSPX-vertex-client-secret-456 sub=google-sub-789 at=ya29.vertex-access-secret rt=1//vertex-refresh-secret it=vertex-id-token-secret"
+        ),
+        "id=[REDACTED] sec=[REDACTED] sub=[REDACTED] at=[REDACTED] rt=[REDACTED] it=[REDACTED]"
+    );
+
+    // 3. 相同 client_id 更新 client_secret / project / location / quota_project 时保留登录态
+    store
+        .set(
+            "vertex",
+            r#"{"client_id":"vertex-client-id-123.apps.googleusercontent.com","client_secret":"GOCSPX-rotated-secret","project":"example.com:switched-proj","location":"us-central1","quota_project":"billing-proj-9"}"#,
+        )
+        .unwrap();
+    assert_eq!(state(&store, "vertex"), Availability::Ready);
+    let rotated = store.load().unwrap();
+    assert_eq!(rotated.redact("GOCSPX-rotated-secret"), "[REDACTED]");
+    assert_eq!(
+        rotated.vertex_endpoint(),
+        Some((
+            "example.com:switched-proj",
+            "us-central1",
+            Some("billing-proj-9")
+        )),
+        "同 client_id 更新项目、区域与配额项目时应保留登录态并生效"
+    );
+
+    // 4. 更换 client_id 时必须清空旧登录态；空 location 自动回退 global
+    store
+        .set(
+            "vertex",
+            r#"{"client_id":"vertex-client-id-new.apps.googleusercontent.com","client_secret":"GOCSPX-new-secret","project_id":"new-proj","location":""}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        state(&store, "vertex"),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexLogin
+        }
+    );
+    assert_eq!(
+        store.load().unwrap().vertex_endpoint(),
+        Some(("new-proj", "global", None))
+    );
+
+    // 5. 拒绝 web client JSON、缺少/非法 project 与 location、重复 project/project_id 及未知字段，且错误绝不回显敏感内容
+    let sentinel = "GOCSPX-must-never-echo-9999";
+    for bad in [
+        format!(
+            r#"{{"web":{{"client_id":"id","client_secret":"{sentinel}","project_id":"demo-proj"}}}}"#
+        ),
+        format!(r#"{{"installed":{{"client_id":"id","client_secret":"{sentinel}"}}}}"#),
+        format!(
+            r#"{{"client_id":"id","client_secret":"{sentinel}","project":"a","project_id":"b"}}"#
+        ),
+        format!(r#"{{"client_id":"id","client_secret":"{sentinel}","project":"BadUpper"}}"#),
+        format!(
+            r#"{{"client_id":"id","client_secret":"{sentinel}","project":"demo-proj","extra":1}}"#
+        ),
+        format!("not-json-{sentinel}"),
+    ] {
+        let error = store.set("vertex", &bad).unwrap_err().to_string();
+        assert!(
+            !error.contains(sentinel),
+            "vertex client 解析失败不得回显输入原文：{error}"
+        );
+    }
+
+    // 6. remove_api_key 拒绝 vertex；delete_provider 仅在快照匹配时删除记录
+    assert!(matches!(
+        store.remove_api_key("vertex"),
+        Err(AuthError::UnsupportedAuth)
+    ));
+    let snapshot = store.load().unwrap();
+    assert!(store.delete_provider("vertex", &snapshot).unwrap());
+    let empty_snapshot = store.load().unwrap();
+    assert!(!store.delete_provider("vertex", &empty_snapshot).unwrap());
+    assert_eq!(
+        state(&store, "vertex"),
+        Availability::Unconfigured {
+            requirement: ConfigurationRequirement::VertexClient
+        }
+    );
+
+    // 7. auth.json 严格格式校验：非法键/类型绑定、缺/非法项目与区域、半残 account/tokens 拒绝
+    for bad_doc in [
+        serde_json::json!({"version": 1, "providers": {"vertex": {"type": "api_key", "key": "k"}}}),
+        serde_json::json!({"version": 1, "providers": {"openai": {"type": "vertex", "client_id": "a", "client_secret": "b", "project": "demo-proj", "location": "global"}}}),
+        serde_json::json!({"version": 1, "providers": {"vertex": {"type": "vertex", "client_id": "a", "client_secret": "b"}}}),
+        serde_json::json!({"version": 1, "providers": {"vertex": {"type": "vertex", "client_id": "a", "client_secret": "b", "project": "../evil", "location": "global"}}}),
+        serde_json::json!({"version": 1, "providers": {"vertex": {"type": "vertex", "client_id": "a", "client_secret": "b", "project": "demo-proj", "location": "global", "account": {"subject": "s", "email": "e@example.com"}}}}),
+    ] {
+        write(&store, bad_doc.to_string());
+        assert!(
+            is_invalid(&store, "vertex"),
+            "非法 auth.json 应标为 invalid：{bad_doc}"
         );
     }
 }

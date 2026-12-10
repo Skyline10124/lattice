@@ -14,7 +14,7 @@ mod wire_shape;
 
 pub use auth::{
     AuthCatalogOutcome, AuthKey, AuthLoginOutcome, AuthStatus, LoginAction, LoginResponse,
-    ProviderAuthStatus, RevocationStatus, require_chatgpt,
+    ProviderAuthStatus, RevocationStatus, require_login_provider,
 };
 pub use drain_timeout::{DrainTimeout, parse_drain_timeout};
 pub use lattice_context::{

@@ -199,8 +199,23 @@ impl Catalog {
         let builtins = ProviderRegistry::builtins();
         for provider in builtins.iter().chain(registry.iter()) {
             if let Some(id) = &provider.catalog
-                && let Some(value) = raw.remove(id)
+                && let Some(mut value) = raw.remove(id)
             {
+                // `google-vertex` 原始目录混有第三方托管模型（Anthropic/MaaS 等），
+                // 它们自带不同的 `provider.npm`，不能走 Google 官方 publisher 端点。
+                if id == "google-vertex"
+                    && let Some(models) = value
+                        .get_mut("models")
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    models.retain(|_, model| {
+                        model
+                            .get("provider")
+                            .and_then(|provider| provider.get("npm"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(|npm| npm == "@ai-sdk/google-vertex")
+                    });
+                }
                 let Object(entry) = serde_json::from_value(value)?;
                 entries.insert(id.clone(), entry);
             }

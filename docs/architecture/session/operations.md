@@ -37,7 +37,7 @@ status: active
 | 检查有效上下文：`inspect` | `LocalClient::inspect` | SessionId 与可选位置（缺省为当前位置） | 纯只读，不受活跃 Turn 影响；会话或节点不存在时返回 NotFound |
 | 查看用量：`usage` | `LocalClient::usage` | SessionId 或前缀 | 见[当前路径的用量查询](#当前路径的用量查询) |
 | 模型候选：`models` | `LocalClient::models` | 按 provider 列出（可只要可用的），或指定一个模型 | 见[模型候选](../llm/models.md#模型候选) |
-| 凭据与元数据：`auth_*` 与 `models_refresh` | `LocalClient::{auth_set, auth_login, auth_logout, auth_remove, auth_status, models_refresh}` 与 `LocalAuthLogin` | 见[凭据命令](../llm/credentials.md#凭据命令) | 录入与删除 key、SIWC 登录与登出、provider 可用性状态；刷新模型目录，部分失败时返回失败来源与已更新部分 |
+| 凭据与元数据：`auth_*` 与 `models_refresh` | `LocalClient::{auth_set, auth_login, auth_logout, auth_remove, auth_status, models_refresh}` 与 `LocalAuthLogin` | 见[凭据命令](../llm/credentials.md#凭据命令) | 录入与删除凭据（API key 与 Vertex OAuth client）、OAuth 登录与登出、provider 可用性状态；刷新模型目录，部分失败时返回失败来源与已更新部分 |
 | IM 凭据与配置重载：`im_auth_*`、`im_reload` | `LocalClient::{im_auth_set, im_auth_remove, im_auth_status, im_reload}` | 平台名与密钥，或无参数 | 读写 IM 平台凭据，写删成功或收到重载请求后重新挂载 `"im"` 组件并返回挂载结果，见[IM 网关](../im.md#宿主托管重新挂载与-cli-接口) |
 | 读取更早的对话：`history` | `LocalClient::history_before` | SessionId、节点 `before` 与轮数（1 到 100） | 沿父链往回取完整的若干轮，并标明是否还有更早历史，见[观察与重连](recovery.md#观察与重连) |
 | 退回：`rewind` | `LocalClient::rewind` | SessionId、目标节点与工作区路径 | 核对项目绑定后把当前位置移到树上任意已有节点；之后的提交从那里分叉，原分支保留；不修改会话设置与工作区文件 |
@@ -168,7 +168,7 @@ status: active
 
 ## 凭据命令与私有交换
 
-凭据命令经后台执行，规则见[模型接入合同](../llm/credentials.md#凭据命令)。登录占一个普通连接，不建立 Turn Owner：前端发 `auth_login {provider}`，后台在同一连接交付 `auth_login_authorization {authorization_url}`；前端可以发送 `action=callback {url}` 或 `action=cancel`，后台最后给 `auth_login_result`（signed_in、非敏感状态及目录刷新结果，或 cancelled）或安全错误。凭据保存后拉取目录，目录失败随 signed_in 返回警告，不撤销登录。浏览器直接回调无需前端续消息。新消息与其载荷严格拒绝未知字段，URL 只在私有登录消息中传输。
+凭据命令经后台执行，规则见[模型接入合同](../llm/credentials.md#凭据命令)。登录占一个普通连接，不建立 Turn Owner：前端发 `auth_login {provider}`，后台在同一连接交付 `auth_login_authorization {authorization_url}`；前端可以发送 `action=callback {url}` 或 `action=cancel`，后台最后给 `auth_login_result`（`signed_in`、非敏感状态及可选的目录刷新结果，或 `cancelled`）或安全错误。具有独立账号目录的 provider（如 `chatgpt`）在凭据保存后拉取目录，目录失败随 `signed_in` 返回警告、不撤销登录；使用共享目录元数据（如 `vertex`）的 provider 省略 `catalog` 字段。浏览器直接回调无需前端续消息。新消息与其载荷严格拒绝未知字段，URL 只在私有登录消息中传输。
 
 前端 EOF、取消或传输失败会取消未提交的登录；后台负责必要文件工作的监督收尾。凭据文件发布是成功提交点，发布后断线或迟到取消不回滚，结果不明时用 `auth status` 核验。logout/remove 的结果显式带撤销状态，remove 同时保留是否删除材料的含义。
 
