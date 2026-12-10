@@ -1038,7 +1038,7 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
 
-    // 第 1 轮：带流式草稿闸门的正常完成轮次（先验证思考块草稿，再发首段正文）
+    // 第 1 轮：带流式草稿闸门的正常完成轮次（首段正文才产生草稿）
     let (release_chunk1_tx, release_chunk1_rx) = oneshot::channel();
     let (release_finish_tx, release_finish_rx) = oneshot::channel();
     let listener = &harness.listener;
@@ -1071,26 +1071,19 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
     )]);
 
     let (_, drafts) = tokio::join!(model_round1, async {
-        let init_drafts = io.wait_draft_count(1).await;
-        assert_eq!(
-            init_drafts[0].2, "<tg-thinking>思考中…</tg-thinking>",
-            "接单后首字前应立即推送思考块草稿"
-        );
-        assert!(init_drafts[0].3, "思考块草稿必须设置 can_stop=true");
-        assert_ne!(init_drafts[0].1, 0, "draft_id 必须为非零值");
         release_chunk1_tx.send(()).unwrap();
 
-        let drafts = io.wait_draft_count(2).await;
-        assert_eq!(drafts[1].1, init_drafts[0].1, "同轮草稿应复用同一 draft_id");
+        let drafts = io.wait_draft_count(1).await;
+        assert_ne!(drafts[0].1, 0, "draft_id 必须为非零值");
         assert_eq!(
-            drafts[1].2, "<p>流式草稿前半段</p>",
+            drafts[0].2, "<p>流式草稿前半段</p>",
             "草稿只应包含可见助手正文"
         );
         assert!(
-            !drafts[1].2.contains("绝密思考内容"),
+            !drafts[0].2.contains("绝密思考内容"),
             "流式草稿严禁泄露隐藏推理内容"
         );
-        assert!(drafts[1].3, "流式草稿必须设置 can_stop=true");
+        assert!(drafts[0].3, "流式草稿必须设置 can_stop=true");
         release_finish_tx.send(()).unwrap();
         drafts
     });
@@ -2367,14 +2360,7 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
         .await
         .unwrap();
 
-    // 接单后在首字到达前立即发出思考块草稿（占用单 chat 1 秒节流窗口）
-    let drafts0 = io1.wait_draft_count(1).await;
-    let inst1_draft_id = drafts0[0].1;
-    assert_eq!(drafts0[0].2, "<tg-thinking>思考中…</tg-thinking>");
-    assert!(drafts0[0].3);
-    let t_empty_draft = io1.draft_timestamps.lock().unwrap()[0];
-
-    // 首段增量在满 1 秒节流窗口后发出
+    // 首段增量到达后立即发出首个草稿
     let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"首段实时文本\"},\"finish_reason\":null}]}\n\n";
     sock1
         .write_all(format!("{:X}\r\n{chunk1}\r\n", chunk1.len()).as_bytes())
@@ -2382,16 +2368,11 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
         .unwrap();
     sock1.flush().await.unwrap();
 
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let drafts1 = io1.wait_draft_count(2).await;
-    assert_eq!(drafts1[1].1, inst1_draft_id);
-    assert_eq!(drafts1[1].2, "<p>首段实时文本</p>");
-    assert!(drafts1[1].3);
-    let t_first_draft = io1.draft_timestamps.lock().unwrap()[1];
-    assert!(
-        t_first_draft.duration_since(t_empty_draft) >= Duration::from_secs(1),
-        "思考块草稿与首段正文草稿间隔不得小于 1 秒"
-    );
+    let drafts0 = io1.wait_draft_count(1).await;
+    let inst1_draft_id = drafts0[0].1;
+    assert_eq!(drafts0[0].2, "<p>首段实时文本</p>");
+    assert!(drafts0[0].3);
+    let t_first_draft = io1.draft_timestamps.lock().unwrap()[0];
 
     // 节流窗口内合并两段 SSE 增量，富草稿保留超过纯文本单条上限的正文。
     let chunk2 =
@@ -2418,18 +2399,18 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
     }
     assert_eq!(
         io1.sent_drafts.lock().unwrap().len(),
-        2,
+        1,
         "1 秒节流窗口内不得提前发送下一条草稿"
     );
 
     // 满 1 秒后发送合并正文。
     tokio::time::advance(Duration::from_millis(950)).await;
-    let drafts2 = io1.wait_draft_count(3).await;
+    let drafts1 = io1.wait_draft_count(2).await;
     assert_eq!(
-        drafts2[2].2,
+        drafts1[1].2,
         format!("<p>首段实时文本中间增量{tail_4096}</p>")
     );
-    let t_second_draft = io1.draft_timestamps.lock().unwrap()[2];
+    let t_second_draft = io1.draft_timestamps.lock().unwrap()[1];
     assert!(
         t_second_draft.duration_since(t_first_draft) >= Duration::from_secs(1),
         "同一 chat 两份草稿间隔不得小于 1 秒"
@@ -2437,8 +2418,8 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
 
     // 无新 SSE 增量，推进虚拟时间 25 秒触发保活草稿刷新
     tokio::time::advance(Duration::from_secs(25)).await;
-    let drafts3 = io1.wait_draft_count(4).await;
-    assert_eq!(drafts3[3].1, inst1_draft_id);
+    let drafts2 = io1.wait_draft_count(3).await;
+    assert_eq!(drafts2[2].1, inst1_draft_id);
 
     // 结束第 1 轮并关闭第 1 个网关实例（模拟 IM 重新挂载）
     let done_frame =
@@ -3204,7 +3185,12 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
 
-    // 1. 首次思考块草稿请求已发出并将耗时 30 秒（超过 25 秒保活间隔）
+    // 1. 首段正文触发首次草稿请求，该请求将耗时 30 秒（超过 25 秒保活间隔）
+    sock1
+        .write_all(format!("{:X}\r\n{chunk1}\r\n", chunk1.len()).as_bytes())
+        .await
+        .unwrap();
+    sock1.flush().await.unwrap();
     io.wait_draft_entered(1).await;
 
     // 2. 分段推进虚拟时间 30 秒（每 15 秒向模型流写入 SSE 注释帧防止模型侧空闲超时），让第 1 次草稿超时返回，
@@ -3244,9 +3230,8 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     }
     tokio::time::resume();
     let wall_finish_start = std::time::Instant::now();
-    let done_frame = format!(
-        "{chunk1}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
-    );
+    let done_frame =
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     sock1
         .write_all(format!("{:X}\r\n{done_frame}\r\n0\r\n\r\n", done_frame.len()).as_bytes())
         .await
@@ -3285,9 +3270,9 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     harness.shutdown().await;
 }
 
-// 场景 19：模型输出半截正文后断流重试时，必须向 Telegram 发送思考块草稿清除失败尝试的旧内容，随后更新为第二次尝试正文并送达最终回复
+// 场景 19：模型输出半截正文后断流重试时，重试等待期间不发空草稿也不重启 typing，第二次尝试的正文替换旧草稿并送达最终回复
 #[tokio::test(start_paused = true)]
-async fn restores_thinking_draft_on_model_retry_without_restarting_typing() {
+async fn model_retry_sends_no_empty_draft_and_replaces_stale_draft_with_second_attempt() {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
@@ -3308,14 +3293,6 @@ async fn restores_thinking_draft_on_model_retry_without_restarting_typing() {
         )
         .await
         .unwrap();
-    let drafts_init = io.wait_draft_count(1).await;
-    let active_draft_id = drafts_init[0].1;
-    assert_eq!(
-        drafts_init[0].2, "<tg-thinking>思考中…</tg-thinking>",
-        "接单后应先发送思考块草稿"
-    );
-    assert!(drafts_init[0].3);
-
     let partial_chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"半截失败尝试草稿\"},\"finish_reason\":null}]}\n\n";
     sock_attempt1
         .write_all(format!("{:X}\r\n{partial_chunk}\r\n", partial_chunk.len()).as_bytes())
@@ -3323,31 +3300,32 @@ async fn restores_thinking_draft_on_model_retry_without_restarting_typing() {
         .unwrap();
     sock_attempt1.flush().await.unwrap();
 
-    let drafts_first = io.wait_draft_count(2).await;
-    assert_eq!(drafts_first[1].1, active_draft_id);
-    assert_eq!(drafts_first[1].2, "<p>半截失败尝试草稿</p>");
-    assert!(drafts_first[1].3);
+    let drafts_first = io.wait_draft_count(1).await;
+    let active_draft_id = drafts_first[0].1;
+    assert_eq!(drafts_first[0].2, "<p>半截失败尝试草稿</p>");
+    assert!(drafts_first[0].3);
 
     // 突然关闭第一次尝试的 TCP 流以模拟中途断流
     drop(sock_attempt1);
 
-    // 2. 接受第二次模型尝试连接并暂不返回正文：等待第二次正文期间，网关必须已向 Telegram 发送思考块草稿替换旧内容！
+    // 2. 接受第二次模型尝试连接并暂不返回正文：重试等待期间不得发空草稿，也不得重启 typing
     let (mut sock_attempt2, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock_attempt2).await;
 
-    let drafts_cleared = io.wait_draft_count(3).await;
-    assert_eq!(drafts_cleared[2].1, active_draft_id);
-    assert_eq!(
-        drafts_cleared[2].2, "<tg-thinking>思考中…</tg-thinking>",
-        "模型断流进入重试等待期间，必须发送思考块草稿清除上一轮失败尝试的半截内容"
-    );
-    assert!(drafts_cleared[2].3);
     let actions_after_clear = io.chat_actions_snapshot().len();
     tokio::time::advance(Duration::from_secs(8)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        io.sent_drafts.lock().unwrap().len(),
+        1,
+        "模型断流进入重试等待期间不得发送空草稿"
+    );
     assert_eq!(
         io.chat_actions_snapshot().len(),
         actions_after_clear,
-        "重试回到思考块不重启 typing"
+        "重试清空正文不重启 typing"
     );
 
     // 3. 第二次模型尝试流式输出新正文并完成，草稿更新为新正文，最终回复送达新正文
@@ -3364,9 +3342,9 @@ async fn restores_thinking_draft_on_model_retry_without_restarting_typing() {
         .unwrap();
     sock_attempt2.flush().await.unwrap();
 
-    let drafts_retried = io.wait_draft_count(4).await;
-    assert_eq!(drafts_retried[3].1, active_draft_id);
-    assert_eq!(drafts_retried[3].2, "<p>第二次尝试完整回复</p>");
+    let drafts_retried = io.wait_draft_count(2).await;
+    assert_eq!(drafts_retried[1].1, active_draft_id);
+    assert_eq!(drafts_retried[1].2, "<p>第二次尝试完整回复</p>");
 
     let done_frame =
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -3413,26 +3391,38 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
 
-    // 0. 思考块草稿在 t=0 发起，期间推送首段正文；t=6s 完成思考块草稿后立即发起首段正文草稿（第 2 次请求）
-    io.wait_draft_entered(1).await;
+    // 0. 首段正文在 t=0 触发第 1 次草稿请求，耗时 6 秒在 t=6s 成功完成
     let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"长思考期间的草稿预览\"},\"finish_reason\":null}]}\n\n";
     sock1
         .write_all(format!("{:X}\r\n{chunk1}\r\n", chunk1.len()).as_bytes())
         .await
         .unwrap();
     sock1.flush().await.unwrap();
+    io.wait_draft_entered(1).await;
     tokio::time::advance(Duration::from_secs(6)).await;
-    let init_drafts = io.wait_draft_count(1).await;
-    assert_eq!(init_drafts[0].2, "<tg-thinking>思考中…</tg-thinking>");
+    let first_drafts = io.wait_draft_count(1).await;
+    assert_eq!(first_drafts[0].2, "<p>长思考期间的草稿预览</p>");
+    let t0 = io.draft_timestamps.lock().unwrap()[0];
 
-    // 1. 首段正文草稿在 t=6s 发起，耗时 6 秒在 t=12s 成功完成
+    // 1. 从 t=6s 再推进 19 秒到达 t=25s（距第 1 次发起满 25 秒），第 2 次保活请求必须准时发起（而非等到 t=31s），并在 t=31s 完成
+    tokio::time::advance(Duration::from_secs(10)).await;
+    sock1.write_all(ping_wire.as_bytes()).await.unwrap();
+    sock1.flush().await.unwrap();
+    tokio::time::advance(Duration::from_secs(9)).await;
     io.wait_draft_entered(2).await;
-    tokio::time::advance(Duration::from_secs(6)).await;
-    let text_drafts = io.wait_draft_count(2).await;
-    assert_eq!(text_drafts[1].2, "<p>长思考期间的草稿预览</p>");
-    let t1 = io.draft_timestamps.lock().unwrap()[1];
 
-    // 2. 从 t=12s 再推进 19 秒到达 t=31s（距第 2 次发起满 25 秒），第 3 次保活请求必须准时发起（而非等到 t=37s），并在 t=37s 完成
+    tokio::time::advance(Duration::from_secs(6)).await;
+    sock1.write_all(ping_wire.as_bytes()).await.unwrap();
+    sock1.flush().await.unwrap();
+    let _ = io.wait_draft_count(2).await;
+    let t1 = io.draft_timestamps.lock().unwrap()[1];
+    assert_eq!(
+        t1.duration_since(t0),
+        Duration::from_secs(25),
+        "每次成功请求耗时 6 秒时，两次草稿投递间隔必须为 25 秒（小于 30 秒有效期），不得叠加为 31 秒"
+    );
+
+    // 2. 再推进 19 秒到达 t=50s，第 3 次保活请求准时发起并在 t=56s 完成，投递间隔同样为 25 秒
     tokio::time::advance(Duration::from_secs(10)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
@@ -3440,28 +3430,9 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     io.wait_draft_entered(3).await;
 
     tokio::time::advance(Duration::from_secs(6)).await;
-    sock1.write_all(ping_wire.as_bytes()).await.unwrap();
-    sock1.flush().await.unwrap();
     let _ = io.wait_draft_count(3).await;
     let t2 = io.draft_timestamps.lock().unwrap()[2];
-    let interval_1_2 = t2.duration_since(t1);
-    assert_eq!(
-        interval_1_2,
-        Duration::from_secs(25),
-        "每次成功请求耗时 6 秒时，两次草稿投递间隔必须为 25 秒（小于 30 秒有效期），不得叠加为 31 秒"
-    );
-
-    // 3. 再推进 19 秒到达 t=56s，第 4 次保活请求准时发起并在 t=62s 完成，投递间隔同样为 25 秒
-    tokio::time::advance(Duration::from_secs(10)).await;
-    sock1.write_all(ping_wire.as_bytes()).await.unwrap();
-    sock1.flush().await.unwrap();
-    tokio::time::advance(Duration::from_secs(9)).await;
-    io.wait_draft_entered(4).await;
-
-    tokio::time::advance(Duration::from_secs(6)).await;
-    let _ = io.wait_draft_count(4).await;
-    let t3 = io.draft_timestamps.lock().unwrap()[3];
-    assert_eq!(t3.duration_since(t2), Duration::from_secs(25));
+    assert_eq!(t2.duration_since(t1), Duration::from_secs(25));
 
     tokio::time::resume();
     let done_frame =
@@ -9312,15 +9283,15 @@ async fn command_menu_sync_interrupts_inflight_and_backoff_on_stop_and_backend_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_first_text_and_cancels_before_first_token()
+async fn streams_typing_without_drafts_during_reasoning_stops_typing_on_first_draft_and_cancels_before_first_token()
  {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
     let chat = chat_key_from_id(PRIVATE_CHAT_ID);
 
-    // 第 1 轮：仅输出隐藏推理，验证立即发出 typing 与思考块草稿、4 秒续发 typing、25 秒保活思考块草稿，
-    // 且首段含正文的草稿成功后立即停止 typing。
+    // 第 1 轮：仅输出隐藏推理，验证立即发出 typing、4 秒续发 typing、推理阶段（超过 25 秒）不发任何草稿，
+    // 且首段正文的草稿成功后立即停止 typing。
     io.push_updates(vec![private_text_update(
         9501,
         PRIVATE_CHAT_ID,
@@ -9348,15 +9319,6 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
     assert_eq!(first_actions[0].2, TelegramChatAction::Typing);
     let t0_action = first_actions[0].0;
 
-    let first_drafts = io.wait_draft_count(1).await;
-    let round1_draft_id = first_drafts[0].1;
-    assert_eq!(first_drafts[0].0, chat);
-    assert_eq!(
-        first_drafts[0].2, "<tg-thinking>思考中…</tg-thinking>",
-        "推理阶段未出正文前应发思考块草稿"
-    );
-    assert!(first_drafts[0].3, "思考块草稿必须带 can_stop=true");
-
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
 
@@ -9378,18 +9340,20 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
         Duration::from_secs(8)
     );
 
-    // 补足至 25 秒（分段发送 SSE 心跳避免空闲超时）：验证思考块草稿按 25 秒保活且仍不泄露推理
+    // 补足至 25 秒（分段发送 SSE 心跳避免空闲超时）：推理阶段整段不发任何草稿
     tokio::time::advance(Duration::from_secs(10)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
     tokio::time::advance(Duration::from_secs(7)).await;
-    let keepalive_drafts = io.wait_draft_count(2).await;
-    assert_eq!(keepalive_drafts[1].1, round1_draft_id);
-    assert_eq!(keepalive_drafts[1].2, "<tg-thinking>思考中…</tg-thinking>");
-    assert!(keepalive_drafts[1].3);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        io.sent_drafts.lock().unwrap().is_empty(),
+        "首段可见正文出现前不得发送任何草稿"
+    );
 
-    // 推进 1 秒越过保活草稿的 1 秒节流，输出首段可见正文 -> 立即发出含正文的草稿并停止 typing
-    tokio::time::advance(Duration::from_secs(1)).await;
+    // 输出首段可见正文 -> 立即发出首个草稿（带停止按钮）并停止 typing
     let text_chunk =
         "data: {\"choices\":[{\"delta\":{\"content\":\"正式正文\"},\"finish_reason\":null}]}\n\n";
     sock1
@@ -9398,9 +9362,10 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
         .unwrap();
     sock1.flush().await.unwrap();
 
-    let non_empty_drafts = io.wait_draft_count(3).await;
-    assert_eq!(non_empty_drafts[2].1, round1_draft_id);
-    assert_eq!(non_empty_drafts[2].2, "<p>正式正文</p>");
+    let first_drafts = io.wait_draft_count(1).await;
+    assert_eq!(first_drafts[0].0, chat);
+    assert_eq!(first_drafts[0].2, "<p>正式正文</p>");
+    assert!(first_drafts[0].3, "草稿必须带 can_stop=true");
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
@@ -9425,7 +9390,7 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
     sock1.flush().await.unwrap();
     assert_eq!(io.wait_message_count(1).await[0].1, "<p>正式正文</p>");
 
-    // 第 2 轮：仅隔 500ms 发起新轮次（验证 sendMessage 已清软冷却），在推理阶段用思考块草稿停止按钮取消
+    // 第 2 轮：仅隔 500ms 发起新轮次（验证 sendMessage 已清软冷却），推理阶段没有草稿与停止按钮，用 /cancel 取消
     tokio::time::advance(Duration::from_millis(500)).await;
     let draft_count_before_r2 = io.sent_drafts.lock().unwrap().len();
     let action_count_before_r2 = io.chat_actions_snapshot().len();
@@ -9451,21 +9416,23 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
     sock2.flush().await.unwrap();
 
     let _ = io.wait_chat_action_count(action_count_before_r2 + 1).await;
-    let r2_drafts = io.wait_draft_count(draft_count_before_r2 + 1).await;
-    let r2_empty_draft = r2_drafts.last().unwrap();
-    assert_eq!(r2_empty_draft.2, "<tg-thinking>思考中…</tg-thinking>");
-    assert!(r2_empty_draft.3);
+    assert_eq!(
+        io.sent_drafts.lock().unwrap().len(),
+        draft_count_before_r2,
+        "推理阶段不得发送草稿"
+    );
 
-    io.push_updates(vec![stop_draft_update(
+    io.push_updates(vec![private_text_update(
         9503,
         PRIVATE_CHAT_ID,
-        r2_empty_draft.1,
+        ALLOWED_UID,
+        "/cancel",
     )]);
     let msgs = io.wait_message_count(3).await;
     let r2_texts: Vec<&str> = msgs[1..].iter().map(|(_, t)| t.as_str()).collect();
     assert!(
         r2_texts.contains(&"已取消，等待这一轮结束"),
-        "推理阶段点击思考块草稿停止按钮应取消成功: {r2_texts:?}"
+        "推理阶段发 /cancel 应取消成功: {r2_texts:?}"
     );
     assert!(
         r2_texts.iter().any(|t| t.contains("［本轮已取消")),
@@ -9545,15 +9512,16 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
     let a2 = io.wait_chat_action_count(2).await;
     assert_eq!(a2[1].0.duration_since(t_dl_start), Duration::from_secs(4));
 
-    // 在 t=5s 放行下载 -> 轮次接受并立刻发出思考块草稿，typing 不应在 t=5s 突发第 3 次，而是等到 t=8s
+    // 在 t=5s 放行下载 -> 轮次接受，首字前不发草稿，typing 不应在 t=5s 突发第 3 次，而是等到 t=8s
     tokio::time::advance(Duration::from_secs(1)).await;
     dl_release_tx.send(()).unwrap();
 
     let (mut sock_img, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock_img).await;
-    let d1 = io.wait_draft_count(1).await;
-    assert_eq!(d1[0].2, "<tg-thinking>思考中…</tg-thinking>");
-    assert!(d1[0].3);
+    assert!(
+        io.sent_drafts.lock().unwrap().is_empty(),
+        "轮次接受后首字前不应发出草稿"
+    );
     assert_eq!(
         io.chat_actions_snapshot().len(),
         2,
@@ -9580,7 +9548,7 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
         .await
         .unwrap();
     sock_img.flush().await.unwrap();
-    let _ = io.wait_draft_count(2).await;
+    let _ = io.wait_draft_count(1).await;
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
@@ -9678,7 +9646,6 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
 
     let (mut sock1, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock1).await;
-    let _ = io.wait_draft_count(1).await; // 思考块草稿
 
     sock1
         .write_all(
@@ -9696,13 +9663,12 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
         .unwrap();
     sock1.flush().await.unwrap();
 
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let drafts = io.wait_draft_count(2).await;
+    let drafts = io.wait_draft_count(1).await;
     assert_eq!(
-        drafts[1].2,
+        drafts[0].2,
         "<pre><code class=\"language-rust\">fn demo()</code></pre>"
     );
-    assert_eq!(io.sent_draft_kinds.lock().unwrap()[1], SentKind::RichHtml);
+    assert_eq!(io.sent_draft_kinds.lock().unwrap()[0], SentKind::RichHtml);
 
     let tail_md = " {}\\n```\\n\\n**结论** 见 [文档](https://example.com) 与 `cargo test`";
     let chunk2 = format!(
@@ -9748,9 +9714,6 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
     )]);
     let (mut sock2, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock2).await;
-    let drafts = io.wait_draft_count(before + 1).await;
-    assert_eq!(drafts[before].2, "");
-    assert_eq!(io.sent_draft_kinds.lock().unwrap()[before], SentKind::Plain);
     sock2.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
     let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"**降级草稿**\"},\"finish_reason\":null}]}\n\n";
     sock2
@@ -9758,12 +9721,9 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
         .await
         .unwrap();
     sock2.flush().await.unwrap();
-    let drafts = io.wait_draft_count(before + 2).await;
-    assert_eq!(drafts[before + 1].2, "**降级草稿**");
-    assert_eq!(
-        io.sent_draft_kinds.lock().unwrap()[before + 1],
-        SentKind::Plain
-    );
+    let drafts = io.wait_draft_count(before + 1).await;
+    assert_eq!(drafts[before].2, "**降级草稿**");
+    assert_eq!(io.sent_draft_kinds.lock().unwrap()[before], SentKind::Plain);
     let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     sock2
         .write_all(format!("{:X}\r\n{end}\r\n0\r\n\r\n", end.len()).as_bytes())
