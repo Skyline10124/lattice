@@ -55,5 +55,6 @@
 - [ADR 0013](adr/0013-user-image-input.md)：用户图片输入覆盖对话原语（`png`/`jpeg`/`webp`/`gif` 文件头魔数识别、保序 `MessageSemantic::Image` 与单轮上限）、会话库内容寻址 `blobs` 表、`PlannedTurnRequest` 读取前精确帧计长、模型 `input` 输入模态与五种协议同源流式编码、`32 MiB` 本地请求体预算与远端 `HTTP 413` 分离，以及 CLI `--image`、TUI 内联图片与 `/tmp` 私有暂存、Telegram 私聊单图与 `media_group_id` 相册合并输入；TUI 前端排队图片规则由 ADR 0014 移除，打开时全扫 `blobs` 核验由 #441 改为派生表 `blob_meta`（v13）、读时核验字节与 `32 MiB` redb 页缓存上限。
 - [ADR 0014](adr/0014-model-context-domain.md)：引入纯同步零 I/O 领域 crate `lattice-context` 与 `NodeId` 上移，在同一会话树上分离人类 Transcript 与模型上下文双读路径；定义开放来源标识 `Channel`、通用输入 `ContextInput` 与强类型批量编辑 `ContextOp`/`ContextEdit`，拆解 `Node::UserMessage` 为独立 `Node::Input` 与 `Step 0` 的 `TurnStartMeta` 以解耦上下文投喂与 Turn 触发，新增 `expected_position` 乐观位置基线，并前置移除 TUI 前端消息排队功能。
 - [ADR 0015](adr/0015-retain-sessions-across-store-format-upgrades.md)：会话库从格式版本 `11` 起升级时保留旧会话：每次升版登记规范 JSON 层的转换，硬切须维护者批准并显式登记；转换前留副本且只保留最近一份，提交结果不确定时停写、重开后核对；打开仍不迁移，由 `lattice daemon restart` 与 `install` 经用户确认后触发；门禁按转换链核对全部历史夹具的保留语义。
+- [ADR 0017](adr/0017-session-without-workspace.md)：提议中。会话不再绑定工作区：Session 记录删除项目路径，六类请求删除 `workspace`，`binding_mismatch` 删除；agent profile 只读配置目录下的 `agents`，项目内的 `.lattice/agents` 不再读取；会话的工作空间是节点视图，由会话设置、节点报告与子调用记录派生，不另存状态；会话库升版登记转换；修订 ADR 0012 的项目绑定、ADR 0010 的 agents 目录与 ADR 0011 的 IM `workspace` 配置。
 
 ADR 与合同的分工见[文档写作](governance/writing.md#文档放在哪里)。
