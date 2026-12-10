@@ -42,10 +42,10 @@ else:
 | --- | --- | --- | --- |
 | User | iris-7 `#8695e3` | iris-10 `#4a54b2` | `USER` / `USER · <channel>` 标题 |
 | Assistant | 终端默认前景色 | 终端默认前景色 | agent 标题、正文、输入、评论正文、Warn 正文和面板的标题与内容 |
-| ToolOk | cyan-7 `#2ab0b0` | cyan-10 `#006f6f` | 成功勾号、diff 新增行 |
+| ToolOk | cyan-7 `#2ab0b0` | cyan-10 `#006f6f` | 成功勾号、Info 级的完成结局（整行）、diff 新增行 |
 | ToolErr | signal-red-7 `#e8736c` | signal-red-10 `#b21823` | 失败符号、错误摘要、Error 级状态消息、ERROR 标题和 diff 删除行 |
 | Warn | amber-7 `#d38926` | amber-10 `#885300` | WARN 标题 |
-| DimMeta | warm-gray-8 `#857f78` | warm-gray-9 `#777068` | 状态、工具名、字节数、标题线与右端状态、Info 与释放后的 Warn 状态消息、启动横幅及 Markdown 的引用、链接 URL、分隔线、表格框线、代码块装饰线和 diff 头 |
+| DimMeta | warm-gray-8 `#857f78` | warm-gray-9 `#777068` | 状态、工具名、字节数、标题线与右端状态、Info 与释放后的 Warn 状态消息（Info 级的完成结局除外）、启动横幅及 Markdown 的引用、链接 URL、分隔线、表格框线、代码块装饰线和 diff 头 |
 
 ### 填充面
 
