@@ -43,8 +43,8 @@ use crate::{
     telegram::{
         OffsetTracker, RawTelegramUpdate, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
         TelegramBotCommand, TelegramBotCommandScope, TelegramChatAction, TelegramDownloadError,
-        TelegramEntityKind, TelegramIo, TelegramMessageEntity, TelegramPollBatch, TelegramUpdate,
-        chat_key_from_id, inbound_id_from_update_id, visible_bot_commands,
+        TelegramIo, TelegramPollBatch, TelegramUpdate, chat_key_from_id, inbound_id_from_update_id,
+        visible_bot_commands,
     },
 };
 
@@ -73,6 +73,88 @@ type BeforeAckHook = Box<dyn FnMut(&[InboundId]) + Send>;
 
 type ScriptedPollItem = (Duration, Result<Vec<TelegramUpdate>, TelegramApiError>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SentKind {
+    Plain,
+    RichHtml,
+}
+
+impl FakeTelegramIo {
+    async fn record_send_message(
+        &self,
+        chat: &ChatKey,
+        text: &str,
+        kind: SentKind,
+    ) -> Result<(), TelegramApiError> {
+        self.send_entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.send_entered_notify.notify_waiters();
+        let maybe_gate = self.block_send_gate.lock().unwrap().take();
+        if let Some(gate) = maybe_gate {
+            let _ = gate.await;
+        }
+        let matching_gate = {
+            let mut guard = self.matching_send_gate.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_some_and(|(expected, _, _)| expected == text)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, entered_tx, release_rx)) = matching_gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+        if let Some(override_res) = self.send_overrides.lock().unwrap().pop_front() {
+            override_res?;
+        }
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((chat.clone(), text.to_owned()));
+        self.sent_message_kinds.lock().unwrap().push(kind);
+        self.message_notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn record_send_message_draft(
+        &self,
+        chat: &ChatKey,
+        draft_id: i64,
+        text: &str,
+        kind: SentKind,
+        can_stop: bool,
+    ) -> Result<(), TelegramApiError> {
+        self.draft_entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.draft_entered_notify.notify_waiters();
+        if kind == SentKind::RichHtml
+            && let Some(result) = self.rich_draft_overrides.lock().unwrap().pop_front()
+        {
+            result?;
+        }
+        let slow = self.slow_draft_behavior.lock().unwrap().clone();
+        if let Some((delay, result)) = slow {
+            tokio::time::sleep(delay).await;
+            result?;
+        }
+        self.draft_timestamps
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        self.sent_drafts
+            .lock()
+            .unwrap()
+            .push((chat.clone(), draft_id, text.to_owned(), can_stop));
+        self.sent_draft_kinds.lock().unwrap().push(kind);
+        self.draft_notify.notify_waiters();
+        Ok(())
+    }
+}
+
 struct FakeTelegramIo {
     batches: StdMutex<VecDeque<ScriptedPollItem>>,
     batch_notify: Notify,
@@ -82,15 +164,16 @@ struct FakeTelegramIo {
     poll_timestamps: StdMutex<Vec<tokio::time::Instant>>,
     offset_notify: Notify,
     sent_messages: StdMutex<Vec<(ChatKey, String)>>,
-    sent_message_entities: StdMutex<Vec<Vec<TelegramMessageEntity>>>,
+    sent_message_kinds: StdMutex<Vec<SentKind>>,
     message_notify: Notify,
     sent_chat_actions: StdMutex<Vec<RecordedChatActionCall>>,
     chat_action_overrides: StdMutex<VecDeque<Result<(), TelegramApiError>>>,
     chat_action_gate: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     chat_action_notify: Notify,
     sent_drafts: StdMutex<Vec<(ChatKey, i64, String, bool)>>,
-    sent_draft_entities: StdMutex<Vec<Vec<TelegramMessageEntity>>>,
+    sent_draft_kinds: StdMutex<Vec<SentKind>>,
     draft_timestamps: StdMutex<Vec<tokio::time::Instant>>,
+    rich_draft_overrides: StdMutex<VecDeque<Result<(), TelegramApiError>>>,
     draft_notify: Notify,
     send_overrides: StdMutex<VecDeque<Result<(), TelegramApiError>>>,
     block_send_gate: StdMutex<Option<oneshot::Receiver<()>>>,
@@ -126,15 +209,16 @@ impl Default for FakeTelegramIo {
             poll_timestamps: StdMutex::new(Vec::new()),
             offset_notify: Notify::new(),
             sent_messages: StdMutex::new(Vec::new()),
-            sent_message_entities: StdMutex::new(Vec::new()),
+            sent_message_kinds: StdMutex::new(Vec::new()),
             message_notify: Notify::new(),
             sent_chat_actions: StdMutex::new(Vec::new()),
             chat_action_overrides: StdMutex::new(VecDeque::new()),
             chat_action_gate: StdMutex::new(None),
             chat_action_notify: Notify::new(),
             sent_drafts: StdMutex::new(Vec::new()),
-            sent_draft_entities: StdMutex::new(Vec::new()),
+            sent_draft_kinds: StdMutex::new(Vec::new()),
             draft_timestamps: StdMutex::new(Vec::new()),
+            rich_draft_overrides: StdMutex::new(VecDeque::new()),
             draft_notify: Notify::new(),
             send_overrides: StdMutex::new(VecDeque::new()),
             block_send_gate: StdMutex::new(None),
@@ -555,47 +639,13 @@ impl TelegramIo for FakeTelegramIo {
         self.offsets.lock().unwrap().is_acked_inbound(inbound_id)
     }
 
-    async fn send_message(
-        &self,
-        chat: &ChatKey,
-        text: &str,
-        entities: &[TelegramMessageEntity],
-    ) -> Result<(), TelegramApiError> {
-        self.send_entered_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.send_entered_notify.notify_waiters();
-        let maybe_gate = self.block_send_gate.lock().unwrap().take();
-        if let Some(gate) = maybe_gate {
-            let _ = gate.await;
-        }
-        let matching_gate = {
-            let mut guard = self.matching_send_gate.lock().unwrap();
-            if guard
-                .as_ref()
-                .is_some_and(|(expected, _, _)| expected == text)
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some((_, entered_tx, release_rx)) = matching_gate {
-            let _ = entered_tx.send(());
-            let _ = release_rx.await;
-        }
-        if let Some(override_res) = self.send_overrides.lock().unwrap().pop_front() {
-            override_res?;
-        }
-        self.sent_messages
-            .lock()
-            .unwrap()
-            .push((chat.clone(), text.to_owned()));
-        self.sent_message_entities
-            .lock()
-            .unwrap()
-            .push(entities.to_vec());
-        self.message_notify.notify_waiters();
-        Ok(())
+    async fn send_message(&self, chat: &ChatKey, text: &str) -> Result<(), TelegramApiError> {
+        self.record_send_message(chat, text, SentKind::Plain).await
+    }
+
+    async fn send_rich_message(&self, chat: &ChatKey, text: &str) -> Result<(), TelegramApiError> {
+        self.record_send_message(chat, text, SentKind::RichHtml)
+            .await
     }
 
     async fn send_chat_action(
@@ -627,31 +677,21 @@ impl TelegramIo for FakeTelegramIo {
         chat: &ChatKey,
         draft_id: i64,
         text: &str,
-        entities: &[TelegramMessageEntity],
         can_stop: bool,
     ) -> Result<(), TelegramApiError> {
-        self.draft_entered_count
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.draft_entered_notify.notify_waiters();
-        let slow = self.slow_draft_behavior.lock().unwrap().clone();
-        if let Some((delay, result)) = slow {
-            tokio::time::sleep(delay).await;
-            result?;
-        }
-        self.draft_timestamps
-            .lock()
-            .unwrap()
-            .push(tokio::time::Instant::now());
-        self.sent_drafts
-            .lock()
-            .unwrap()
-            .push((chat.clone(), draft_id, text.to_owned(), can_stop));
-        self.sent_draft_entities
-            .lock()
-            .unwrap()
-            .push(entities.to_vec());
-        self.draft_notify.notify_waiters();
-        Ok(())
+        self.record_send_message_draft(chat, draft_id, text, SentKind::Plain, can_stop)
+            .await
+    }
+
+    async fn send_rich_message_draft(
+        &self,
+        chat: &ChatKey,
+        draft_id: i64,
+        text: &str,
+        can_stop: bool,
+    ) -> Result<(), TelegramApiError> {
+        self.record_send_message_draft(chat, draft_id, text, SentKind::RichHtml, can_stop)
+            .await
     }
 
     async fn download_file(
@@ -998,7 +1038,7 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
 
-    // 第 1 轮：带流式草稿闸门的正常完成轮次（先验证初始空草稿，再发首段正文）
+    // 第 1 轮：带流式草稿闸门的正常完成轮次（先验证思考块草稿，再发首段正文）
     let (release_chunk1_tx, release_chunk1_rx) = oneshot::channel();
     let (release_finish_tx, release_finish_rx) = oneshot::channel();
     let listener = &harness.listener;
@@ -1032,14 +1072,20 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
 
     let (_, drafts) = tokio::join!(model_round1, async {
         let init_drafts = io.wait_draft_count(1).await;
-        assert_eq!(init_drafts[0].2, "", "接单后首字前应立即推送初始空草稿");
-        assert!(init_drafts[0].3, "初始空草稿必须设置 can_stop=true");
+        assert_eq!(
+            init_drafts[0].2, "<tg-thinking>思考中…</tg-thinking>",
+            "接单后首字前应立即推送思考块草稿"
+        );
+        assert!(init_drafts[0].3, "思考块草稿必须设置 can_stop=true");
         assert_ne!(init_drafts[0].1, 0, "draft_id 必须为非零值");
         release_chunk1_tx.send(()).unwrap();
 
         let drafts = io.wait_draft_count(2).await;
         assert_eq!(drafts[1].1, init_drafts[0].1, "同轮草稿应复用同一 draft_id");
-        assert_eq!(drafts[1].2, "流式草稿前半段", "草稿只应包含助手纯文本");
+        assert_eq!(
+            drafts[1].2, "<p>流式草稿前半段</p>",
+            "草稿只应包含可见助手正文"
+        );
         assert!(
             !drafts[1].2.contains("绝密思考内容"),
             "流式草稿严禁泄露隐藏推理内容"
@@ -1050,7 +1096,7 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
     });
 
     let messages = io.wait_message_count(1).await;
-    assert_eq!(messages[0].1, "流式草稿前半段与后半段");
+    assert_eq!(messages[0].1, "<p>流式草稿前半段与后半段</p>");
     io.wait_offset(Some(101)).await;
 
     // 已结束轮次的旧 draft_id 收到停止按钮事件：仅确认更新推进 offset，不发多余报错
@@ -1209,7 +1255,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     write_sse_complete(&mut s1, None, "第一答", Some((10, 5))).await;
 
     let msgs_after_one = io.wait_message_count(4).await;
-    assert_eq!(msgs_after_one[3].1, "第一答");
+    assert_eq!(msgs_after_one[3].1, "<p>第一答</p>");
 
     // 同时投递已落账的 210 与新消息 211（含表外斜杠文本 `/unknown`）：210 不重跑，211 复用同一会话历史
     io.push_updates(vec![
@@ -1226,7 +1272,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     write_sse_complete(&mut s2, None, "第二答", Some((25, 8))).await;
 
     let msgs_after_two = io.wait_message_count(5).await;
-    assert_eq!(msgs_after_two[4].1, "第二答");
+    assert_eq!(msgs_after_two[4].1, "<p>第二答</p>");
     io.wait_offset(Some(212)).await;
 
     // 3. 在同一批次中流水线同时投递 [/new (220), 新会话首问 (221), 同批紧随第二问 (222)]：
@@ -1253,7 +1299,7 @@ async fn deduplicates_inbound_id_preserves_single_session_and_handles_new_and_no
     );
     write_sse_complete(&mut s3, None, "新会话首答", Some((12, 4))).await;
     let after_s3_msgs = io.wait_message_count(8).await;
-    assert_eq!(after_s3_msgs[7].1, "新会话首答");
+    assert_eq!(after_s3_msgs[7].1, "<p>新会话首答</p>");
 
     // 核验 221 与 222 在台账中记录的是完全相同的 SessionId
     {
@@ -1411,7 +1457,7 @@ async fn rebuilds_cleaned_draft_session_with_same_id_and_serves_status_usage_and
     write_sse_complete(&mut sock, None, "重建成功回复", Some((120, 30))).await;
 
     let post_msgs = io.wait_message_count(3).await;
-    assert_eq!(post_msgs[2].1, "重建成功回复");
+    assert_eq!(post_msgs[2].1, "<p>重建成功回复</p>");
 
     // 查询真实后台确认重建会话使用的正是 preset_session_id
     let head = harness.service.head(preset_session_id).await.unwrap();
@@ -1716,8 +1762,8 @@ async fn recovers_all_ledger_phases_without_blocking_polling_and_orders_same_cha
     // 已完成的另外两条遗留回复（Registered->Accepted 与 Accepted）正常发出
     let initial_recovered = io.wait_message_count(2).await;
     let initial_texts: Vec<&str> = initial_recovered.iter().map(|(_, t)| t.as_str()).collect();
-    assert!(initial_texts.contains(&"恢复出的 Registered 回复"));
-    assert!(initial_texts.contains(&"补发的 Accepted 回复"));
+    assert!(initial_texts.contains(&"<p>恢复出的 Registered 回复</p>"));
+    assert!(initial_texts.contains(&"<p>补发的 Accepted 回复</p>"));
 
     // 2. 在 id_c_inflight 仍处于 TurnLookup::InFlight 且 id_c_missing 回复仍被网络阻塞期间：
     //    - 向 chat_a 发 /cancel (410)：立即生效取消 turn_hanging，不被任何恢复阻塞！
@@ -1802,7 +1848,7 @@ async fn recovers_all_ledger_phases_without_blocking_polling_and_orders_same_cha
     let final_msgs = io.wait_message_count(8).await;
     let tail_texts: Vec<&str> = final_msgs[6..].iter().map(|(_, t)| t.as_str()).collect();
     assert!(tail_texts.contains(&"该消息未被执行"));
-    assert!(tail_texts.contains(&"InFlight 恢复完成"));
+    assert!(tail_texts.contains(&"<p>InFlight 恢复完成</p>"));
 
     let _ = gw_stop.send(());
     bounded(gw_task).await.unwrap().unwrap();
@@ -2321,10 +2367,10 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
         .await
         .unwrap();
 
-    // 接单后在首字到达前立即发出初始空草稿（占用单 chat 1 秒节流窗口）
+    // 接单后在首字到达前立即发出思考块草稿（占用单 chat 1 秒节流窗口）
     let drafts0 = io1.wait_draft_count(1).await;
     let inst1_draft_id = drafts0[0].1;
-    assert_eq!(drafts0[0].2, "");
+    assert_eq!(drafts0[0].2, "<tg-thinking>思考中…</tg-thinking>");
     assert!(drafts0[0].3);
     let t_empty_draft = io1.draft_timestamps.lock().unwrap()[0];
 
@@ -2339,15 +2385,15 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
     tokio::time::advance(Duration::from_secs(1)).await;
     let drafts1 = io1.wait_draft_count(2).await;
     assert_eq!(drafts1[1].1, inst1_draft_id);
-    assert_eq!(drafts1[1].2, "首段实时文本");
+    assert_eq!(drafts1[1].2, "<p>首段实时文本</p>");
     assert!(drafts1[1].3);
     let t_first_draft = io1.draft_timestamps.lock().unwrap()[1];
     assert!(
         t_first_draft.duration_since(t_empty_draft) >= Duration::from_secs(1),
-        "初始空草稿与首段正文草稿间隔不得小于 1 秒"
+        "思考块草稿与首段正文草稿间隔不得小于 1 秒"
     );
 
-    // 1 秒节流窗口内连续推送两段 SSE 增量（总长度超过 4096 字符），验证合并且仅保留末尾 4096 字符
+    // 节流窗口内合并两段 SSE 增量，富草稿保留超过纯文本单条上限的正文。
     let chunk2 =
         "data: {\"choices\":[{\"delta\":{\"content\":\"中间增量\"},\"finish_reason\":null}]}\n\n";
     let tail_4096 = "末".repeat(4096);
@@ -2376,11 +2422,13 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
         "1 秒节流窗口内不得提前发送下一条草稿"
     );
 
-    // 虚拟时间补足至满 1 秒，触发合并后的末尾 4096 字草稿
+    // 满 1 秒后发送合并正文。
     tokio::time::advance(Duration::from_millis(950)).await;
     let drafts2 = io1.wait_draft_count(3).await;
-    assert_eq!(drafts2[2].2.chars().count(), 4096);
-    assert_eq!(drafts2[2].2, tail_4096);
+    assert_eq!(
+        drafts2[2].2,
+        format!("<p>首段实时文本中间增量{tail_4096}</p>")
+    );
     let t_second_draft = io1.draft_timestamps.lock().unwrap()[2];
     assert!(
         t_second_draft.duration_since(t_first_draft) >= Duration::from_secs(1),
@@ -2452,7 +2500,7 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
     sock2.flush().await.unwrap();
     let final_msgs = io2.wait_message_count(1).await;
     assert_eq!(
-        final_msgs[0].1, "新实例草稿",
+        final_msgs[0].1, "<p>新实例草稿</p>",
         "跨实例旧停止按钮绝不能误取消新实例正在执行的轮次"
     );
 
@@ -2622,7 +2670,7 @@ async fn aborted_gateway_cannot_overwrite_new_instance_ledger_via_inflight_block
     let _ = read_http_request(&mut sock2).await;
     write_sse_complete(&mut sock2, None, "新实例最终回复", None).await;
     let msgs2 = io2.wait_message_count(1).await;
-    assert_eq!(msgs2[0].1, "新实例最终回复");
+    assert_eq!(msgs2[0].1, "<p>新实例最终回复</p>");
 
     // 等待新实例完成 mark_delivered 落盘
     bounded(async {
@@ -2762,7 +2810,7 @@ async fn transient_ledger_write_error_keeps_queue_head_and_preserves_fifo_arriva
     let texts: Vec<&str> = msgs[1..].iter().map(|(_, t)| t.as_str()).collect();
     assert!(
         texts.contains(&"已清除当前会话绑定，下一条消息将新建会话")
-            && texts.contains(&"新会话回复"),
+            && texts.contains(&"<p>新会话回复</p>"),
         "应收到 /new 确认与新会话回复: {texts:?}"
     );
 
@@ -2942,7 +2990,7 @@ async fn abort_before_chat_worker_first_poll_cleans_queue_and_drops_runtime_with
     let _ = read_http_request(&mut sock2).await;
     write_sse_complete(&mut sock2, None, "重挂正常回复", None).await;
     let msgs2 = io2.wait_message_count(1).await;
-    assert_eq!(msgs2[0].1, "重挂正常回复");
+    assert_eq!(msgs2[0].1, "<p>重挂正常回复</p>");
 
     let _ = gw_stop2.send(());
     bounded(gw_task2).await.unwrap().unwrap();
@@ -2967,7 +3015,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
     let _ = read_http_request(&mut sock_init).await;
     write_sse_complete(&mut sock_init, None, "初始完成", None).await;
     let init_msgs = io.wait_message_count(1).await;
-    assert_eq!(init_msgs[0].1, "初始完成");
+    assert_eq!(init_msgs[0].1, "<p>初始完成</p>");
     io.wait_offset(Some(1399)).await;
 
     let chat_a = chat_key_from_id(PRIVATE_CHAT_ID);
@@ -3113,8 +3161,8 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
     );
     let final_texts: Vec<&str> = final_msgs.iter().map(|(_, t)| t.as_str()).collect();
     assert!(final_texts.contains(&"正在忙，可发 /cancel"));
-    assert!(final_texts.contains(&"1399 最终回复"));
-    assert!(final_texts.contains(&"chat_b 流式输出中"));
+    assert!(final_texts.contains(&"<p>1399 最终回复</p>"));
+    assert!(final_texts.contains(&"<p>chat_b 流式输出中</p>"));
 
     let _ = gw_stop.send(());
     bounded(gw_task).await.unwrap().unwrap();
@@ -3129,7 +3177,7 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     io.set_slow_draft_behavior(
         Duration::from_secs(30),
         Err(TelegramApiError::Retryable {
-            diagnostic: "模拟 30 秒 sendMessageDraft 请求超时".into(),
+            diagnostic: "模拟 30 秒 sendRichMessageDraft 请求超时".into(),
         }),
     );
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
@@ -3156,7 +3204,7 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
 
-    // 1. 首次初始空草稿请求已发出并将耗时 30 秒（超过 25 秒保活间隔）
+    // 1. 首次思考块草稿请求已发出并将耗时 30 秒（超过 25 秒保活间隔）
     io.wait_draft_entered(1).await;
 
     // 2. 分段推进虚拟时间 30 秒（每 15 秒向模型流写入 SSE 注释帧防止模型侧空闲超时），让第 1 次草稿超时返回，
@@ -3225,7 +3273,7 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
         wall_elapsed < Duration::from_secs(2),
         "轮次结束后应立即中断尚余 28 秒的在途慢草稿并发送最终回复，实际真实耗时: {wall_elapsed:?}"
     );
-    assert_eq!(msgs[0].1, "慢草稿下的完整回复");
+    assert_eq!(msgs[0].1, "<p>慢草稿下的完整回复</p>");
     assert_eq!(
         io.draft_entered_count(),
         2,
@@ -3237,9 +3285,9 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     harness.shutdown().await;
 }
 
-// 场景 19：模型输出半截正文后断流重试时，必须向 Telegram 发送空草稿清除失败尝试的旧内容，随后更新为第二次尝试正文并送达最终回复
-#[tokio::test]
-async fn clears_failed_attempt_draft_with_empty_snapshot_on_model_retry() {
+// 场景 19：模型输出半截正文后断流重试时，必须向 Telegram 发送思考块草稿清除失败尝试的旧内容，随后更新为第二次尝试正文并送达最终回复
+#[tokio::test(start_paused = true)]
+async fn restores_thinking_draft_on_model_retry_without_restarting_typing() {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
@@ -3262,7 +3310,10 @@ async fn clears_failed_attempt_draft_with_empty_snapshot_on_model_retry() {
         .unwrap();
     let drafts_init = io.wait_draft_count(1).await;
     let active_draft_id = drafts_init[0].1;
-    assert_eq!(drafts_init[0].2, "", "接单后应先发送初始空草稿");
+    assert_eq!(
+        drafts_init[0].2, "<tg-thinking>思考中…</tg-thinking>",
+        "接单后应先发送思考块草稿"
+    );
     assert!(drafts_init[0].3);
 
     let partial_chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"半截失败尝试草稿\"},\"finish_reason\":null}]}\n\n";
@@ -3274,23 +3325,30 @@ async fn clears_failed_attempt_draft_with_empty_snapshot_on_model_retry() {
 
     let drafts_first = io.wait_draft_count(2).await;
     assert_eq!(drafts_first[1].1, active_draft_id);
-    assert_eq!(drafts_first[1].2, "半截失败尝试草稿");
+    assert_eq!(drafts_first[1].2, "<p>半截失败尝试草稿</p>");
     assert!(drafts_first[1].3);
 
     // 突然关闭第一次尝试的 TCP 流以模拟中途断流
     drop(sock_attempt1);
 
-    // 2. 接受第二次模型尝试连接并暂不返回正文：等待第二次正文期间，网关必须已向 Telegram 发送空字符串草稿清空旧内容！
+    // 2. 接受第二次模型尝试连接并暂不返回正文：等待第二次正文期间，网关必须已向 Telegram 发送思考块草稿替换旧内容！
     let (mut sock_attempt2, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock_attempt2).await;
 
     let drafts_cleared = io.wait_draft_count(3).await;
     assert_eq!(drafts_cleared[2].1, active_draft_id);
     assert_eq!(
-        drafts_cleared[2].2, "",
-        "模型断流进入重试等待期间，必须发送空草稿清除上一轮失败尝试的半截内容"
+        drafts_cleared[2].2, "<tg-thinking>思考中…</tg-thinking>",
+        "模型断流进入重试等待期间，必须发送思考块草稿清除上一轮失败尝试的半截内容"
     );
     assert!(drafts_cleared[2].3);
+    let actions_after_clear = io.chat_actions_snapshot().len();
+    tokio::time::advance(Duration::from_secs(8)).await;
+    assert_eq!(
+        io.chat_actions_snapshot().len(),
+        actions_after_clear,
+        "重试回到思考块不重启 typing"
+    );
 
     // 3. 第二次模型尝试流式输出新正文并完成，草稿更新为新正文，最终回复送达新正文
     sock_attempt2
@@ -3308,7 +3366,7 @@ async fn clears_failed_attempt_draft_with_empty_snapshot_on_model_retry() {
 
     let drafts_retried = io.wait_draft_count(4).await;
     assert_eq!(drafts_retried[3].1, active_draft_id);
-    assert_eq!(drafts_retried[3].2, "第二次尝试完整回复");
+    assert_eq!(drafts_retried[3].2, "<p>第二次尝试完整回复</p>");
 
     let done_frame =
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -3319,7 +3377,7 @@ async fn clears_failed_attempt_draft_with_empty_snapshot_on_model_retry() {
     sock_attempt2.flush().await.unwrap();
 
     let final_msgs = io.wait_message_count(1).await;
-    assert_eq!(final_msgs[0].1, "第二次尝试完整回复");
+    assert_eq!(final_msgs[0].1, "<p>第二次尝试完整回复</p>");
 
     let _ = gw_stop.send(());
     bounded(gw_task).await.unwrap().unwrap();
@@ -3355,7 +3413,7 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
 
-    // 0. 初始空草稿在 t=0 发起，期间推送首段正文；t=6s 完成空草稿后立即发起首段正文草稿（第 2 次请求）
+    // 0. 思考块草稿在 t=0 发起，期间推送首段正文；t=6s 完成思考块草稿后立即发起首段正文草稿（第 2 次请求）
     io.wait_draft_entered(1).await;
     let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"长思考期间的草稿预览\"},\"finish_reason\":null}]}\n\n";
     sock1
@@ -3365,13 +3423,13 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     sock1.flush().await.unwrap();
     tokio::time::advance(Duration::from_secs(6)).await;
     let init_drafts = io.wait_draft_count(1).await;
-    assert_eq!(init_drafts[0].2, "");
+    assert_eq!(init_drafts[0].2, "<tg-thinking>思考中…</tg-thinking>");
 
     // 1. 首段正文草稿在 t=6s 发起，耗时 6 秒在 t=12s 成功完成
     io.wait_draft_entered(2).await;
     tokio::time::advance(Duration::from_secs(6)).await;
     let text_drafts = io.wait_draft_count(2).await;
-    assert_eq!(text_drafts[1].2, "长思考期间的草稿预览");
+    assert_eq!(text_drafts[1].2, "<p>长思考期间的草稿预览</p>");
     let t1 = io.draft_timestamps.lock().unwrap()[1];
 
     // 2. 从 t=12s 再推进 19 秒到达 t=31s（距第 2 次发起满 25 秒），第 3 次保活请求必须准时发起（而非等到 t=37s），并在 t=37s 完成
@@ -3415,7 +3473,7 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     sock1.flush().await.unwrap();
 
     let final_msgs = io.wait_message_count(1).await;
-    assert_eq!(final_msgs[0].1, "长思考期间的草稿预览");
+    assert_eq!(final_msgs[0].1, "<p>长思考期间的草稿预览</p>");
 
     let _ = gw_stop.send(());
     bounded(gw_task).await.unwrap().unwrap();
@@ -3600,7 +3658,7 @@ async fn reload_mid_turn_preserves_epoch_and_new_gateway_delivers_final_reply() 
     sock.flush().await.unwrap();
 
     let final_msgs = io2.wait_message_count(1).await;
-    assert_eq!(final_msgs[0].1, "热重载前半段与后半段");
+    assert_eq!(final_msgs[0].1, "<p>热重载前半段与后半段</p>");
     assert!(
         io1.sent_messages.lock().unwrap().is_empty(),
         "旧网关实例退出后不应发出最终回复"
@@ -3709,7 +3767,7 @@ async fn step3_10s_timeout_abandons_hung_gateway_and_restart_delivers_final_repl
 
     let _ = wait_client_ready(&client).await;
     let recovered_msgs = io2.wait_message_count(1).await;
-    assert_eq!(recovered_msgs[0].1, "重启后台后补发的最终回复");
+    assert_eq!(recovered_msgs[0].1, "<p>重启后台后补发的最终回复</p>");
 
     stop_tx2.send(()).await.unwrap();
     let exit2 = bounded(daemon_task2).await.unwrap().unwrap();
@@ -3784,7 +3842,7 @@ async fn gateway_panic_is_isolated_in_daemon_status_and_recovers_on_im_reload() 
     write_sse_complete(&mut sock, None, "恢复成功", None).await;
 
     let msgs = io2.wait_message_count(1).await;
-    assert_eq!(msgs[0].1, "恢复成功");
+    assert_eq!(msgs[0].1, "<p>恢复成功</p>");
 
     stop_tx.send(()).await.unwrap();
     let exit = bounded(daemon_task).await.unwrap().unwrap();
@@ -4077,7 +4135,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     write_sse_complete(&mut s1, None, "第1轮纯图回复", None).await;
     let msgs1 = io.wait_message_count(1).await;
-    assert_eq!(msgs1[0].1, "第1轮纯图回复");
+    assert_eq!(msgs1[0].1, "<p>第1轮纯图回复</p>");
     assert_eq!(
         io.download_calls()
             .iter()
@@ -4133,7 +4191,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     write_sse_complete(&mut s2, None, "第2轮图文回复", None).await;
     let msgs2 = io.wait_message_count(2).await;
-    assert_eq!(msgs2[1].1, "第2轮图文回复");
+    assert_eq!(msgs2[1].1, "<p>第2轮图文回复</p>");
 
     // 3. caption 为 "/new" 的图片消息：绝不触发 /new 会话重置，仍在原会话提交 [Image, Text("/new")]
     io.push_updates(vec![private_photo_update(
@@ -4172,7 +4230,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     write_sse_complete(&mut s3, None, "第3轮斜杠说明回复", None).await;
     let msgs3 = io.wait_message_count(3).await;
-    assert_eq!(msgs3[2].1, "第3轮斜杠说明回复");
+    assert_eq!(msgs3[2].1, "<p>第3轮斜杠说明回复</p>");
 
     // 4. 未压缩 PNG、WebP、GIF document 依次提交，核对各自魔数识别出的 MIME 与原始字节
     for (idx, uid, fid, raw_mime, expected_mime, bytes, reply_label) in [
@@ -4239,7 +4297,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         );
         write_sse_complete(&mut sock, None, reply_label, None).await;
         let all_msgs = io.wait_message_count(idx).await;
-        assert_eq!(all_msgs[idx - 1].1, reply_label);
+        assert_eq!(all_msgs[idx - 1].1, format!("<p>{reply_label}</p>"));
     }
 
     // 5. 再向同一对话发送第 7 轮纯文本消息，行为级验证假模型收到的请求体完整重放了前 6 轮从会话库 BLOBS 读取的全部原始图片载荷
@@ -4282,7 +4340,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     write_sse_complete(&mut s7, None, "第7轮总结回复", None).await;
     let msgs7 = io.wait_message_count(7).await;
-    assert_eq!(msgs7[6].1, "第7轮总结回复");
+    assert_eq!(msgs7[6].1, "<p>第7轮总结回复</p>");
 
     io.wait_offset(Some(2108)).await;
     let _ = gw_stop.send(());
@@ -4454,7 +4512,7 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
     );
     write_sse_complete(&mut s1, None, "收到静态贴纸", None).await;
     let msgs1 = io.wait_message_count(1).await;
-    assert_eq!(msgs1[0].1, "收到静态贴纸");
+    assert_eq!(msgs1[0].1, "<p>收到静态贴纸</p>");
 
     // 2. 动态贴纸（.tgs，带 .webp thumbnail）：只下载 thumbnail，不下载原始 .tgs
     let anim_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
@@ -4508,7 +4566,7 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
     );
     write_sse_complete(&mut s2, None, "收到动态贴纸缩略图", None).await;
     let msgs2 = io.wait_message_count(2).await;
-    assert_eq!(msgs2[1].1, "收到动态贴纸缩略图");
+    assert_eq!(msgs2[1].1, "<p>收到动态贴纸缩略图</p>");
 
     // 3. 视频贴纸（.webm，带 .jpg thumbnail 且无 emoji）
     let video_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
@@ -4556,7 +4614,7 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
     );
     write_sse_complete(&mut s3, None, "收到视频贴纸缩略图", None).await;
     let msgs3 = io.wait_message_count(3).await;
-    assert_eq!(msgs3[2].1, "收到视频贴纸缩略图");
+    assert_eq!(msgs3[2].1, "<p>收到视频贴纸缩略图</p>");
 
     // 4. 无缩略图的动态贴纸、伪装成缩略图的非图片字节、以及群组/未授权贴纸
     let no_thumb_update: RawTelegramUpdate = serde_json::from_value(serde_json::json!({
@@ -4992,7 +5050,7 @@ async fn rejects_disguised_empty_oversized_and_invalid_path_images_without_ledge
     write_sse_complete(&mut sock, None, "边界上限图片提交成功", None).await;
 
     let final_msgs = io.wait_message_count(7).await;
-    assert_eq!(final_msgs[6].1, "边界上限图片提交成功");
+    assert_eq!(final_msgs[6].1, "<p>边界上限图片提交成功</p>");
     io.wait_offset(Some(2308)).await;
 
     let _ = gw_stop.send(());
@@ -5097,7 +5155,7 @@ async fn retries_429_and_5xx_downloads_stops_on_400_404_exhaustion_and_interrupt
     let _ = read_http_request(&mut sock).await;
     write_sse_complete(&mut sock, None, "重试下载后模型回复成功", None).await;
     let msgs_a = io.wait_message_count(1).await;
-    assert_eq!(msgs_a[0].1, "重试下载后模型回复成功");
+    assert_eq!(msgs_a[0].1, "<p>重试下载后模型回复成功</p>");
     io.wait_offset(Some(2402)).await;
 
     // 子用例 B：在另一私聊 OTHER_UID 上验证重试 3 次耗尽（总计 4 次尝试）以及 400 / 404 不重试
@@ -5503,7 +5561,7 @@ async fn merges_out_of_order_album_batches_after_600ms_and_acks_atomically_after
     write_sse_complete(&mut sock, None, "乱序相册合并回复", None).await;
 
     let replies = io.wait_message_count(1).await;
-    assert_eq!(replies[0].1, "乱序相册合并回复");
+    assert_eq!(replies[0].1, "<p>乱序相册合并回复</p>");
     assert_eq!(
         io.offsets.lock().unwrap().next_offset(),
         Some(100),
@@ -5664,7 +5722,7 @@ async fn redelivered_buffered_fragment_never_resets_deadline_and_throttles_idle_
     let _ = read_http_request(&mut sock1).await;
     write_sse_complete(&mut sock1, None, "节流相册回复", None).await;
     let msgs1 = io.wait_message_count(1).await;
-    assert_eq!(msgs1[0].1, "节流相册回复");
+    assert_eq!(msgs1[0].1, "<p>节流相册回复</p>");
     io.wait_offset(Some(3102)).await;
 
     // 附加核对：存在开放相册时下一轮 getUpdates 返回 429 retry_after=30s，600ms 到期照常唤醒闭合相册，且总退避仍守满 30s
@@ -5698,7 +5756,7 @@ async fn redelivered_buffered_fragment_never_resets_deadline_and_throttles_idle_
     let _ = read_http_request(&mut sock2).await;
     write_sse_complete(&mut sock2, None, "退避期间闭合回复", None).await;
     let msgs2 = io.wait_message_count(2).await;
-    assert_eq!(msgs2[1].1, "退避期间闭合回复");
+    assert_eq!(msgs2[1].1, "<p>退避期间闭合回复</p>");
     assert_eq!(
         io.poll_timestamps.lock().unwrap().len(),
         poll_idx_before_err + 1,
@@ -5803,7 +5861,7 @@ async fn early_closes_album_preserving_fifo_before_text_or_new_isolates_chats_an
 
     write_sse_complete(&mut sock_a1, None, "相册A1完成回复", None).await;
     let msgs_after_a1 = io.wait_message_count(2).await;
-    assert_eq!(msgs_after_a1[1].1, "相册A1完成回复");
+    assert_eq!(msgs_after_a1[1].1, "<p>相册A1完成回复</p>");
 
     // 推进剩余 500ms 至 t0 + 600ms：chat_b 的 gb-1 按自身静默窗口到期闭合提交
     tokio::time::advance(Duration::from_millis(500)).await;
@@ -5813,7 +5871,7 @@ async fn early_closes_album_preserving_fifo_before_text_or_new_isolates_chats_an
     let _ = read_http_request(&mut sock_b1).await;
     write_sse_complete(&mut sock_b1, None, "跨对话相册B1回复", None).await;
     let msgs_after_b1 = io.wait_message_count(3).await;
-    assert_eq!(msgs_after_b1[2].1, "跨对话相册B1回复");
+    assert_eq!(msgs_after_b1[2].1, "<p>跨对话相册B1回复</p>");
 
     let sid_before_new = Ledger::open_and_prune(
         harness.layout.clone(),
@@ -5852,7 +5910,7 @@ async fn early_closes_album_preserving_fifo_before_text_or_new_isolates_chats_an
     let final_msgs = io.wait_message_count(5).await;
     let tail_texts: Vec<&str> = final_msgs[3..].iter().map(|(_, t)| t.as_str()).collect();
     assert!(tail_texts.contains(&"已清除当前会话绑定，下一条消息将新建会话"));
-    assert!(tail_texts.contains(&"相册A2完成回复"));
+    assert!(tail_texts.contains(&"<p>相册A2完成回复</p>"));
     io.wait_offset(Some(3212)).await;
 
     let _ = gw_stop.send(());
@@ -6091,7 +6149,7 @@ async fn replies_late_fragment_notice_for_new_update_id_and_silently_acks_redeli
     let _ = read_http_request(&mut sock).await;
     write_sse_complete(&mut sock, None, "首轮正常相册回复", None).await;
     let msgs1 = io1.wait_message_count(1).await;
-    assert_eq!(msgs1[0].1, "首轮正常相册回复");
+    assert_eq!(msgs1[0].1, "<p>首轮正常相册回复</p>");
     assert_eq!(
         io1.download_calls().len(),
         3,
@@ -6201,7 +6259,7 @@ async fn replies_late_fragment_notice_for_new_update_id_and_silently_acks_redeli
     let _ = read_http_request(&mut sock2).await;
     write_sse_complete(&mut sock2, None, "新实例同组名相册回复", None).await;
     let msgs_io2_initial = io2.wait_message_count(1).await;
-    assert_eq!(msgs_io2_initial[0].1, "新实例同组名相册回复");
+    assert_eq!(msgs_io2_initial[0].1, "<p>新实例同组名相册回复</p>");
     assert_eq!(io2.download_calls().len(), 2);
 
     // 投递 tg:5002 前核对前置不变量：tg:5002 在本实例 OffsetTracker 中尚未确认，且 next_offset 仍为 None
@@ -6313,7 +6371,7 @@ async fn late_fragment_of_closed_album_closes_different_open_album_before_late_r
     let _ = read_http_request(&mut sock_a1).await;
     write_sse_complete(&mut sock_a1, None, "组A首轮完成", None).await;
     let msgs_after_a1 = io.wait_message_count(1).await;
-    assert_eq!(msgs_after_a1[0].1, "组A首轮完成");
+    assert_eq!(msgs_after_a1[0].1, "<p>组A首轮完成</p>");
 
     // 确认在 A2 到达前（t0 + 199ms），组 B 仍处于开放收集态，B1 尚未发起下载
     tokio::time::advance(Duration::from_millis(99)).await;
@@ -6386,7 +6444,7 @@ async fn late_fragment_of_closed_album_closes_different_open_album_before_late_r
     io.wait_offset(Some(5105)).await;
     let reply_texts: Vec<&str> = all_msgs.iter().map(|(_, text)| text.as_str()).collect();
     assert!(
-        reply_texts.contains(&"组B独立成轮完成"),
+        reply_texts.contains(&"<p>组B独立成轮完成</p>"),
         "B1 必须成功完成模型轮次并发送最终回复：{reply_texts:?}"
     );
     assert_eq!(
@@ -6521,7 +6579,7 @@ async fn preserves_unclosed_album_offset_across_shutdown_and_recovers_registered
     write_sse_complete(&mut sock_sw, None, "停机重投相册回复", None).await;
 
     let msgs_sw = io2.wait_message_count(1).await;
-    assert_eq!(msgs_sw[0].1, "停机重投相册回复");
+    assert_eq!(msgs_sw[0].1, "<p>停机重投相册回复</p>");
     io2.wait_offset(Some(3503)).await;
     let _ = gw_stop2.send(());
     bounded(gw_task2).await.unwrap().unwrap();
@@ -6621,7 +6679,7 @@ async fn preserves_unclosed_album_offset_across_shutdown_and_recovers_registered
         final_sent,
         vec![(
             chat_key_from_id(OTHER_UID),
-            "相册唯一恢复最终回复".to_owned(),
+            "<p>相册唯一恢复最终回复</p>".to_owned(),
         )],
         "Registered + Merged 恢复与重投在网关完整收尾后只能发出唯一 1 条最终回复"
     );
@@ -7169,7 +7227,7 @@ async fn album_deadline_closes_without_cancelling_inflight_poll_and_preserves_de
     let _ = read_http_request(&mut sock).await;
     write_sse_complete(&mut sock, None, "在途轮询未取消相册回复", None).await;
     let msgs = io.wait_message_count(1).await;
-    assert_eq!(msgs[0].1, "在途轮询未取消相册回复");
+    assert_eq!(msgs[0].1, "<p>在途轮询未取消相册回复</p>");
     assert_eq!(
         io.poll_timestamps.lock().unwrap().len(),
         2,
@@ -7262,7 +7320,7 @@ async fn poll_429_with_u64_max_retry_after_never_panics_closes_open_album_at_600
     let _ = read_http_request(&mut sock).await;
     write_sse_complete(&mut sock, None, "超大退避下相册正常回复", None).await;
     let msgs = io.wait_message_count(1).await;
-    assert_eq!(msgs[0].1, "超大退避下相册正常回复");
+    assert_eq!(msgs[0].1, "<p>超大退避下相册正常回复</p>");
 
     // 闭合后继续推进时间：绝不 panic、绝不提前重试 get_updates，且在停机前持续等待停机信号
     tokio::time::advance(Duration::from_secs(3600)).await;
@@ -7461,7 +7519,10 @@ async fn rejects_fourth_round_exceeding_32mib_local_request_budget_with_im_guida
         write_sse_complete(&mut sock, None, &format!("第{round}轮完成"), None).await;
 
         let msgs = io.wait_message_count(round as usize).await;
-        assert_eq!(msgs[(round as usize) - 1].1, format!("第{round}轮完成"));
+        assert_eq!(
+            msgs[(round as usize) - 1].1,
+            format!("<p>第{round}轮完成</p>")
+        );
         io.wait_offset(Some(base_uid + 3)).await;
     }
 
@@ -7886,7 +7947,7 @@ async fn replays_im_persisted_blobs_when_local_client_continues_same_session() {
     write_sse_complete(&mut sock1, None, "IM 首轮图片已记录", Some((30, 10))).await;
 
     let im_msgs = io.wait_message_count(1).await;
-    assert_eq!(im_msgs[0].1, "IM 首轮图片已记录");
+    assert_eq!(im_msgs[0].1, "<p>IM 首轮图片已记录</p>");
     io.wait_offset(Some(3902)).await;
 
     let bound_sid = Ledger::open_and_prune(
@@ -8121,19 +8182,9 @@ async fn recovered_accepted_turn_never_resends_when_mark_delivered_fails_once_tw
     let chat_twice = chat_key_from_id(8102);
     let chat_forever = chat_key_from_id(8103);
 
-    let reply_once = format!("{}\n\n{}", "甲".repeat(3000), "乙".repeat(2500));
+    let reply_once = format!("{}\n\n{}", "甲".repeat(30000), "乙".repeat(2500));
     let reply_twice = "落账失败两次后恢复的最终回复".to_owned();
-    let reply_forever = format!("{}\n\n{}", "丙".repeat(3000), "丁".repeat(2500));
-    assert_eq!(
-        crate::reply::split_message_chunks(&reply_once).len(),
-        2,
-        "测试前置条件：单次落账失败用例应为双切片回复"
-    );
-    assert_eq!(
-        crate::reply::split_message_chunks(&reply_forever).len(),
-        2,
-        "测试前置条件：持续落账失败用例应为双切片回复"
-    );
+    let reply_forever = format!("{}\n\n{}", "丙".repeat(30000), "丁".repeat(2500));
 
     let session_once = new_session_id();
     let session_twice = new_session_id();
@@ -8285,15 +8336,18 @@ async fn recovered_accepted_turn_never_resends_when_mark_delivered_fails_once_tw
         once_chunks.len()
     );
     assert_eq!(
-        once_chunks.concat(),
-        reply_once,
+        once_chunks,
+        vec![
+            format!("<p>{}</p>", "甲".repeat(30000)),
+            format!("<p>{}</p>", "乙".repeat(2500))
+        ],
         "单次落账失败场景的双切片拼接应完整还原最终回复"
     );
 
     let twice_msgs = sent_for(&chat_twice);
     assert_eq!(
         twice_msgs,
-        vec![reply_twice.clone()],
+        vec!["<p>落账失败两次后恢复的最终回复</p>"],
         "落账失败 2 次的恢复回复只能发送 1 次"
     );
 
@@ -8305,8 +8359,11 @@ async fn recovered_accepted_turn_never_resends_when_mark_delivered_fails_once_tw
         forever_chunks.len()
     );
     assert_eq!(
-        forever_chunks.concat(),
-        reply_forever,
+        forever_chunks,
+        vec![
+            format!("<p>{}</p>", "丙".repeat(30000)),
+            format!("<p>{}</p>", "丁".repeat(2500))
+        ],
         "持续落账失败场景的双切片拼接应完整还原最终回复"
     );
 
@@ -8675,12 +8732,12 @@ async fn recovers_accepted_turn_after_transient_observe_and_outcome_failures_wit
         .collect();
     assert_eq!(
         obs_msgs,
-        vec![reply_obs],
+        vec![format!("<p>{reply_obs}</p>")],
         "observe 暂时失败恢复后应只向 chat_obs 投递 1 次最终回复"
     );
     assert_eq!(
         out_msgs,
-        vec![reply_out],
+        vec![format!("<p>{reply_out}</p>")],
         "outcome 暂时失败叠加单次落账失败后应只向 chat_out 投递 1 次最终回复"
     );
 
@@ -8860,7 +8917,7 @@ async fn initialize_rejects_v1_and_corrupt_ledger_without_mutation_and_recovers_
     let recovered = io.wait_message_count(2).await;
     let texts: Vec<&str> = recovered.iter().map(|(_, t)| t.as_str()).collect();
     assert!(
-        texts.contains(&"升级后补发的回复"),
+        texts.contains(&"<p>升级后补发的回复</p>"),
         "升级后必须补发原 Accepted 轮次回复：{texts:?}"
     );
     assert!(
@@ -9255,15 +9312,15 @@ async fn command_menu_sync_interrupts_inflight_and_backoff_on_stop_and_backend_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_text_and_cancels_before_first_token()
+async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_first_text_and_cancels_before_first_token()
  {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
     let chat = chat_key_from_id(PRIVATE_CHAT_ID);
 
-    // 第 1 轮：仅输出隐藏推理，验证立即发出 typing 与初始空草稿、4 秒续发 typing、25 秒保活空草稿，
-    // 且首段非空草稿成功后立即停止 typing。
+    // 第 1 轮：仅输出隐藏推理，验证立即发出 typing 与思考块草稿、4 秒续发 typing、25 秒保活思考块草稿，
+    // 且首段含正文的草稿成功后立即停止 typing。
     io.push_updates(vec![private_text_update(
         9501,
         PRIVATE_CHAT_ID,
@@ -9294,8 +9351,11 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
     let first_drafts = io.wait_draft_count(1).await;
     let round1_draft_id = first_drafts[0].1;
     assert_eq!(first_drafts[0].0, chat);
-    assert_eq!(first_drafts[0].2, "", "推理阶段未出正文前应发初始空草稿");
-    assert!(first_drafts[0].3, "初始空草稿必须带 can_stop=true");
+    assert_eq!(
+        first_drafts[0].2, "<tg-thinking>思考中…</tg-thinking>",
+        "推理阶段未出正文前应发思考块草稿"
+    );
+    assert!(first_drafts[0].3, "思考块草稿必须带 can_stop=true");
 
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
@@ -9318,17 +9378,17 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
         Duration::from_secs(8)
     );
 
-    // 补足至 25 秒（分段发送 SSE 心跳避免空闲超时）：验证初始空草稿按 25 秒保活且仍不泄露推理
+    // 补足至 25 秒（分段发送 SSE 心跳避免空闲超时）：验证思考块草稿按 25 秒保活且仍不泄露推理
     tokio::time::advance(Duration::from_secs(10)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
     tokio::time::advance(Duration::from_secs(7)).await;
     let keepalive_drafts = io.wait_draft_count(2).await;
     assert_eq!(keepalive_drafts[1].1, round1_draft_id);
-    assert_eq!(keepalive_drafts[1].2, "");
+    assert_eq!(keepalive_drafts[1].2, "<tg-thinking>思考中…</tg-thinking>");
     assert!(keepalive_drafts[1].3);
 
-    // 推进 1 秒越过保活草稿的 1 秒节流，输出首段可见正文 -> 立即发出非空草稿并停止 typing
+    // 推进 1 秒越过保活草稿的 1 秒节流，输出首段可见正文 -> 立即发出含正文的草稿并停止 typing
     tokio::time::advance(Duration::from_secs(1)).await;
     let text_chunk =
         "data: {\"choices\":[{\"delta\":{\"content\":\"正式正文\"},\"finish_reason\":null}]}\n\n";
@@ -9340,7 +9400,7 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
 
     let non_empty_drafts = io.wait_draft_count(3).await;
     assert_eq!(non_empty_drafts[2].1, round1_draft_id);
-    assert_eq!(non_empty_drafts[2].2, "正式正文");
+    assert_eq!(non_empty_drafts[2].2, "<p>正式正文</p>");
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
@@ -9353,7 +9413,7 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
     assert_eq!(
         io.chat_actions_snapshot().len(),
         count_after_first_text,
-        "首个非空草稿成功后不得再继续发送 typing"
+        "首个含正文的草稿成功后不得再继续发送 typing"
     );
 
     let done_frame =
@@ -9363,9 +9423,9 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
         .await
         .unwrap();
     sock1.flush().await.unwrap();
-    assert_eq!(io.wait_message_count(1).await[0].1, "正式正文");
+    assert_eq!(io.wait_message_count(1).await[0].1, "<p>正式正文</p>");
 
-    // 第 2 轮：仅隔 500ms 发起新轮次（验证 sendMessage 已清软冷却），在推理阶段用初始空草稿停止按钮取消
+    // 第 2 轮：仅隔 500ms 发起新轮次（验证 sendMessage 已清软冷却），在推理阶段用思考块草稿停止按钮取消
     tokio::time::advance(Duration::from_millis(500)).await;
     let draft_count_before_r2 = io.sent_drafts.lock().unwrap().len();
     let action_count_before_r2 = io.chat_actions_snapshot().len();
@@ -9393,7 +9453,7 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
     let _ = io.wait_chat_action_count(action_count_before_r2 + 1).await;
     let r2_drafts = io.wait_draft_count(draft_count_before_r2 + 1).await;
     let r2_empty_draft = r2_drafts.last().unwrap();
-    assert_eq!(r2_empty_draft.2, "");
+    assert_eq!(r2_empty_draft.2, "<tg-thinking>思考中…</tg-thinking>");
     assert!(r2_empty_draft.3);
 
     io.push_updates(vec![stop_draft_update(
@@ -9405,7 +9465,7 @@ async fn streams_typing_and_empty_draft_during_reasoning_stops_typing_on_first_t
     let r2_texts: Vec<&str> = msgs[1..].iter().map(|(_, t)| t.as_str()).collect();
     assert!(
         r2_texts.contains(&"已取消，等待这一轮结束"),
-        "推理阶段点击初始空草稿停止按钮应取消成功: {r2_texts:?}"
+        "推理阶段点击思考块草稿停止按钮应取消成功: {r2_texts:?}"
     );
     assert!(
         r2_texts.iter().any(|t| t.contains("［本轮已取消")),
@@ -9485,14 +9545,14 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
     let a2 = io.wait_chat_action_count(2).await;
     assert_eq!(a2[1].0.duration_since(t_dl_start), Duration::from_secs(4));
 
-    // 在 t=5s 放行下载 -> 轮次接受并立刻发出初始空草稿，typing 不应在 t=5s 突发第 3 次，而是等到 t=8s
+    // 在 t=5s 放行下载 -> 轮次接受并立刻发出思考块草稿，typing 不应在 t=5s 突发第 3 次，而是等到 t=8s
     tokio::time::advance(Duration::from_secs(1)).await;
     dl_release_tx.send(()).unwrap();
 
     let (mut sock_img, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock_img).await;
     let d1 = io.wait_draft_count(1).await;
-    assert_eq!(d1[0].2, "");
+    assert_eq!(d1[0].2, "<tg-thinking>思考中…</tg-thinking>");
     assert!(d1[0].3);
     assert_eq!(
         io.chat_actions_snapshot().len(),
@@ -9506,7 +9566,7 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
     let a3 = io.wait_chat_action_count(3).await;
     assert_eq!(a3[2].0.duration_since(t_dl_start), Duration::from_secs(8));
 
-    // 首段非空草稿发出后停止 typing；此时再发一条普通消息命中 Busy，也不得触发多余 typing
+    // 首段含正文的草稿发出后停止 typing；此时再发一条普通消息命中 Busy，也不得触发多余 typing
     sock_img
         .write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -9546,7 +9606,7 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
         .await
         .unwrap();
     sock_img.flush().await.unwrap();
-    assert_eq!(io.wait_message_count(4).await[3].1, "看图结果");
+    assert_eq!(io.wait_message_count(4).await[3].1, "<p>看图结果</p>");
 
     // 3. sendChatAction 返回 403 不可重试错误时仅停止 typing，绝不阻塞草稿或最终回复
     io.push_chat_action_error(TelegramApiError::Rejected {
@@ -9576,7 +9636,7 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
     );
     sock_other.write_all(ok_resp.as_bytes()).await.unwrap();
     sock_other.flush().await.unwrap();
-    assert_eq!(io.wait_message_count(5).await[4].1, "照常送达");
+    assert_eq!(io.wait_message_count(5).await[4].1, "<p>照常送达</p>");
 
     // 4. 在途 sendChatAction 被阻塞时收到组件停机信号：立即中断排空且不泄漏 GatewayRuntime
     let (typing_entered_rx, _typing_release_tx) = io.install_chat_action_gate();
@@ -9603,12 +9663,12 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
 }
 
 #[tokio::test(start_paused = true)]
-async fn renders_markdown_in_live_drafts_final_reply_400_fallback_and_recovered_accepted_turn() {
+async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers_accepted_turn() {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
     let io = Arc::new(FakeTelegramIo::default());
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
 
-    // 1. 实时轮次：流式草稿渲染未闭合代码块为 pre(rust)，最终回复包含粗体/链接/行内代码/代码块；/help 保持纯文本零实体
+    // 1. 实时轮次：流式草稿渲染未闭合代码块为 pre(rust)，最终回复包含粗体/链接/行内代码/代码块；/help 保持纯文本
     io.push_updates(vec![private_text_update(
         9701,
         PRIVATE_CHAT_ID,
@@ -9618,7 +9678,7 @@ async fn renders_markdown_in_live_drafts_final_reply_400_fallback_and_recovered_
 
     let (mut sock1, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock1).await;
-    let _ = io.wait_draft_count(1).await; // 初始空草稿
+    let _ = io.wait_draft_count(1).await; // 思考块草稿
 
     sock1
         .write_all(
@@ -9638,11 +9698,11 @@ async fn renders_markdown_in_live_drafts_final_reply_400_fallback_and_recovered_
 
     tokio::time::advance(Duration::from_secs(1)).await;
     let drafts = io.wait_draft_count(2).await;
-    assert_eq!(drafts[1].2, "fn demo()");
-    let draft_entities = io.sent_draft_entities.lock().unwrap()[1].clone();
-    assert_eq!(draft_entities.len(), 1);
-    assert_eq!(draft_entities[0].kind, TelegramEntityKind::Pre);
-    assert_eq!(draft_entities[0].language.as_deref(), Some("rust"));
+    assert_eq!(
+        drafts[1].2,
+        "<pre><code class=\"language-rust\">fn demo()</code></pre>"
+    );
+    assert_eq!(io.sent_draft_kinds.lock().unwrap()[1], SentKind::RichHtml);
 
     let tail_md = " {}\\n```\\n\\n**结论** 见 [文档](https://example.com) 与 `cargo test`";
     let chunk2 = format!(
@@ -9655,25 +9715,13 @@ async fn renders_markdown_in_live_drafts_final_reply_400_fallback_and_recovered_
     sock1.flush().await.unwrap();
 
     let msgs1 = io.wait_message_count(1).await;
-    assert_eq!(msgs1[0].1, "fn demo() {}\n\n结论 见 文档 与 cargo test");
-    let final_entities = io.sent_message_entities.lock().unwrap()[0].clone();
-    let kinds: Vec<TelegramEntityKind> = final_entities.iter().map(|e| e.kind).collect();
     assert_eq!(
-        kinds,
-        vec![
-            TelegramEntityKind::Pre,
-            TelegramEntityKind::Bold,
-            TelegramEntityKind::TextLink,
-            TelegramEntityKind::Code,
-        ]
+        msgs1[0].1,
+        "<pre><code class=\"language-rust\">fn demo() {}</code></pre><p><b>结论</b> 见 <a href=\"https://example.com/\">文档</a> 与 <code>cargo test</code></p>"
     );
-    assert_eq!(final_entities[0].language.as_deref(), Some("rust"));
-    assert_eq!(
-        final_entities[2].url.as_deref(),
-        Some("https://example.com/")
-    );
+    assert_eq!(io.sent_message_kinds.lock().unwrap()[0], SentKind::RichHtml);
 
-    // /help 仍为纯文本（零实体）
+    // /help 仍为纯文本
     io.push_updates(vec![private_text_update(
         9702,
         PRIVATE_CHAT_ID,
@@ -9681,46 +9729,57 @@ async fn renders_markdown_in_live_drafts_final_reply_400_fallback_and_recovered_
         "/help",
     )]);
     let _ = io.wait_message_count(2).await;
-    assert!(
-        io.sent_message_entities.lock().unwrap()[1].is_empty(),
-        "内置命令回复必须保持纯文本零实体"
-    );
+    assert_eq!(io.sent_message_kinds.lock().unwrap()[1], SentKind::Plain);
 
-    // 2. HTTP 400 实体拒收降级：带 entities 的最终回复遇 400 自动退化为纯文本重发并推进台账 DeliveredTurn
-    io.send_overrides
+    // 富草稿遭拒后本轮切为纯文本草稿，最终消息仍尝试富消息。
+    io.rich_draft_overrides
         .lock()
         .unwrap()
         .push_back(Err(TelegramApiError::Rejected {
             status: 400,
-            diagnostic: "Bad Request: can't parse entities".into(),
+            diagnostic: "富草稿被拒".into(),
         }));
+    let before = io.sent_drafts.lock().unwrap().len();
     io.push_updates(vec![private_text_update(
         9703,
         PRIVATE_CHAT_ID,
         ALLOWED_UID,
-        "验证400降级",
+        "验证草稿降级",
     )]);
     let (mut sock2, _) = bounded(harness.listener.accept()).await.unwrap();
     let _ = read_http_request(&mut sock2).await;
-    let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"**降级验证**\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-    let resp2 = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse2}",
-        sse2.len()
-    );
-    sock2.write_all(resp2.as_bytes()).await.unwrap();
+    let drafts = io.wait_draft_count(before + 1).await;
+    assert_eq!(drafts[before].2, "");
+    assert_eq!(io.sent_draft_kinds.lock().unwrap()[before], SentKind::Plain);
+    sock2.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+    let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"**降级草稿**\"},\"finish_reason\":null}]}\n\n";
+    sock2
+        .write_all(format!("{:X}\r\n{delta}\r\n", delta.len()).as_bytes())
+        .await
+        .unwrap();
     sock2.flush().await.unwrap();
-
-    let msgs3 = io.wait_message_count(3).await;
-    assert_eq!(msgs3[2].1, "降级验证");
-    assert!(
-        io.sent_message_entities.lock().unwrap()[2].is_empty(),
-        "400 降级重发成功后最终投递记录应不含 entities"
+    let drafts = io.wait_draft_count(before + 2).await;
+    assert_eq!(drafts[before + 1].2, "**降级草稿**");
+    assert_eq!(
+        io.sent_draft_kinds.lock().unwrap()[before + 1],
+        SentKind::Plain
     );
+    let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    sock2
+        .write_all(format!("{:X}\r\n{end}\r\n0\r\n\r\n", end.len()).as_bytes())
+        .await
+        .unwrap();
+    sock2.flush().await.unwrap();
+    assert_eq!(
+        io.wait_message_count(3).await[2].1,
+        "<p><b>降级草稿</b></p>"
+    );
+    assert_eq!(io.sent_message_kinds.lock().unwrap()[2], SentKind::RichHtml);
 
     let _ = gw_stop.send(());
     bounded(gw_task).await.unwrap().unwrap();
 
-    // 3. 恢复路径（遗留 Accepted 轮次补发）：同样渲染 Markdown 实体
+    // 3. 恢复路径（遗留 Accepted 轮次补发）：同样渲染 Markdown HTML
     let session_id = new_session_id();
     let turn_id = new_turn_id();
     harness
@@ -9786,11 +9845,13 @@ async fn renders_markdown_in_live_drafts_final_reply_400_fallback_and_recovered_
     let io_rec = Arc::new(FakeTelegramIo::default());
     let (gw_stop2, gw_task2) = harness.spawn_gateway(Arc::clone(&io_rec));
     let rec_msgs = io_rec.wait_message_count(1).await;
-    assert_eq!(rec_msgs[0].1, "引用与 重点");
-    let rec_entities = io_rec.sent_message_entities.lock().unwrap()[0].clone();
     assert_eq!(
-        rec_entities.iter().map(|e| e.kind).collect::<Vec<_>>(),
-        vec![TelegramEntityKind::Blockquote, TelegramEntityKind::Bold]
+        rec_msgs[0].1,
+        "<blockquote><p>引用与 <b>重点</b></p></blockquote>"
+    );
+    assert_eq!(
+        io_rec.sent_message_kinds.lock().unwrap()[0],
+        SentKind::RichHtml
     );
 
     let _ = gw_stop2.send(());
