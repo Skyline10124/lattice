@@ -42,7 +42,7 @@ use crate::{
     reply::{
         ActiveDrafts, ChatDraftThrottleMap, ChatTypingThrottleMap, DraftLease, SendDisposition,
         SendInterrupted, TypingLease, compose_final_reply, drive_turn_drafts, drive_typing_loop,
-        send_formatted_reliably, send_text_reliably, sleep_or_stop, wait_stop_signal,
+        send_rich_reliably, send_text_reliably, sleep_or_stop, wait_stop_signal,
     },
     telegram::{
         LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
@@ -1730,7 +1730,7 @@ impl GatewayRuntime {
         match outcome_res {
             Ok(outcome) => {
                 let final_reply = compose_final_reply(&outcome, &self.redactor);
-                let res = send_formatted_reliably(
+                let res = send_rich_reliably(
                     self.io.as_ref(),
                     &chat,
                     &final_reply,
@@ -1898,7 +1898,7 @@ impl GatewayRuntime {
                     match outcome_res {
                         Ok(outcome) => {
                             let final_reply = compose_final_reply(&outcome, &self.redactor);
-                            return match send_formatted_reliably(
+                            return match send_rich_reliably(
                                 self.io.as_ref(),
                                 chat,
                                 &final_reply,

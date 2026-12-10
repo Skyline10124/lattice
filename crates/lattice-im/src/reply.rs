@@ -1,7 +1,7 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 首字前 `typing` 状态续发、初始空草稿与流式草稿节流保活、活跃草稿停止按钮映射、最终回复组装、4096 字符三级切分与可靠重试发送。
+//! 首字前 `typing` 状态续发、思考块草稿与流式草稿节流保活、活跃草稿停止按钮映射、最终回复组装、4096 字符三级切分与可靠重试发送。
 
 use std::{
     collections::BTreeMap,
@@ -16,11 +16,11 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use crate::{
     identity::ChatKey,
     markdown::{
-        FormattedText, render_draft_to_telegram, render_markdown_to_telegram,
-        split_formatted_chunks, truncate_formatted_draft_tail,
+        RichChunk, pack_rich_chunks, plain_paragraph_chunks, render_markdown_blocks,
+        select_rich_draft_tail,
     },
     redact::ImRedactor,
-    telegram::{TelegramApiError, TelegramChatAction, TelegramIo, TelegramMessageEntity},
+    telegram::{TelegramApiError, TelegramChatAction, TelegramIo},
 };
 
 /// Telegram 单条文本消息与草稿正文的最大 Unicode 字符数。
@@ -29,8 +29,9 @@ pub(crate) const MAX_TELEGRAM_MESSAGE_CHARS: usize = 4096;
 /// 单个对话共享的流式草稿最小刷新间隔（每秒至多 1 条）。
 pub(crate) const DRAFT_THROTTLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// 流式草稿正文未变化时的保活刷新周期（早于 Telegram 约 30 秒草稿失效窗口）。
-pub(crate) const DRAFT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+/// 流式草稿正文未变化时的保活刷新周期。iOS 客户端从最后一次更新起约 20 秒就在本地移除草稿
+///（Telegram 文档给出的服务端预览窗口是 30 秒），所以取 15 秒，给网络抖动留余量。
+pub(crate) const DRAFT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// 首字到达前的 `sendChatAction("typing")` 刷新周期（早于 Telegram 约 5 秒输入中状态有效期）。
 pub(crate) const TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
@@ -41,9 +42,48 @@ const MAX_TYPING_BACKOFF: Duration = Duration::from_secs(30);
 const INITIAL_SEND_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_SEND_BACKOFF: Duration = Duration::from_secs(30);
 
-/// 截取纯文本草稿的末尾 `<= 4096` UTF-16 码元（按字符边界截取，绝不切碎多字节字符或代理对）。
-pub(crate) fn truncate_draft_tail(text: &str) -> String {
-    truncate_formatted_draft_tail(&FormattedText::plain(text.to_owned())).text
+const THINKING_DRAFT_HTML: &str = "<tg-thinking>思考中…</tg-thinking>";
+
+/// 截取纯文本草稿的末尾至多 4096 个 Unicode 字符。
+pub(crate) fn truncate_plain_draft_tail(text: &str) -> String {
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(MAX_TELEGRAM_MESSAGE_CHARS - 1)
+        .map_or(0, |(index, _)| index);
+    text[start..].to_owned()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DraftPayload {
+    Rich(String),
+    Plain(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreparedDraft {
+    payload: DraftPayload,
+    has_assistant_text: bool,
+}
+
+impl PreparedDraft {
+    fn was_rich(&self) -> bool {
+        matches!(self.payload, DraftPayload::Rich(_))
+    }
+
+    async fn send(
+        &self,
+        io: &dyn TelegramIo,
+        chat: &ChatKey,
+        draft_id: i64,
+    ) -> Result<(), TelegramApiError> {
+        match &self.payload {
+            DraftPayload::Rich(html) => {
+                io.send_rich_message_draft(chat, draft_id, html, true).await
+            }
+            DraftPayload::Plain(text) => io.send_message_draft(chat, draft_id, text, true).await,
+        }
+    }
 }
 
 fn random_nonzero_draft_id() -> i64 {
@@ -202,9 +242,9 @@ impl TypingBucket {
 
 /// 按 `ChatKey` 共享的 `sendChatAction("typing")` 节流与限流表（与草稿 1 秒节流相互独立）。
 ///
-/// - `soft_until` 在正常刷新间协调同对话并发轮次（每 4 秒至多 1 次），并在本对话送出 `sendMessage` 后清除
+/// - `soft_until` 在正常刷新间协调同对话并发轮次（每 4 秒至多 1 次），并在本对话送出最终消息后清除
 ///   （Telegram 收到普通消息会自动清除客户端的输入中横幅，便于下一轮立即显示反馈）；
-/// - `rate_limit` 仅记录 HTTP `429` 服务端 `retry_after`，不受 `sendMessage` 清除影响。
+/// - `rate_limit` 仅记录 HTTP `429` 服务端 `retry_after`，不受最终消息清除影响。
 #[derive(Default)]
 pub(crate) struct ChatTypingThrottleMap {
     chats: StdMutex<BTreeMap<ChatKey, Arc<AsyncMutex<TypingBucket>>>>,
@@ -276,7 +316,7 @@ impl ChatTypingThrottleMap {
         };
     }
 
-    /// 在向指定对话成功发送 `sendMessage` 后清除软冷却，保留任何未到期的 `429` 限流截止时间。
+    /// 在向指定对话成功发送最终消息后清除软冷却，保留任何未到期的 `429` 限流截止时间。
     pub(crate) async fn clear_soft_cooldown(&self, chat: &ChatKey) {
         let existing = self
             .chats
@@ -318,7 +358,7 @@ async fn wait_cancel_or_stop(cancel: &mut watch::Receiver<bool>, stop: &mut watc
 
 /// 尽力而为地周期性推送 `sendChatAction("typing")`（每 4 秒刷新，早于 Telegram 约 5 秒有效期）。
 ///
-/// - 收到 `TypingLease` 释放信号（发出首个非空草稿、下载/提交被拒或轮次结束）或组件停机信号时立即退出并取消在途请求；
+/// - 收到 `TypingLease` 释放信号（发出首个含正文的草稿、下载/提交被拒或轮次结束）或组件停机信号时立即退出并取消在途请求；
 /// - 遇 `429`（完整遵守服务端 `retry_after`）或 `5xx`/传输错误按指数退避（`4s..=30s`）仅记调试日志，不阻塞主流程；
 /// - 遇 `400`/`401`/`403`/`404` 不可重试错误记调试日志并结束本轮续发，不影响草稿与最终回复投递。
 pub(crate) async fn drive_typing_loop(
@@ -447,13 +487,13 @@ pub(crate) async fn sleep_or_stop(wait: Duration, stop: &mut watch::Receiver<boo
     }
 }
 
-/// 单轮草稿节流、初始空草稿、重试清空与 25 秒保活状态机。
+/// 单轮草稿节流、思考块草稿、重试清空与 15 秒保活状态机。
 ///
-/// - **初始空草稿**：轮次刚被接受且尚未产出可见正文时，以 `latest_text = ""`、`dirty = true` 立即推送一次
-///   `sendMessageDraft(text = "", can_stop = true)`，展示客户端原生思考占位与停止按钮并按 25 秒保活；
-///   若首次发送前已有就绪的非空正文，则直接发送该正文，跳过空草稿。
-/// - **清空更新**：模型重试或步骤切换产生空快照 `""` 时，作为清空更新发往 Telegram，消除失败尝试残留正文。
-/// - **成功保活与失败退避分离**：成功请求按**发起时刻** `started_at` 计算 25 秒保活（避免慢请求把耗时叠加到刷新周期而越过 Telegram 30 秒草稿有效期）；
+/// - **思考块草稿**：轮次刚被接受且尚未产出可见正文时，以 `latest_text = ""`、`dirty = true` 立即推送一次
+///   `sendRichMessageDraft` 的思考块与 `can_stop = true`，展示客户端原生思考占位与停止按钮并按 15 秒保活；
+///   若首次发送前已有就绪的非空正文，则直接发送该正文。
+/// - **清空更新**：模型重试或步骤切换产生空快照 `""` 时，回到思考块，替换失败尝试残留正文。
+/// - **成功保活与失败退避分离**：成功请求按**发起时刻** `started_at` 计算 15 秒保活（避免慢请求把耗时叠加到刷新周期而越过 iOS 客户端约 20 秒的草稿过期时间）；
 ///   失败请求不立即重试，按指数退避（及 429 `retry_after`）延迟后续发送，并在保活窗口已过时以失败完成时刻起算下一轮保活，避免慢超时后紧循环。
 struct DraftPacer<'a> {
     chat: &'a ChatKey,
@@ -506,7 +546,7 @@ impl<'a> DraftPacer<'a> {
         }
     }
 
-    async fn prepare_send(&mut self) -> Option<(FormattedText, tokio::time::Instant)> {
+    async fn prepare_send(&mut self) -> Option<(PreparedDraft, tokio::time::Instant)> {
         match self.backoff {
             DeadlineBound::Ready => {}
             DeadlineBound::Until(until) if tokio::time::Instant::now() >= until => {}
@@ -517,9 +557,27 @@ impl<'a> DraftPacer<'a> {
         }
         let started_at = tokio::time::Instant::now();
         let preview = if self.plain_only {
-            FormattedText::plain(truncate_draft_tail(&self.latest_text))
+            let has_assistant_text = !self.latest_text.trim().is_empty();
+            let text = if has_assistant_text {
+                truncate_plain_draft_tail(&self.latest_text)
+            } else {
+                String::new()
+            };
+            PreparedDraft {
+                payload: DraftPayload::Plain(text),
+                has_assistant_text,
+            }
         } else {
-            render_draft_to_telegram(&self.latest_text)
+            match select_rich_draft_tail(&self.latest_text) {
+                Some(html) => PreparedDraft {
+                    payload: DraftPayload::Rich(html),
+                    has_assistant_text: true,
+                },
+                None => PreparedDraft {
+                    payload: DraftPayload::Rich(THINKING_DRAFT_HTML.into()),
+                    has_assistant_text: false,
+                },
+            }
         };
         self.dirty = false;
         Some((preview, started_at))
@@ -528,7 +586,7 @@ impl<'a> DraftPacer<'a> {
     async fn finish_send(
         &mut self,
         started_at: tokio::time::Instant,
-        had_entities: bool,
+        was_rich: bool,
         res: Result<(), TelegramApiError>,
     ) {
         match res {
@@ -545,14 +603,14 @@ impl<'a> DraftPacer<'a> {
                 {
                     self.last_sent_at = Some(completed_at);
                 }
-                if had_entities && matches!(err, TelegramApiError::Rejected { status: 400, .. }) {
+                if was_rich && matches!(err, TelegramApiError::Rejected { status: 400, .. }) {
                     self.plain_only = true;
                     self.dirty = true;
                     tracing::debug!(
                         chat = %self.chat,
                         draft_id = self.draft_id,
                         diagnostic = %err.diagnostic(),
-                        "Telegram 拒收带 entities 的流式草稿（HTTP 400），本轮后续草稿降级为纯文本"
+                        "Telegram 拒收富消息草稿（HTTP 400），本轮后续草稿降级为纯文本"
                     );
                 }
                 let shift = self.consecutive_failures.min(5);
@@ -603,10 +661,10 @@ fn drain_ready_turn_updates(turn: &mut InProcessTurn, pacer: &mut DraftPacer<'_>
     }
 }
 
-/// 驱动单轮流式草稿推送：接单后立即发送初始空草稿（若已有非空正文则直接发送该正文），
-/// 合并节流窗口内的中间快照，并在无新增量时每 25 秒保活刷新。
+/// 驱动单轮流式草稿推送：接单后立即发送思考块草稿（若已有非空正文则直接发送该正文），
+/// 合并节流窗口内的中间快照，并在无新增量时每 15 秒保活刷新。
 ///
-/// 首次成功发出**非空**草稿后立即释放 `typing` 守卫停止输入中续发；若轮次在发出非空草稿前结束或收到停机信号，
+/// 首次成功发出**含正文**草稿后立即释放 `typing` 守卫停止输入中续发；若轮次在发出含正文的草稿前结束或收到停机信号，
 /// 退出时自动释放 `typing` 守卫并取消在途慢草稿请求，确保最终回复不被阻塞。
 /// 草稿发送失败仅记录调试日志且不重试，等待下一次正文更新或保活周期刷新。
 pub(crate) async fn drive_turn_drafts(
@@ -653,13 +711,7 @@ pub(crate) async fn drive_turn_drafts(
             continue;
         };
 
-        let mut send_fut = std::pin::pin!(io.send_message_draft(
-            chat,
-            draft_id,
-            &preview.text,
-            &preview.entities,
-            true,
-        ));
+        let mut send_fut = std::pin::pin!(preview.send(io, chat, draft_id));
         let send_res = loop {
             tokio::select! {
                 biased;
@@ -672,23 +724,23 @@ pub(crate) async fn drive_turn_drafts(
             }
         };
 
-        if send_res.is_ok() && !preview.text.is_empty() {
+        if send_res.is_ok() && preview.has_assistant_text {
             typing.take();
         }
         pacer
-            .finish_send(started_at, !preview.entities.is_empty(), send_res)
+            .finish_send(started_at, preview.was_rich(), send_res)
             .await;
     }
 }
 
-/// 组装轮次结束后的最终回复：将助手正文按 GFM Markdown 投影为 Telegram `text + entities`，
-/// 携带结局说明或非 Completed 终态时在末尾以纯文本附一行脱敏后的中文说明，不附用量。
+/// 组装轮次结束后的最终回复：将助手正文按 GFM Markdown 投影为 Telegram HTML，
+/// 携带结局说明或非 Completed 终态时在末尾以转义文本附一行脱敏后的中文说明，不附用量。
 pub(crate) fn compose_final_reply(
     outcome: &InProcessTurnOutcome,
     redactor: &ImRedactor,
-) -> FormattedText {
-    let body = render_markdown_to_telegram(&outcome.assistant_text);
-    match outcome.detail.summary.outcome {
+) -> Vec<RichChunk> {
+    let body = render_markdown_blocks(&outcome.assistant_text);
+    let blocks = match outcome.detail.summary.outcome {
         PublicTurnOutcome::Completed => {
             if let Some(notice) = &outcome.detail.summary.notice {
                 let detail = redactor.sanitize_single_line(&notice.text);
@@ -698,11 +750,11 @@ pub(crate) fn compose_final_reply(
                         NoticeLevel::Error => format!("［错误：{detail}］"),
                         NoticeLevel::Info => format!("［{detail}］"),
                     };
-                    return append_outcome_note(body, &note);
+                    return pack_rich_chunks(append_outcome_note(body, &note));
                 }
             }
-            if body.text.is_empty() {
-                FormattedText::plain("（本轮已完成，模型未输出文本正文）".to_owned())
+            if body.is_empty() {
+                plain_paragraph_chunks("（本轮已完成，模型未输出文本正文）")
             } else {
                 body
             }
@@ -732,7 +784,8 @@ pub(crate) fn compose_final_reply(
             };
             append_outcome_note(body, &note)
         }
-    }
+    };
+    pack_rich_chunks(blocks)
 }
 
 fn extract_raw_outcome_detail(outcome: &InProcessTurnOutcome) -> Option<&str> {
@@ -755,14 +808,9 @@ fn extract_raw_outcome_detail(outcome: &InProcessTurnOutcome) -> Option<&str> {
     None
 }
 
-fn append_outcome_note(mut body: FormattedText, note: &str) -> FormattedText {
-    if body.text.is_empty() {
-        FormattedText::plain(note.to_owned())
-    } else {
-        body.push_plain_str("\n\n");
-        body.push_plain_str(note);
-        body
-    }
+fn append_outcome_note(mut body: Vec<RichChunk>, note: &str) -> Vec<RichChunk> {
+    body.extend(plain_paragraph_chunks(note));
+    body
 }
 
 /// 将任意非空回复无损切分为每段 `1..=4096` 个 Unicode 字符的有序消息序列（拼接所有分片精确还原原文）。
@@ -833,42 +881,33 @@ async fn send_chunk_reliably(
     io: &dyn TelegramIo,
     chat: &ChatKey,
     text: &str,
-    entities: &[TelegramMessageEntity],
+    rich: bool,
     stop: &mut watch::Receiver<bool>,
-) -> Result<SendDisposition, SendInterrupted> {
+) -> Result<Result<(), TelegramApiError>, SendInterrupted> {
     let mut backoff = INITIAL_SEND_BACKOFF;
-    let mut use_entities = !entities.is_empty();
     loop {
         if *stop.borrow() {
             return Err(SendInterrupted);
         }
-        let active_entities = if use_entities { entities } else { &[] };
+        let send = async {
+            if rich {
+                io.send_rich_message(chat, text).await
+            } else {
+                io.send_message(chat, text).await
+            }
+        };
         let send_res = tokio::select! {
             _ = wait_stop_signal(stop) => return Err(SendInterrupted),
-            res = io.send_message(chat, text, active_entities) => res,
+            res = send => res,
         };
 
         match send_res {
-            Ok(()) => return Ok(SendDisposition::Delivered),
-            Err(TelegramApiError::Rejected {
-                status: 400,
-                diagnostic,
-            }) if use_entities => {
-                tracing::warn!(
-                    chat = %chat,
-                    diagnostic = %diagnostic,
-                    "Telegram 拒收带 entities 的回复分片（HTTP 400），降级为纯文本重试该分片"
-                );
-                use_entities = false;
-            }
+            Ok(()) => return Ok(Ok(())),
             Err(TelegramApiError::Rejected { status, diagnostic }) => {
-                tracing::warn!(
-                    chat = %chat,
-                    status,
-                    diagnostic = %diagnostic,
-                    "Telegram 拒收回复消息，视为平台拒收终态并不再重试"
-                );
-                return Ok(SendDisposition::PlatformRejected);
+                if !rich || status != 400 {
+                    tracing::warn!(chat = %chat, status, diagnostic = %diagnostic, "Telegram 拒收回复消息，视为平台拒收终态");
+                }
+                return Ok(Err(TelegramApiError::Rejected { status, diagnostic }));
             }
             Err(TelegramApiError::RateLimited {
                 retry_after,
@@ -917,8 +956,9 @@ pub(crate) async fn send_text_reliably(
 ) -> Result<SendDisposition, SendInterrupted> {
     let chunks = split_message_chunks(text);
     for chunk in &chunks {
-        if send_chunk_reliably(io, chat, chunk, &[], &mut stop).await?
-            == SendDisposition::PlatformRejected
+        if send_chunk_reliably(io, chat, chunk, false, &mut stop)
+            .await?
+            .is_err()
         {
             return Ok(SendDisposition::PlatformRejected);
         }
@@ -926,20 +966,28 @@ pub(crate) async fn send_text_reliably(
     Ok(SendDisposition::Delivered)
 }
 
-/// 按 4096 UTF-16 码元与 100 实体上限切分并按序可靠发送渲染后的 Markdown 富文本回复；
-/// 携带 `entities` 的分片遇 HTTP `400` 时自动降级为纯文本重试该分片一次，仅纯文本仍遭 `400`/`403` 或遇 `403` 时视为平台拒收终态。
-pub(crate) async fn send_formatted_reliably(
+/// 逐片发送富消息；仅被 HTTP 400 拒收的分片按纯文本上限拆开降级发送。
+pub(crate) async fn send_rich_reliably(
     io: &dyn TelegramIo,
     chat: &ChatKey,
-    formatted: &FormattedText,
+    chunks: &[RichChunk],
     mut stop: watch::Receiver<bool>,
 ) -> Result<SendDisposition, SendInterrupted> {
-    let chunks = split_formatted_chunks(formatted);
-    for chunk in &chunks {
-        if send_chunk_reliably(io, chat, &chunk.text, &chunk.entities, &mut stop).await?
-            == SendDisposition::PlatformRejected
-        {
-            return Ok(SendDisposition::PlatformRejected);
+    for chunk in chunks {
+        match send_chunk_reliably(io, chat, &chunk.html, true, &mut stop).await? {
+            Ok(()) => {}
+            Err(TelegramApiError::Rejected {
+                status: 400,
+                diagnostic,
+            }) => {
+                tracing::warn!(chat = %chat, diagnostic = %diagnostic, "Telegram 拒收富消息分片，改用纯文本发送");
+                if send_text_reliably(io, chat, &chunk.plain, stop.clone()).await?
+                    == SendDisposition::PlatformRejected
+                {
+                    return Ok(SendDisposition::PlatformRejected);
+                }
+            }
+            Err(_) => return Ok(SendDisposition::PlatformRejected),
         }
     }
     Ok(SendDisposition::Delivered)
@@ -1129,14 +1177,13 @@ mod tests {
                 diagnostic: None,
             };
             let reply = compose_final_reply(&outcome, &redactor);
-            assert_eq!(reply.text, expected);
-            assert!(reply.entities.is_empty());
-            assert!(!reply.text.contains("secret-tok-99"));
+            assert_eq!(reply[0].plain, expected);
+            assert!(!reply[0].plain.contains("secret-tok-99"));
         }
     }
 
     #[test]
-    fn composes_non_completed_outcome_suffix_within_4096_split_and_redacts() {
+    fn composes_non_completed_outcome_suffix_across_rich_limit_and_redacts() {
         let token = ImToken::parse("secret-tok-77").unwrap();
         let redactor = ImRedactor::new([token]);
         let empty_tok = TokenSummary {
@@ -1178,7 +1225,7 @@ mod tests {
                 }),
                 steps: Vec::new(),
             },
-            assistant_text: "前序输出".repeat(1022), // 4088 个字符，附结局说明后超过 4096
+            assistant_text: "前序输出".repeat(7500), // 正文正好占满富消息字符预算
             diagnostic: Some(LocalError::new(
                 LocalErrorKind::Internal,
                 "连接中断 secret-tok-77",
@@ -1186,26 +1233,13 @@ mod tests {
         };
 
         let composed = compose_final_reply(&outcome, &redactor);
-        assert!(!composed.text.contains("secret-tok-77"));
-        assert!(
-            composed
-                .text
-                .contains("［本轮执行失败：连接中断 [REDACTED]］")
-        );
-
-        let chunks = split_formatted_chunks(&composed);
+        assert_eq!(composed.len(), 2, "结局尾注超过正文预算时应单独成片");
+        assert_eq!(composed[0].plain, "前序输出".repeat(7500));
         assert_eq!(
-            chunks.len(),
-            2,
-            "附上结局说明后超 4096 字符应自动切分为两条"
+            composed[1].html,
+            "<p>［本轮执行失败：连接中断 [REDACTED]］</p>"
         );
-        assert!(chunks.iter().all(|c| c.utf16_len() <= 4096));
-        assert_eq!(
-            chunks.iter().map(|c| c.text.as_str()).collect::<String>(),
-            composed.text,
-            "拼接分片必须与组装后的回复完全一致"
-        );
-        assert_eq!(chunks[1].text, "［本轮执行失败：连接中断 [REDACTED]］");
+        assert!(composed.iter().all(|c| c.char_count() <= 30000));
     }
 
     #[test]
@@ -1293,7 +1327,7 @@ mod tests {
                 live, recovered,
                 "{label} 在实时 diagnostic 与持久 summary.notice 恢复路径下的输出必须一致"
             );
-            for rendered in [&live.text, &recovered.text] {
+            for rendered in [&live[0].plain, &recovered[0].plain] {
                 assert!(
                     !rendered.contains("secret-tok-415"),
                     "{label} 不得泄露机器人凭据：{rendered}"
@@ -1329,12 +1363,16 @@ mod tests {
             &redactor,
         );
         assert_eq!(
-            not_found_413.text,
+            not_found_413[0].plain,
             "［本轮执行失败：HTTP 404 not_found_error: model HTTP 413 not found］",
             "HTTP 404 正文含 HTTP 413 字样时不得误触发请求大小拒绝引导"
         );
-        assert!(!not_found_413.text.contains("目标服务拒绝了本次请求大小"));
-        assert!(!not_found_413.text.contains("/new"));
+        assert!(
+            !not_found_413[0]
+                .plain
+                .contains("目标服务拒绝了本次请求大小")
+        );
+        assert!(!not_found_413[0].plain.contains("/new"));
 
         let long_model_raw = format!(
             "模型 local/{} 不支持图片输入；请改用支持图片的模型，或执行 lattice session context-op 移出/替换历史图片，或执行 lattice session rewind 退回不含图片的节点",
@@ -1345,13 +1383,15 @@ mod tests {
             &redactor,
         );
         assert!(
-            long_model_reply.text.contains("不支持图片输入")
-                && long_model_reply.text.contains("减少图片")
-                && long_model_reply.text.contains("/new")
-                && long_model_reply.text.contains("lattice session context-op")
-                && long_model_reply.text.contains("lattice session rewind"),
+            long_model_reply[0].plain.contains("不支持图片输入")
+                && long_model_reply[0].plain.contains("减少图片")
+                && long_model_reply[0].plain.contains("/new")
+                && long_model_reply[0]
+                    .plain
+                    .contains("lattice session context-op")
+                && long_model_reply[0].plain.contains("lattice session rewind"),
             "Failed 结局下超长模型名必须在截断前识别并保留完整引导：{}",
-            long_model_reply.text
+            long_model_reply[0].plain
         );
 
         // 普通 Failed、Cancelled 与 Completed 保持不变
@@ -1364,8 +1404,8 @@ mod tests {
                     Some("HTTP 502 Bad Gateway"),
                 ),
                 &redactor,
-            )
-            .text,
+            )[0]
+            .plain,
             "［本轮执行失败：HTTP 502 Bad Gateway］"
         );
         assert_eq!(
@@ -1377,16 +1417,16 @@ mod tests {
                     Some("用户取消"),
                 ),
                 &redactor,
-            )
-            .text,
+            )[0]
+            .plain,
             "半截输出\n\n［本轮已取消：用户取消］"
         );
         assert_eq!(
             compose_final_reply(
                 &make_outcome(PublicTurnOutcome::Completed, "正常回复", None, None),
                 &redactor,
-            )
-            .text,
+            )[0]
+            .plain,
             "正常回复"
         );
     }
@@ -1413,15 +1453,56 @@ mod tests {
         );
     }
 
-    type RecordedDraft = (
-        tokio::time::Instant,
-        ChatKey,
-        i64,
-        String,
-        Vec<TelegramMessageEntity>,
-        bool,
-    );
-    type RecordedSendAttempt = (tokio::time::Instant, String, Vec<TelegramMessageEntity>);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SentKind {
+        Plain,
+        RichHtml,
+    }
+
+    impl RecordingDraftIo {
+        async fn record_send_message(
+            &self,
+            _chat: &ChatKey,
+            text: &str,
+            kind: SentKind,
+        ) -> Result<(), TelegramApiError> {
+            self.send_attempts.lock().unwrap().push((
+                tokio::time::Instant::now(),
+                text.to_owned(),
+                kind,
+            ));
+            if let Some(next) = self.send_outcomes.lock().unwrap().pop_front() {
+                next?;
+            }
+            self.sent_messages
+                .lock()
+                .unwrap()
+                .push((text.to_owned(), kind));
+            Ok(())
+        }
+
+        async fn record_send_message_draft(
+            &self,
+            chat: &ChatKey,
+            draft_id: i64,
+            text: &str,
+            kind: SentKind,
+            can_stop: bool,
+        ) -> Result<(), TelegramApiError> {
+            self.drafts.lock().unwrap().push((
+                tokio::time::Instant::now(),
+                chat.clone(),
+                draft_id,
+                text.to_owned(),
+                kind,
+                can_stop,
+            ));
+            Ok(())
+        }
+    }
+
+    type RecordedDraft = (tokio::time::Instant, ChatKey, i64, String, SentKind, bool);
+    type RecordedSendAttempt = (tokio::time::Instant, String, SentKind);
     type RecordedChatAction = (tokio::time::Instant, ChatKey, TelegramChatAction);
     type ScriptedChatAction = (Duration, Result<(), TelegramApiError>);
 
@@ -1438,7 +1519,7 @@ mod tests {
         >,
         send_outcomes: StdMutex<VecDeque<Result<(), TelegramApiError>>>,
         send_attempts: StdMutex<Vec<RecordedSendAttempt>>,
-        sent_messages: StdMutex<Vec<(String, Vec<TelegramMessageEntity>)>>,
+        sent_messages: StdMutex<Vec<(String, SentKind)>>,
     }
 
     #[async_trait::async_trait]
@@ -1460,25 +1541,17 @@ mod tests {
 
         fn acknowledge(&self, _inbound_ids: &[crate::identity::InboundId]) {}
 
-        async fn send_message(
+        async fn send_message(&self, chat: &ChatKey, text: &str) -> Result<(), TelegramApiError> {
+            self.record_send_message(chat, text, SentKind::Plain).await
+        }
+
+        async fn send_rich_message(
             &self,
-            _chat: &ChatKey,
+            chat: &ChatKey,
             text: &str,
-            entities: &[TelegramMessageEntity],
         ) -> Result<(), TelegramApiError> {
-            self.send_attempts.lock().unwrap().push((
-                tokio::time::Instant::now(),
-                text.to_owned(),
-                entities.to_vec(),
-            ));
-            if let Some(next) = self.send_outcomes.lock().unwrap().pop_front() {
-                next?;
-            }
-            self.sent_messages
-                .lock()
-                .unwrap()
-                .push((text.to_owned(), entities.to_vec()));
-            Ok(())
+            self.record_send_message(chat, text, SentKind::RichHtml)
+                .await
         }
 
         async fn send_chat_action(
@@ -1511,18 +1584,21 @@ mod tests {
             chat: &ChatKey,
             draft_id: i64,
             text: &str,
-            entities: &[TelegramMessageEntity],
             can_stop: bool,
         ) -> Result<(), TelegramApiError> {
-            self.drafts.lock().unwrap().push((
-                tokio::time::Instant::now(),
-                chat.clone(),
-                draft_id,
-                text.to_owned(),
-                entities.to_vec(),
-                can_stop,
-            ));
-            Ok(())
+            self.record_send_message_draft(chat, draft_id, text, SentKind::Plain, can_stop)
+                .await
+        }
+
+        async fn send_rich_message_draft(
+            &self,
+            chat: &ChatKey,
+            draft_id: i64,
+            text: &str,
+            can_stop: bool,
+        ) -> Result<(), TelegramApiError> {
+            self.record_send_message_draft(chat, draft_id, text, SentKind::RichHtml, can_stop)
+                .await
         }
 
         async fn download_file(
@@ -1539,7 +1615,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn draft_pacer_throttles_to_1s_coalesces_keeps_alive_at_25s_and_truncates_tail() {
+    async fn draft_pacer_throttles_to_1s_coalesces_keeps_alive_at_15s_and_truncates_tail() {
         let start = tokio::time::Instant::now();
         let io = Arc::new(RecordingDraftIo::default());
         let throttles = Arc::new(ChatDraftThrottleMap::default());
@@ -1584,13 +1660,7 @@ mod tests {
                 let Some((preview, started_at)) = pacer.prepare_send().await else {
                     continue;
                 };
-                let mut send_fut = std::pin::pin!(io_clone.send_message_draft(
-                    &chat_clone,
-                    42,
-                    &preview.text,
-                    &preview.entities,
-                    true,
-                ));
+                let mut send_fut = std::pin::pin!(preview.send(io_clone.as_ref(), &chat_clone, 42));
                 let send_res = loop {
                     tokio::select! {
                         biased;
@@ -1603,7 +1673,7 @@ mod tests {
                     }
                 };
                 pacer
-                    .finish_send(started_at, !preview.entities.is_empty(), send_res)
+                    .finish_send(started_at, preview.was_rich(), send_res)
                     .await;
             }
         });
@@ -1612,14 +1682,14 @@ mod tests {
         tx.send("首段".into()).unwrap();
         tokio::task::yield_now().await;
         assert_eq!(io.drafts.lock().unwrap().len(), 1);
-        assert_eq!(io.drafts.lock().unwrap()[0].3, "首段");
+        assert_eq!(io.drafts.lock().unwrap()[0].3, "<p>首段</p>");
         assert!(io.drafts.lock().unwrap()[0].5, "草稿必须附带 can_stop=true");
 
-        // 1 秒节流窗口内连续产生多份快照（最后一份超过 4096 字符），应合并并在 t=1s 只发最后一份末尾 4096 字
+        // 1 秒节流窗口内连续产生多份快照（最后一份超过富消息预算），应合并并在 t=1s 只发末尾完整块
         tokio::time::advance(Duration::from_millis(200)).await;
         tx.send("中间态一".into()).unwrap();
         tokio::time::advance(Duration::from_millis(300)).await;
-        let long_draft = format!("头部被截掉{}", "尾".repeat(4096));
+        let long_draft = format!("{}\n\n尾部正文", "头".repeat(30000));
         tx.send(long_draft).unwrap();
         tokio::task::yield_now().await;
         assert_eq!(
@@ -1634,16 +1704,11 @@ mod tests {
             let recorded = io.drafts.lock().unwrap();
             assert_eq!(recorded.len(), 2, "满 1 秒后应发出合并后的最新草稿");
             assert_eq!(recorded[1].0.duration_since(start), Duration::from_secs(1));
-            assert_eq!(recorded[1].3.chars().count(), 4096);
-            assert!(
-                !recorded[1].3.contains("头部"),
-                "超过 4096 字符的草稿只能保留末尾 4096 字符"
-            );
-            assert_eq!(recorded[1].3, "尾".repeat(4096));
+            assert_eq!(recorded[1].3, "<p>尾部正文</p>");
         }
 
-        // 正文不再变化，推进 24 秒仍不重发，满 25 秒（即 t=26s）触发保活刷新
-        tokio::time::advance(Duration::from_secs(24)).await;
+        // 正文不再变化，推进 14 秒仍不重发，满 15 秒（即 t=16s）触发保活刷新
+        tokio::time::advance(Duration::from_secs(14)).await;
         tokio::task::yield_now().await;
         assert_eq!(io.drafts.lock().unwrap().len(), 2);
 
@@ -1654,12 +1719,12 @@ mod tests {
             assert_eq!(
                 recorded.len(),
                 3,
-                "无新增量的在途轮次应在 25 秒时保活刷新草稿"
+                "无新增量的在途轮次应在 15 秒时保活刷新草稿"
             );
-            assert_eq!(recorded[2].0.duration_since(start), Duration::from_secs(26));
+            assert_eq!(recorded[2].0.duration_since(start), Duration::from_secs(16));
         }
 
-        // 模型重试或步骤切换发出空快照 "" 时，必须发送空草稿清除先前残留正文，随后新尝试正文正常发出
+        // 模型重试或步骤切换发出空快照 "" 时，必须发送思考块草稿清除先前残留正文，随后新尝试正文正常发出
         tokio::time::advance(Duration::from_secs(1)).await;
         tx.send(String::new()).unwrap();
         tokio::task::yield_now().await;
@@ -1668,9 +1733,9 @@ mod tests {
             assert_eq!(
                 recorded.len(),
                 4,
-                "重试产生空快照时必须向 Telegram 发送空草稿"
+                "重试产生空快照时必须向 Telegram 发送思考块草稿"
             );
-            assert_eq!(recorded[3].3, "");
+            assert_eq!(recorded[3].3, "<tg-thinking>思考中…</tg-thinking>");
             assert!(recorded[3].5);
         }
 
@@ -1680,7 +1745,7 @@ mod tests {
         {
             let recorded = io.drafts.lock().unwrap();
             assert_eq!(recorded.len(), 5);
-            assert_eq!(recorded[4].3, "重试后新正文");
+            assert_eq!(recorded[4].3, "<p>重试后新正文</p>");
         }
 
         drop(tx);
@@ -1803,31 +1868,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn draft_pacer_emits_initial_empty_draft_and_keeps_alive_before_first_text() {
+    async fn draft_pacer_emits_initial_thinking_draft_and_keeps_alive_before_first_text() {
         let start = tokio::time::Instant::now();
         let throttles = ChatDraftThrottleMap::default();
         let chat = ChatKey::from_platform_id("tg", "701");
         let mut pacer = DraftPacer::new(&chat, 9, &throttles);
 
-        // 未收到任何文本快照时，t=0 立即准备发送初始空草稿 ""
+        // 未收到任何文本快照时，t=0 立即准备发送思考块草稿 ""
         assert_eq!(pacer.next_deadline().await, Some(start));
-        let (preview0, started0) = pacer.prepare_send().await.expect("应立即发送初始空草稿");
-        assert_eq!(preview0.text, "");
-        assert!(preview0.entities.is_empty());
+        let (preview0, started0) = pacer.prepare_send().await.expect("应立即发送思考块草稿");
+        assert_eq!(
+            preview0.payload,
+            DraftPayload::Rich("<tg-thinking>思考中…</tg-thinking>".into())
+        );
+        assert!(!preview0.has_assistant_text);
         assert_eq!(started0, start);
-        pacer.finish_send(started0, false, Ok(())).await;
+        pacer.finish_send(started0, true, Ok(())).await;
 
-        // 仍无正文时，25 秒后保活空草稿
+        // 仍无正文时，满保活间隔后保活思考块草稿
         assert_eq!(
             pacer.next_deadline().await,
             Some(start + DRAFT_KEEPALIVE_INTERVAL)
         );
         tokio::time::advance(DRAFT_KEEPALIVE_INTERVAL).await;
-        let (preview1, started1) = pacer.prepare_send().await.expect("满 25 秒应保活空草稿");
-        assert_eq!(preview1.text, "");
-        pacer.finish_send(started1, false, Ok(())).await;
+        let (preview1, started1) = pacer
+            .prepare_send()
+            .await
+            .expect("满保活间隔应保活思考块草稿");
+        assert_eq!(
+            preview1.payload,
+            DraftPayload::Rich("<tg-thinking>思考中…</tg-thinking>".into())
+        );
+        assert!(!preview1.has_assistant_text);
+        pacer.finish_send(started1, true, Ok(())).await;
 
-        // 200ms 后首字到达，受 1 秒节流约束在 t=26s 发出
+        // 200ms 后首字到达，受 1 秒节流约束，在上一次保活后满 1 秒发出
         tokio::time::advance(Duration::from_millis(200)).await;
         pacer.record_snapshot("首字正文".into());
         assert_eq!(
@@ -1838,8 +1913,12 @@ mod tests {
 
         tokio::time::advance(Duration::from_millis(800)).await;
         let (preview2, started2) = pacer.prepare_send().await.expect("满 1 秒应发出首字正文");
-        assert_eq!(preview2.text, "首字正文");
-        pacer.finish_send(started2, false, Ok(())).await;
+        assert_eq!(
+            preview2.payload,
+            DraftPayload::Rich("<p>首字正文</p>".into())
+        );
+        assert!(preview2.has_assistant_text);
+        pacer.finish_send(started2, true, Ok(())).await;
 
         // 超过 1 秒后再次收到新正文，立即发出
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1847,13 +1926,15 @@ mod tests {
         let now = tokio::time::Instant::now();
         assert_eq!(pacer.next_deadline().await, Some(now));
         let (preview3, _) = pacer.prepare_send().await.expect("节流窗口外应立即发送");
-        assert_eq!(preview3.text, "后续正文");
+        assert_eq!(
+            preview3.payload,
+            DraftPayload::Rich("<p>后续正文</p>".into())
+        );
+        assert!(preview3.has_assistant_text);
     }
 
     #[test]
     fn compose_final_reply_renders_markdown_body_while_keeping_outcome_notice_plain() {
-        use crate::telegram::TelegramEntityKind;
-
         let redactor = ImRedactor::new([ImToken::parse("secret-tok-md").unwrap()]);
         let outcome = InProcessTurnOutcome {
             detail: TurnDetail {
@@ -1868,7 +1949,7 @@ mod tests {
                     outcome: PublicTurnOutcome::Completed,
                     notice: Some(Notice {
                         level: NoticeLevel::Warn,
-                        text: "包含 **星号** 与 secret-tok-md".into(),
+                        text: "包含 **星号** <tg-button>伪造</tg-button> 与 secret-tok-md".into(),
                     }),
                     progress: StepProgress::Closed {
                         end: lattice_ipc::StepEnd::Finish,
@@ -1883,131 +1964,109 @@ mod tests {
 
         let composed = compose_final_reply(&outcome, &redactor);
         assert_eq!(
-            composed.text,
-            "正文 与 code\n\n［警告：包含 **星号** 与 [REDACTED]］"
+            composed[0].plain,
+            "正文 与 code\n\n［警告：包含 **星号** <tg-button>伪造</tg-button> 与 [REDACTED]］"
         );
-        assert_eq!(composed.entities.len(), 2);
-        assert_eq!(composed.entities[0].kind, TelegramEntityKind::Bold);
         assert_eq!(
-            (composed.entities[0].offset, composed.entities[0].length),
-            (0, 2)
-        );
-        assert_eq!(composed.entities[1].kind, TelegramEntityKind::Code);
-        assert_eq!(
-            (composed.entities[1].offset, composed.entities[1].length),
-            (5, 4)
+            composed[0].html,
+            "<p><b>正文</b> 与 <code>code</code></p><p>［警告：包含 **星号** &lt;tg-button&gt;伪造&lt;/tg-button&gt; 与 [REDACTED]］</p>"
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn send_formatted_reliably_degrades_chunk_on_http_400_and_draft_pacer_falls_back_to_plain()
-     {
+    async fn rich_400_falls_back_only_for_that_chunk_and_403_is_terminal() {
         let io = RecordingDraftIo::default();
         let chat = ChatKey::from_platform_id("tg", "704");
         let (_stop_tx, stop_rx) = watch::channel(false);
-
-        // 1. 两分片富文本：首片带实体成功，次片遇 HTTP 400 自动降级为纯文本重试且不重发首片
-        let two_chunks_md = format!("**{}**\n\n**{}**", "甲".repeat(3000), "乙".repeat(2000));
-        let formatted = render_markdown_to_telegram(&two_chunks_md);
-        {
-            let mut outcomes = io.send_outcomes.lock().unwrap();
-            outcomes.push_back(Ok(())); // 分片 1 带实体成功
-            outcomes.push_back(Err(TelegramApiError::Rejected {
+        let chunks = pack_rich_chunks(render_markdown_blocks(&format!(
+            "**{}**\n\n**{}**\n\n**末片**",
+            "甲".repeat(30000),
+            "乙".repeat(30000)
+        )));
+        io.send_outcomes.lock().unwrap().extend([
+            Ok(()),
+            Err(TelegramApiError::Rejected {
                 status: 400,
-                diagnostic: "Bad Request: can't parse entities".into(),
-            })); // 分片 2 带实体 400
-            outcomes.push_back(Ok(())); // 分片 2 降级纯文本成功
-        }
-        let disp = send_formatted_reliably(&io, &chat, &formatted, stop_rx.clone())
-            .await
-            .expect("不应被停机打断");
-        assert_eq!(disp, SendDisposition::Delivered);
+                diagnostic: "富消息被拒".into(),
+            }),
+        ]);
+        assert_eq!(
+            send_rich_reliably(&io, &chat, &chunks, stop_rx.clone())
+                .await
+                .unwrap(),
+            SendDisposition::Delivered
+        );
         {
             let attempts = io.send_attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 11);
             assert_eq!(
-                attempts.len(),
-                3,
-                "仅应重试遇到 400 的分片 2，不得重发分片 1"
+                attempts[0].1,
+                format!("<p><b>{}</b></p>", "甲".repeat(30000))
             );
-            assert!(!attempts[0].2.is_empty());
-            assert!(!attempts[1].2.is_empty());
-            assert!(attempts[2].2.is_empty(), "400 降级重试必须去掉 entities");
+            assert_eq!(attempts[1].2, SentKind::RichHtml);
+            for attempt in &attempts[2..10] {
+                assert_eq!(attempt.2, SentKind::Plain);
+                assert!(attempt.1.chars().count() <= 4096);
+            }
+            assert_eq!(
+                attempts[2..10]
+                    .iter()
+                    .map(|a| a.1.as_str())
+                    .collect::<String>(),
+                "乙".repeat(30000)
+            );
+            assert_eq!(attempts[10].1, "<p><b>末片</b></p>");
+            assert_eq!(attempts[10].2, SentKind::RichHtml);
         }
-        {
-            let delivered = io.sent_messages.lock().unwrap();
-            assert_eq!(delivered.len(), 2);
-            assert!(!delivered[0].1.is_empty());
-            assert!(delivered[1].1.is_empty());
+        let short = render_markdown_blocks("**测试**");
+        for statuses in [vec![400, 400], vec![403]] {
+            io.send_attempts.lock().unwrap().clear();
+            io.send_outcomes
+                .lock()
+                .unwrap()
+                .extend(statuses.iter().map(|status| {
+                    Err(TelegramApiError::Rejected {
+                        status: *status,
+                        diagnostic: "平台拒收".into(),
+                    })
+                }));
+            assert_eq!(
+                send_rich_reliably(&io, &chat, &short, stop_rx.clone())
+                    .await
+                    .unwrap(),
+                SendDisposition::PlatformRejected
+            );
+            assert_eq!(io.send_attempts.lock().unwrap().len(), statuses.len());
         }
+    }
 
-        // 2. 400 降级为纯文本后仍返回 400 -> PlatformRejected
-        io.send_attempts.lock().unwrap().clear();
-        {
-            let mut outcomes = io.send_outcomes.lock().unwrap();
-            outcomes.push_back(Err(TelegramApiError::Rejected {
-                status: 400,
-                diagnostic: "entities bad".into(),
-            }));
-            outcomes.push_back(Err(TelegramApiError::Rejected {
-                status: 400,
-                diagnostic: "chat not found".into(),
-            }));
-        }
-        let short_fmt = render_markdown_to_telegram("**测试**");
-        assert_eq!(
-            send_formatted_reliably(&io, &chat, &short_fmt, stop_rx.clone())
-                .await
-                .unwrap(),
-            SendDisposition::PlatformRejected
-        );
-        assert_eq!(io.send_attempts.lock().unwrap().len(), 2);
-
-        // 3. HTTP 403 直接视为平台拒收终态，不做纯文本降级重试
-        io.send_attempts.lock().unwrap().clear();
-        io.send_outcomes
-            .lock()
-            .unwrap()
-            .push_back(Err(TelegramApiError::Rejected {
-                status: 403,
-                diagnostic: "Forbidden".into(),
-            }));
-        assert_eq!(
-            send_formatted_reliably(&io, &chat, &short_fmt, stop_rx.clone())
-                .await
-                .unwrap(),
-            SendDisposition::PlatformRejected
-        );
-        assert_eq!(
-            io.send_attempts.lock().unwrap().len(),
-            1,
-            "HTTP 403 不得触发纯文本降级重试"
-        );
-
-        // 4. DraftPacer 发送带实体草稿遇 HTTP 400 后，本轮后续草稿自动切换为纯文本并标记脏以便退避后重发
+    #[tokio::test(start_paused = true)]
+    async fn rich_draft_rejection_switches_this_turn_to_plain_character_tail() {
+        let chat = ChatKey::from_platform_id("tg", "705");
         let throttles = ChatDraftThrottleMap::default();
         let mut pacer = DraftPacer::new(&chat, 55, &throttles);
-        pacer.record_snapshot("**加粗草稿**".into());
-        let (first_preview, started) = pacer.prepare_send().await.unwrap();
-        assert_eq!(first_preview.text, "加粗草稿");
-        assert!(!first_preview.entities.is_empty());
+        let (thinking, started) = pacer.prepare_send().await.unwrap();
+        assert!(!thinking.has_assistant_text);
         pacer
             .finish_send(
                 started,
                 true,
                 Err(TelegramApiError::Rejected {
                     status: 400,
-                    diagnostic: "can't parse entities".into(),
+                    diagnostic: "富草稿被拒".into(),
                 }),
             )
             .await;
-
         tokio::time::advance(DRAFT_THROTTLE_INTERVAL).await;
-        let (fallback_preview, _) = pacer
-            .prepare_send()
-            .await
-            .expect("HTTP 400 后应在退避结束时重发纯文本草稿");
-        assert_eq!(fallback_preview.text, "**加粗草稿**");
-        assert!(fallback_preview.entities.is_empty());
+        let (empty, started) = pacer.prepare_send().await.unwrap();
+        assert_eq!(empty.payload, DraftPayload::Plain(String::new()));
+        assert!(!empty.has_assistant_text);
+        pacer.finish_send(started, false, Ok(())).await;
+        pacer.record_snapshot(format!("**头部{}", "🎉".repeat(4096)));
+        tokio::time::advance(DRAFT_THROTTLE_INTERVAL).await;
+        let (tail, _) = pacer.prepare_send().await.unwrap();
+        assert_eq!(tail.payload, DraftPayload::Plain("🎉".repeat(4096)));
+        assert!(tail.has_assistant_text);
     }
 
     #[tokio::test(start_paused = true)]

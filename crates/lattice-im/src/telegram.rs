@@ -503,32 +503,6 @@ pub(crate) enum TelegramChatAction {
     Typing,
 }
 
-/// Telegram `MessageEntity.type` 枚举（仅涵盖本网关 Markdown 投影产出的受支持子集）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TelegramEntityKind {
-    Bold,
-    Italic,
-    Strikethrough,
-    Code,
-    Pre,
-    TextLink,
-    Blockquote,
-}
-
-/// Telegram Bot API `MessageEntity`（`offset` 与 `length` 均按 UTF-16 码元计）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct TelegramMessageEntity {
-    #[serde(rename = "type")]
-    pub(crate) kind: TelegramEntityKind,
-    pub(crate) offset: usize,
-    pub(crate) length: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) language: Option<String>,
-}
-
 /// 由平台无关的 [`VISIBLE_COMMANDS`] 投影出需注册到 Telegram 私聊菜单的命令列表。
 pub(crate) fn visible_bot_commands() -> Vec<TelegramBotCommand> {
     VISIBLE_COMMANDS
@@ -561,12 +535,7 @@ pub(crate) trait TelegramIo: Send + Sync {
         false
     }
 
-    async fn send_message(
-        &self,
-        chat: &ChatKey,
-        text: &str,
-        entities: &[TelegramMessageEntity],
-    ) -> Result<(), TelegramApiError>;
+    async fn send_message(&self, chat: &ChatKey, text: &str) -> Result<(), TelegramApiError>;
 
     /// 向 Telegram Bot API 发送对话状态动作（`sendChatAction`），用于在首字到达前展示输入中反馈。
     async fn send_chat_action(
@@ -580,7 +549,16 @@ pub(crate) trait TelegramIo: Send + Sync {
         chat: &ChatKey,
         draft_id: i64,
         text: &str,
-        entities: &[TelegramMessageEntity],
+        can_stop: bool,
+    ) -> Result<(), TelegramApiError>;
+
+    async fn send_rich_message(&self, chat: &ChatKey, html: &str) -> Result<(), TelegramApiError>;
+
+    async fn send_rich_message_draft(
+        &self,
+        chat: &ChatKey,
+        draft_id: i64,
+        html: &str,
         can_stop: bool,
     ) -> Result<(), TelegramApiError>;
 

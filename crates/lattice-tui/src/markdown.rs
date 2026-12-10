@@ -5,7 +5,8 @@
 
 use std::sync::LazyLock;
 
-use pulldown_cmark::{CodeBlockKind, Event, OffsetIter, Options, Parser, Tag, TagEnd};
+use comrak::nodes::{ListType, Node, NodeCodeBlock, NodeValue, Sourcepos};
+use comrak::{Arena, Options, parse_document};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use syntect::easy::HighlightLines;
@@ -16,9 +17,15 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::view::{Role, role_style};
 use crate::wrapping::{expand_tabs_tracking, wrap};
 
-const OPTIONS: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_STRIKETHROUGH);
+fn markdown_options() -> Options<'static> {
+    let mut options = Options::default();
+    options.extension.table = true;
+    options.extension.tasklist = true;
+    options.extension.strikethrough = true;
+    options.extension.autolink = true;
+    options.extension.cjk_friendly_emphasis = true;
+    options
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceElement {
@@ -235,20 +242,71 @@ mod source_tests {
     }
 }
 
+struct LineIndex {
+    /// 每行在源串中的 `(起始字节, 不含行尾换行符的结束字节)`，按 0-based 行号索引。
+    lines: Vec<(usize, usize)>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut lines = Vec::new();
+        let mut ix = 0;
+        while ix < bytes.len() {
+            let start = ix;
+            while ix < bytes.len() && bytes[ix] != b'\n' && bytes[ix] != b'\r' {
+                ix += 1;
+            }
+            let content_end = ix;
+            if ix < bytes.len() {
+                if bytes[ix] == b'\r' {
+                    ix += 1;
+                    if ix < bytes.len() && bytes[ix] == b'\n' {
+                        ix += 1;
+                    }
+                } else {
+                    ix += 1;
+                }
+            }
+            lines.push((start, content_end));
+        }
+        Self { lines }
+    }
+
+    fn line_bounds(&self, line_1based: usize) -> Option<(usize, usize)> {
+        let idx = line_1based.checked_sub(1)?;
+        self.lines.get(idx).copied()
+    }
+
+    fn range(&self, sp: Sourcepos) -> Option<std::ops::Range<usize>> {
+        if sp.start.line == 0 || sp.end.line == 0 || sp.start.column == 0 {
+            return None;
+        }
+        let (start_line_byte, start_line_end) = self.line_bounds(sp.start.line)?;
+        let (end_line_byte, end_line_end) = self.line_bounds(sp.end.line)?;
+        let start = start_line_byte
+            .saturating_add(sp.start.column - 1)
+            .min(start_line_end);
+        let end = end_line_byte
+            .saturating_add(sp.end.column)
+            .min(end_line_end);
+        (start <= end).then_some(start..end)
+    }
+}
+
 pub(crate) fn render(source: &str, width: u16) -> Vec<RenderedLine> {
-    // Expanding before parsing matches CommonMark, which also places tab stops from the
-    // start of the source line when it determines block structure.
+    // 解析前展开制表符，与 CommonMark 按源行行首计算制表位的规则一致。
     let mut tabs = Vec::new();
     let expanded = expand_tabs_tracking(source, |range, original| tabs.push((range, original)));
+    let arena = Arena::new();
+    let options = markdown_options();
+    let root = parse_document(&arena, &expanded, &options);
+    let line_index = LineIndex::new(&expanded);
     let mut lines = Renderer {
         source: &expanded,
-        // 代码行保留独立偏移；普通行内文字在 inline_event 合并。
-        events: Parser::new_ext(&expanded, OPTIONS)
-            .into_offset_iter()
-            .peekable(),
-        task_item: false,
+        line_index: &line_index,
     }
-    .blocks(None, usize::from(width), None);
+    .blocks(root, usize::from(width), None, None);
     let original_offset = |offset: usize| {
         let preceding = tabs.partition_point(|(range, _)| range.start < offset);
         match preceding.checked_sub(1).and_then(|index| tabs.get(index)) {
@@ -276,51 +334,76 @@ pub(crate) fn render(source: &str, width: u16) -> Vec<RenderedLine> {
 
 struct Renderer<'a> {
     source: &'a str,
-    events: std::iter::Peekable<OffsetIter<'a>>,
-    /// Set when the list item being rendered starts with a task checkbox.
-    task_item: bool,
+    line_index: &'a LineIndex,
 }
 
 impl Renderer<'_> {
-    fn blocks(
-        &mut self,
-        end: Option<TagEnd>,
+    fn node_range(&self, sp: Sourcepos) -> Option<std::ops::Range<usize>> {
+        self.line_index.range(sp)
+    }
+
+    fn node_element(&self, sp: Sourcepos) -> Option<SourceElement> {
+        let range = self.node_range(sp)?;
+        source_element(self.source, range)
+    }
+
+    fn blocks<'a>(
+        &self,
+        container: Node<'a>,
         width: usize,
-        item: Option<SourceElement>,
+        tight_item: Option<SourceElement>,
+        mut pending_checkbox: Option<bool>,
     ) -> Vec<RenderedLine> {
         let mut lines = Vec::new();
-        let mut pending = Vec::new();
-        while let Some((event, range)) = self.events.next() {
-            if matches!(event, Event::End(tag) if Some(tag) == end) {
-                break;
-            }
-            match event {
-                Event::Start(Tag::Paragraph) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    let spans = self.inline(TagEnd::Paragraph, role_style(Role::Assistant));
-                    lines.extend(mapped(
-                        wrap(spans, width),
-                        source_element(self.source, range),
-                    ));
+        let mut prev_was_tight_paragraph = false;
+
+        for child in container.children() {
+            let ast = child.data();
+            match &ast.value {
+                NodeValue::Paragraph => {
+                    let is_tight = tight_item.is_some();
+                    if !is_tight && !lines.is_empty() && !prev_was_tight_paragraph {
+                        lines.extend(mapped(vec![Line::default()], None));
+                    }
+                    let mut spans = Vec::new();
+                    if let Some(checked) = pending_checkbox.take() {
+                        spans.push(Span::styled(
+                            if checked { "☑ " } else { "☐ " },
+                            role_style(Role::Assistant),
+                        ));
+                    }
+                    spans.extend(self.inlines(child, role_style(Role::Assistant)));
+                    let element = if is_tight {
+                        tight_item.clone()
+                    } else {
+                        self.node_element(ast.sourcepos)
+                    };
+                    lines.extend(mapped(wrap(spans, width), element));
+                    prev_was_tight_paragraph = is_tight;
                 }
-                Event::Start(Tag::Heading { level, .. }) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    let spans = self.inline(
-                        TagEnd::Heading(level),
+                NodeValue::Heading(_) => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
+                        width,
+                        &tight_item,
+                    );
+                    let spans = self.inlines(
+                        child,
                         role_style(Role::Assistant).add_modifier(Modifier::BOLD),
                     );
-                    lines.extend(mapped(
-                        wrap(spans, width),
-                        source_element(self.source, range),
-                    ));
+                    lines.extend(mapped(wrap(spans, width), self.node_element(ast.sourcepos)));
                 }
-                Event::Start(Tag::BlockQuote(kind)) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    let quoted = self.blocks(
-                        Some(TagEnd::BlockQuote(kind)),
-                        width.saturating_sub(2),
-                        None,
+                NodeValue::BlockQuote => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
+                        width,
+                        &tight_item,
                     );
+                    let quoted = self.blocks(child, width.saturating_sub(2), None, None);
                     for mut line in quoted {
                         if let Some(element) = &mut line.element {
                             element.indent = element.indent.saturating_add(2);
@@ -334,71 +417,66 @@ impl Renderer<'_> {
                         lines.push(line);
                     }
                 }
-                Event::Start(Tag::List(start)) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    lines.extend(self.list(start.is_some(), width));
-                }
-                Event::Start(Tag::CodeBlock(kind)) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    let fenced = matches!(kind, CodeBlockKind::Fenced(_));
-                    let language = match kind {
-                        CodeBlockKind::Fenced(info) => {
-                            info.split_whitespace().next().unwrap_or("").to_owned()
-                        }
-                        CodeBlockKind::Indented => String::new(),
-                    };
-                    // End(CodeBlock) also occurs at EOF or a container boundary. Only an
-                    // explicit closing fence extends the block past its opening/body text.
-                    let mut text_end = self
-                        .source
-                        .get(range.clone())
-                        .unwrap_or("")
-                        .find('\n')
-                        .map_or(range.end, |offset| {
-                            range.start.saturating_add(offset).saturating_add(1)
-                        });
-                    let mut text = String::new();
-                    let mut elements = Vec::new();
-                    for (event, range) in self.events.by_ref() {
-                        match event {
-                            Event::Text(part) => {
-                                let mut start = range.start;
-                                for line in self
-                                    .source
-                                    .get(range.clone())
-                                    .unwrap_or("")
-                                    .split_inclusive('\n')
-                                {
-                                    let end = start.saturating_add(line.len());
-                                    elements.push(source_element(self.source, start..end));
-                                    start = end;
-                                }
-                                text.push_str(&part);
-                                text_end = range.end;
-                            }
-                            Event::End(TagEnd::CodeBlock) => break,
-                            _ => {}
-                        }
-                    }
-                    lines.extend(code_block(
-                        &language,
-                        &text,
+                NodeValue::List(list) => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
                         width,
-                        !fenced || range.end > text_end,
+                        &tight_item,
+                    );
+                    lines.extend(self.list(
+                        child,
+                        matches!(list.list_type, ListType::Ordered),
+                        list.start,
+                        list.tight,
+                        width,
+                    ));
+                }
+                NodeValue::CodeBlock(cb) => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
+                        width,
+                        &tight_item,
+                    );
+                    let language = if cb.fenced {
+                        cb.info.split_whitespace().next().unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let elements = self.code_block_line_elements(cb, ast.sourcepos);
+                    lines.extend(code_block(
+                        language,
+                        &cb.literal,
+                        width,
+                        cb.closed,
                         elements,
                     ));
                 }
-                Event::Start(Tag::Table(_)) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    lines.extend(self.table(width));
+                NodeValue::Table(_) => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
+                        width,
+                        &tight_item,
+                    );
+                    lines.extend(self.table(child, width));
                 }
-                Event::Start(Tag::HtmlBlock) => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
-                    let text = plain(&self.inline(TagEnd::HtmlBlock, role_style(Role::Assistant)));
+                NodeValue::HtmlBlock(html) => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
+                        width,
+                        &tight_item,
+                    );
                     lines.extend(mapped(
                         wrap(
                             vec![Span::styled(
-                                text.trim_end_matches('\n').to_owned(),
+                                html.literal.trim_end_matches(['\r', '\n']).to_owned(),
                                 role_style(Role::Assistant),
                             )],
                             width,
@@ -406,8 +484,14 @@ impl Renderer<'_> {
                         None,
                     ));
                 }
-                Event::Rule => {
-                    begin_block(&mut lines, &mut pending, width, item.clone());
+                NodeValue::ThematicBreak(_) => {
+                    self.prepare_non_paragraph_block(
+                        &mut lines,
+                        &mut pending_checkbox,
+                        &mut prev_was_tight_paragraph,
+                        width,
+                        &tight_item,
+                    );
                     lines.extend(mapped(
                         vec![Line::from(Span::styled(
                             "─".repeat(width.min(8)),
@@ -416,263 +500,239 @@ impl Renderer<'_> {
                         None,
                     ));
                 }
-                event => pending.extend(self.inline_event(event, role_style(Role::Assistant))),
+                _ => {}
             }
         }
-        flush(&mut lines, &mut pending, width, item);
+        self.flush_pending_checkbox(&mut lines, &mut pending_checkbox, width, &tight_item);
         lines
     }
 
-    fn inline(&mut self, end: TagEnd, style: Style) -> Vec<Span<'static>> {
+    fn prepare_non_paragraph_block(
+        &self,
+        lines: &mut Vec<RenderedLine>,
+        pending_checkbox: &mut Option<bool>,
+        prev_was_tight_paragraph: &mut bool,
+        width: usize,
+        tight_item: &Option<SourceElement>,
+    ) {
+        self.flush_pending_checkbox(lines, pending_checkbox, width, tight_item);
+        if !lines.is_empty() && !*prev_was_tight_paragraph {
+            lines.extend(mapped(vec![Line::default()], None));
+        }
+        *prev_was_tight_paragraph = false;
+    }
+
+    fn flush_pending_checkbox(
+        &self,
+        lines: &mut Vec<RenderedLine>,
+        pending_checkbox: &mut Option<bool>,
+        width: usize,
+        tight_item: &Option<SourceElement>,
+    ) {
+        if let Some(checked) = pending_checkbox.take() {
+            lines.extend(mapped(
+                wrap(
+                    vec![Span::styled(
+                        if checked { "☑ " } else { "☐ " },
+                        role_style(Role::Assistant),
+                    )],
+                    width,
+                ),
+                tight_item.clone(),
+            ));
+        }
+    }
+
+    fn code_block_line_elements(
+        &self,
+        cb: &NodeCodeBlock,
+        sp: Sourcepos,
+    ) -> Vec<Option<SourceElement>> {
+        if sp.start.line == 0 {
+            return Vec::new();
+        }
+        // 围栏代码块的正文从围栏行之后的第一行开始；缩进代码块从起始行本身开始。
+        let body_start_line = if cb.fenced {
+            sp.start.line.saturating_add(1)
+        } else {
+            sp.start.line
+        };
+        cb.literal
+            .split_terminator('\n')
+            .enumerate()
+            .map(|(index, code_line)| {
+                let (line_start, content_end) =
+                    self.line_index.line_bounds(body_start_line + index)?;
+                let line_slice = self.source.get(line_start..content_end)?;
+                if line_slice.ends_with(code_line) {
+                    let start = content_end - code_line.len();
+                    source_element(self.source, start..content_end)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn inlines<'a>(&self, container: Node<'a>, style: Style) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
-        while let Some((event, _)) = self.events.next() {
-            if event == Event::End(end) {
-                break;
-            }
-            spans.extend(self.inline_event(event, style));
+        for child in container.children() {
+            spans.extend(self.inline_node(child, style));
         }
         spans
     }
 
-    fn inline_event(&mut self, event: Event<'_>, style: Style) -> Vec<Span<'static>> {
-        match event {
-            Event::Text(text) => {
-                let mut text = text.into_string();
-                while matches!(self.events.peek(), Some((Event::Text(_), _))) {
-                    if let Some((Event::Text(next), _)) = self.events.next() {
-                        text.push_str(&next);
-                    }
-                }
-                autolinks(&text, style)
-            }
-            Event::Html(text) | Event::InlineHtml(text) => {
-                vec![Span::styled(text.into_string(), style)]
-            }
-            Event::Code(text) => vec![Span::styled(
-                format!("`{text}`"),
+    fn inline_node<'a>(&self, node: Node<'a>, style: Style) -> Vec<Span<'static>> {
+        match &node.data().value {
+            NodeValue::Text(text) => vec![Span::styled(text.to_string(), style)],
+            NodeValue::HtmlInline(text) => vec![Span::styled(text.clone(), style)],
+            NodeValue::Code(code) => vec![Span::styled(
+                format!("`{}`", code.literal),
                 Style {
                     fg: role_style(Role::Assistant).fg,
                     bg: None,
                     ..style
                 },
             )],
-            Event::SoftBreak | Event::HardBreak => vec![Span::raw("\n")],
-            Event::TaskListMarker(checked) => {
-                self.task_item = true;
-                vec![Span::styled(if checked { "☑ " } else { "☐ " }, style)]
+            NodeValue::SoftBreak | NodeValue::LineBreak => vec![Span::raw("\n")],
+            NodeValue::Emph(_) => self.inlines(node, style.add_modifier(Modifier::ITALIC)),
+            NodeValue::Strong(_) => self.inlines(node, style.add_modifier(Modifier::BOLD)),
+            NodeValue::Strikethrough(_) => {
+                self.inlines(node, style.add_modifier(Modifier::CROSSED_OUT))
             }
-            Event::Start(tag @ (Tag::Emphasis | Tag::Strong | Tag::Strikethrough)) => {
-                let modifier = match tag {
-                    Tag::Emphasis => Modifier::ITALIC,
-                    Tag::Strong => Modifier::BOLD,
-                    _ => Modifier::CROSSED_OUT,
-                };
-                self.inline(tag.to_end(), style.add_modifier(modifier))
-            }
-            Event::Start(tag @ (Tag::Link { .. } | Tag::Image { .. })) => {
-                let end = tag.to_end();
-                let destination = match tag {
-                    Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => dest_url,
-                    _ => unreachable!(),
-                };
-                let mut label = self.inline(end, style);
-                if plain(&label) == destination.as_ref() {
+            NodeValue::Link(link) | NodeValue::Image(link) => {
+                let mut label = self.inlines(node, style);
+                let label_text = plain(&label);
+                let is_self_url = label_text == link.url
+                    || (label_text.starts_with("www.")
+                        && link.url.strip_prefix("http://") == Some(label_text.as_str()))
+                    || link.url.strip_prefix("mailto:") == Some(label_text.as_str());
+                if is_self_url {
                     for span in &mut label {
                         span.style = span.style.patch(role_style(Role::DimMeta));
                     }
                 } else {
                     label.push(Span::styled(
-                        format!(" ({destination})"),
+                        format!(" ({})", link.url),
                         role_style(Role::DimMeta),
                     ));
                 }
                 label
             }
-            // These extensions are not enabled. Container boundaries are handled by blocks/table/list.
-            Event::Start(_)
-            | Event::End(_)
-            | Event::Rule
-            | Event::FootnoteReference(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_) => Vec::new(),
+            _ => self.inlines(node, style),
         }
     }
 
-    fn list(&mut self, ordered: bool, width: usize) -> Vec<RenderedLine> {
-        // A nested list must not clear the flag of the item that contains it.
-        let outer_task = std::mem::take(&mut self.task_item);
+    fn list<'a>(
+        &self,
+        list_node: Node<'a>,
+        ordered: bool,
+        start_number: usize,
+        tight: bool,
+        width: usize,
+    ) -> Vec<RenderedLine> {
         let mut lines = Vec::new();
-        while let Some((event, range)) = self.events.next() {
-            match event {
-                Event::End(TagEnd::List(_)) => break,
-                Event::Start(Tag::Item) => {
-                    // The parser exposes only the list's initial number. Offsets retain each
-                    // item's actual marker, including non-sequential source numbers.
-                    let marker = if ordered {
-                        let number: String = self
-                            .source
-                            .get(range.clone())
-                            .unwrap_or("")
-                            .chars()
-                            .take_while(char::is_ascii_digit)
-                            .collect();
-                        format!("{number}. ")
-                    } else {
-                        "• ".to_owned()
-                    };
-                    let indent = marker.width();
-                    self.task_item = false;
-                    let mut item = self.blocks(
-                        Some(TagEnd::Item),
-                        width.saturating_sub(indent),
-                        source_element(self.source, range.clone()),
-                    );
-                    // The checkbox replaces the bullet; both are two columns wide.
-                    let marker = if self.task_item && !ordered {
-                        String::new()
-                    } else {
-                        marker
-                    };
-                    if item.is_empty() {
-                        item.extend(mapped(vec![Line::default()], None));
-                    }
-                    if let Some(last) = item.last_mut()
-                        && let Some(element) = source_element(self.source, range)
-                    {
-                        last.ending_items.push(element.range);
-                    }
-                    for (index, mut line) in item.into_iter().enumerate() {
-                        if let Some(element) = &mut line.element {
-                            element.indent = element.indent.saturating_add(indent);
-                        }
-                        line.line.spans.insert(
-                            0,
-                            Span::styled(
-                                if index == 0 {
-                                    marker.clone()
-                                } else {
-                                    " ".repeat(indent)
-                                },
-                                role_style(Role::Assistant),
-                            ),
-                        );
-                        lines.push(line);
-                    }
+        let mut next_fallback_number = start_number;
+        for child in list_node.children() {
+            let ast = child.data();
+            let task_checked = match &ast.value {
+                NodeValue::Item(_) => None,
+                NodeValue::TaskItem(task) => Some(task.symbol.is_some()),
+                _ => continue,
+            };
+            let item_range = self.node_range(ast.sourcepos);
+            let item_element = item_range
+                .clone()
+                .and_then(|range| source_element(self.source, range));
+            // 列表元数据只记录起始序号；通过项的源码位置保留原文序号（含非连续编号）。
+            let marker = if ordered {
+                let number: String = item_range
+                    .as_ref()
+                    .and_then(|range| self.source.get(range.clone()))
+                    .unwrap_or("")
+                    .trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                let num = if number.is_empty() {
+                    next_fallback_number.to_string()
+                } else {
+                    number
+                };
+                next_fallback_number = next_fallback_number.saturating_add(1);
+                format!("{num}. ")
+            } else {
+                "• ".to_owned()
+            };
+            let indent = marker.width();
+            let mut item = self.blocks(
+                child,
+                width.saturating_sub(indent),
+                tight.then(|| item_element.clone()).flatten(),
+                task_checked,
+            );
+            // 无序任务项用复选框替代项目符号（两者均占两列）；有序任务项保留序号。
+            let marker = if task_checked.is_some() && !ordered {
+                String::new()
+            } else {
+                marker
+            };
+            if item.is_empty() {
+                item.extend(mapped(vec![Line::default()], None));
+            }
+            if let Some(last) = item.last_mut()
+                && let Some(element) = item_element
+            {
+                last.ending_items.push(element.range);
+            }
+            for (index, mut line) in item.into_iter().enumerate() {
+                if let Some(element) = &mut line.element {
+                    element.indent = element.indent.saturating_add(indent);
                 }
-                _ => {}
+                line.line.spans.insert(
+                    0,
+                    Span::styled(
+                        if index == 0 {
+                            marker.clone()
+                        } else {
+                            " ".repeat(indent)
+                        },
+                        role_style(Role::Assistant),
+                    ),
+                );
+                lines.push(line);
             }
         }
-        self.task_item = outer_task;
         lines
     }
 
-    fn table(&mut self, width: usize) -> Vec<RenderedLine> {
+    fn table<'a>(&self, table_node: Node<'a>, width: usize) -> Vec<RenderedLine> {
         let mut rows = Vec::new();
         let mut elements = Vec::new();
-        let mut row = Vec::new();
-        while let Some((event, range)) = self.events.next() {
-            match event {
-                Event::End(TagEnd::Table) => break,
-                Event::Start(Tag::TableHead | Tag::TableRow) => {
-                    elements.push(source_element(self.source, range).map(|mut element| {
-                        element.indent = 2;
-                        element
-                    }));
-                }
-                Event::Start(Tag::TableCell) => {
-                    row.push(self.inline(TagEnd::TableCell, role_style(Role::Assistant)))
-                }
-                Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                    rows.push(std::mem::take(&mut row))
-                }
-                _ => {}
+        for row_node in table_node.children() {
+            let row_ast = row_node.data();
+            if !matches!(row_ast.value, NodeValue::TableRow(_)) {
+                continue;
             }
+            elements.push(self.node_element(row_ast.sourcepos).map(|mut element| {
+                element.indent = 2;
+                element
+            }));
+            let mut row = Vec::new();
+            for cell_node in row_node.children() {
+                if !matches!(cell_node.data().value, NodeValue::TableCell) {
+                    continue;
+                }
+                row.push(self.inlines(cell_node, role_style(Role::Assistant)));
+            }
+            rows.push(row);
         }
         table_lines(rows, width, elements)
     }
 }
 
-/// GFM extended autolinks: bare `http://`, `https://` and `www.` URLs in text display as links.
-fn autolinks(text: &str, style: Style) -> Vec<Span<'static>> {
-    let link = style.patch(role_style(Role::DimMeta));
-    let mut spans = Vec::new();
-    let mut rest = text;
-    while let Some(url) = find_url(rest) {
-        if url.start > 0 {
-            spans.push(Span::styled(rest[..url.start].to_owned(), style));
-        }
-        spans.push(Span::styled(rest[url.clone()].to_owned(), link));
-        rest = &rest[url.end..];
-    }
-    if !rest.is_empty() {
-        spans.push(Span::styled(rest.to_owned(), style));
-    }
-    spans
-}
-
-fn find_url(text: &str) -> Option<std::ops::Range<usize>> {
-    let mut from = 0;
-    loop {
-        let (start, prefix) = ["https://", "http://", "www."]
-            .into_iter()
-            .filter_map(|prefix| Some((from + text[from..].find(prefix)?, prefix)))
-            .min()?;
-        let boundary = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| ch.is_whitespace() || "*_~(".contains(ch));
-        let end = text[start..]
-            .find(|ch: char| ch.is_whitespace() || ch == '<')
-            .map_or(text.len(), |offset| start + offset);
-        // Trailing punctuation ends the sentence, and an unmatched `)` closes surrounding text.
-        let mut url = &text[start..end];
-        loop {
-            let trimmed = url.trim_end_matches(['?', '!', '.', ',', ':', '*', '_', '~']);
-            let trimmed = match trimmed.strip_suffix(')') {
-                Some(inner) if trimmed.matches(')').count() > trimmed.matches('(').count() => inner,
-                _ => trimmed,
-            };
-            if trimmed.len() == url.len() {
-                break;
-            }
-            url = trimmed;
-        }
-        if boundary && url.len() > prefix.len() {
-            return Some(start..start + url.len());
-        }
-        // Prefixes are ASCII, so the next byte is a character boundary.
-        from = start + 1;
-    }
-}
-
 fn plain(spans: &[Span<'_>]) -> String {
     spans.iter().map(|span| span.content.as_ref()).collect()
-}
-
-fn flush(
-    lines: &mut Vec<RenderedLine>,
-    spans: &mut Vec<Span<'static>>,
-    width: usize,
-    element: Option<SourceElement>,
-) {
-    if !spans.is_empty() {
-        lines.extend(mapped(wrap(std::mem::take(spans), width), element));
-    }
-}
-
-/// Separates block-level elements by one blank line. Text still pending here belongs to a
-/// tight list item, which stays attached to the nested block that follows it.
-fn begin_block(
-    lines: &mut Vec<RenderedLine>,
-    pending: &mut Vec<Span<'static>>,
-    width: usize,
-    item: Option<SourceElement>,
-) {
-    let tight = !pending.is_empty();
-    flush(lines, pending, width, item);
-    if !tight && !lines.is_empty() {
-        lines.extend(mapped(vec![Line::default()], None));
-    }
 }
 
 // The transcript is redrawn every frame; only per-block parsing state is rebuilt.
@@ -995,5 +1055,74 @@ mod tests {
             assert!(!lines.is_empty());
             assert!(lines.iter().all(|line| line.to_string().starts_with("▎ ")));
         }
+    }
+
+    #[test]
+    fn renders_cjk_friendly_emphasis_gfm_autolinks_task_lists_and_streaming_code_fences() {
+        let cjk = render(
+            "这是**“重点”**内容，**结论。**后续与*（斜体）*、~~（删除）~~，以及 foo_bar_baz",
+            80,
+        );
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(
+            cjk[0].to_string(),
+            "这是“重点”内容，结论。后续与（斜体）、（删除），以及 foo_bar_baz"
+        );
+        let styled: Vec<(&str, Modifier)> = cjk[0]
+            .spans
+            .iter()
+            .filter(|s| !s.style.add_modifier.is_empty())
+            .map(|s| (s.content.as_ref(), s.style.add_modifier))
+            .collect();
+        assert_eq!(
+            styled,
+            vec![
+                ("“重点”", Modifier::BOLD),
+                ("结论。", Modifier::BOLD),
+                ("（斜体）", Modifier::ITALIC),
+                ("（删除）", Modifier::CROSSED_OUT),
+            ]
+        );
+
+        // 扩展自动链接：裸 URL、www. 与邮箱只显示一次并着色为 DimMeta；显式链接保留 (URL)
+        let links = render(
+            "见 https://example.com/a. 以及 www.example.com/b 和 dev@example.com 与 [文档](https://example.com/doc)",
+            120,
+        );
+        assert_eq!(
+            links[0].to_string(),
+            "见 https://example.com/a. 以及 www.example.com/b 和 dev@example.com 与 文档 (https://example.com/doc)"
+        );
+        for token in [
+            "https://example.com/a",
+            "www.example.com/b",
+            "dev@example.com",
+        ] {
+            assert!(
+                links[0]
+                    .spans
+                    .iter()
+                    .any(|s| s.content == token && s.style == role_style(Role::DimMeta)),
+                "自动链接 {token} 应使用 DimMeta 样式：{:?}",
+                links[0].spans
+            );
+        }
+
+        // 任务列表与非连续有序列表：无序任务项用复选框替代项目符号，有序任务项保留原序号
+        let list = render("- [ ] 待办\n- [x] 完成\n\n5. [x] 第五项", 40);
+        let list_text: Vec<String> = list.iter().map(ToString::to_string).collect();
+        assert_eq!(list_text, vec!["☐ 待办", "☑ 完成", "", "5. ☑ 第五项"]);
+
+        // 流式未闭合代码块不画底角线 └，闭合后补上
+        let open_code: Vec<String> = render("```rust\nlet x = 1;", 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(open_code, vec!["┌ rust", "│ let x = 1;"]);
+        let closed_code: Vec<String> = render("```rust\nlet x = 1;\n```", 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(closed_code, vec!["┌ rust", "│ let x = 1;", "└"]);
     }
 }

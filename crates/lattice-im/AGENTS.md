@@ -17,7 +17,7 @@
 | `src/redact.rs` | 平台凭据脱敏 |
 | `src/telegram.rs` | Telegram 更新解析、确认游标与平台接口 `TelegramIo` |
 | `src/telegram_http.rs` | Telegram Bot API 的 HTTP 客户端 |
-| `src/markdown.rs` | Markdown 到 Telegram 实体的投影与切分 |
+| `src/markdown.rs` | Markdown 到 Telegram 富消息 HTML 的投影与切分 |
 | `src/reply.rs` | 流式草稿、`typing` 反馈与最终回复的发送 |
 | `src/gateway.rs` | 网关初始化、主循环、恢复与子任务收尾 |
 
