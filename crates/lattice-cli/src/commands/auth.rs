@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #[cfg(test)]
+use std::io::Read;
 use std::{
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Write},
     os::fd::AsRawFd,
 };
 
@@ -12,15 +13,18 @@ use lattice_local::{Availability, LocalClient, RevocationStatus, StateLayout};
 use zeroize::Zeroizing;
 
 pub(super) mod login;
-use super::secret_input::{SecretReadError, read_secret_from_stdin};
 #[cfg(test)]
-use super::secret_input::{TerminalInput, finish_secret_bytes, read_terminal_line};
+use super::secret_input::finish_secret_bytes;
+use super::secret_input::{
+    SecretReadError, TerminalInput, read_pipe_secret, read_secret_from_stdin, read_terminal_line,
+};
 
 const INVALID_UTF8_MESSAGE: &str = "API key input must be valid UTF-8";
+const VERTEX_INVALID_UTF8_MESSAGE: &str = "OAuth client input must be valid UTF-8";
 
 #[derive(Subcommand)]
 pub enum AuthAction {
-    /// 从终端或标准输入读取并保存 API key
+    /// 从终端或标准输入读取并保存 provider 凭据
     Set {
         /// provider 标识
         #[arg(value_name = "provider")]
@@ -59,7 +63,7 @@ pub async fn run(action: AuthAction, json: bool) -> anyhow::Result<std::process:
     match action {
         AuthAction::Login { provider } => {
             client.status().await?;
-            return login::run(client.auth_login(&provider).await?, json).await;
+            return login::run(&provider, client.auth_login(&provider).await?, json).await;
         }
         AuthAction::Logout { provider } => {
             client.status().await?;
@@ -71,11 +75,15 @@ pub async fn run(action: AuthAction, json: bool) -> anyhow::Result<std::process:
                 );
             } else {
                 println!("{provider} logged out");
-                show_revocation(revocation);
+                show_revocation(&provider, revocation);
             }
         }
         AuthAction::Set { provider } => {
-            let mut key = Zeroizing::new(read_key()?);
+            let mut key = if provider == "vertex" {
+                read_vertex_client()?
+            } else {
+                Zeroizing::new(read_key()?)
+            };
             client.status().await?;
             client
                 .auth_set(&provider, std::mem::take(&mut *key))
@@ -104,7 +112,7 @@ pub async fn run(action: AuthAction, json: bool) -> anyhow::Result<std::process:
                     if result.removed { "removed" } else { "missing" }
                 );
                 if let Some(revocation) = result.revocation {
-                    show_revocation(revocation);
+                    show_revocation(&provider, revocation);
                 }
             }
         }
@@ -139,15 +147,22 @@ pub async fn run(action: AuthAction, json: bool) -> anyhow::Result<std::process:
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-fn show_revocation(status: RevocationStatus) {
+fn revocation_message(provider: &str, status: RevocationStatus) -> &'static str {
     use RevocationStatus::*;
     match status {
-        Confirmed => println!("Remote revocation confirmed"),
-        Unconfirmed => println!(
+        Confirmed => "Remote revocation confirmed",
+        Unconfirmed if provider == "vertex" => {
+            "Local tokens cleared; remote revocation unconfirmed. Revoke access in Google Account settings."
+        }
+        Unconfirmed => {
             "Local tokens cleared; remote revocation unconfirmed. Disconnect LATTICE in ChatGPT settings."
-        ),
-        NotNeeded => println!("Remote revocation not needed"),
+        }
+        NotNeeded => "Remote revocation not needed",
     }
+}
+
+fn show_revocation(provider: &str, status: RevocationStatus) {
+    println!("{}", revocation_message(provider, status));
 }
 
 #[cfg(test)]
@@ -158,6 +173,90 @@ pub(super) fn finish_key(bytes: Zeroizing<Vec<u8>>) -> anyhow::Result<String> {
 fn read_key() -> anyhow::Result<String> {
     read_secret_from_stdin(Some("API key: "), INVALID_UTF8_MESSAGE)
         .map_err(SecretReadError::into_anyhow)
+}
+
+fn read_vertex_client() -> anyhow::Result<Zeroizing<String>> {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    if !stdin.is_terminal() {
+        return read_pipe_secret(&mut input, VERTEX_INVALID_UTF8_MESSAGE)
+            .map(Zeroizing::new)
+            .map_err(SecretReadError::into_anyhow);
+    }
+    let mut err = io::stderr();
+    // 秘密字段关闭终端回显，读完后立即恢复回显再读取项目与区域标识。
+    let mut terminal = TerminalInput::new(input.as_raw_fd())?;
+    let secrets = read_vertex_secret_lines(&mut input, &mut err);
+    terminal.restore()?;
+    let (client_id, client_secret) = secrets?;
+    let (project, location) = read_vertex_config_lines(&mut input, &mut err)?;
+    Ok(encode_vertex_terminal_payload(
+        &client_id,
+        &client_secret,
+        &project,
+        &location,
+    ))
+}
+
+fn read_vertex_secret_lines(
+    input: &mut impl io::Read,
+    err: &mut impl Write,
+) -> anyhow::Result<(Zeroizing<String>, Zeroizing<String>)> {
+    write!(err, "Client ID: ")?;
+    err.flush()?;
+    let client_id = Zeroizing::new(
+        read_terminal_line(input, VERTEX_INVALID_UTF8_MESSAGE)
+            .map_err(SecretReadError::into_anyhow)?,
+    );
+    writeln!(err)?;
+    write!(err, "Client secret: ")?;
+    err.flush()?;
+    let client_secret = Zeroizing::new(
+        read_terminal_line(input, VERTEX_INVALID_UTF8_MESSAGE)
+            .map_err(SecretReadError::into_anyhow)?,
+    );
+    writeln!(err)?;
+    Ok((client_id, client_secret))
+}
+
+fn read_vertex_config_lines(
+    input: &mut impl io::Read,
+    err: &mut impl Write,
+) -> anyhow::Result<(String, String)> {
+    write!(err, "Project ID: ")?;
+    err.flush()?;
+    let project = read_terminal_line(input, VERTEX_INVALID_UTF8_MESSAGE)
+        .map_err(SecretReadError::into_anyhow)?
+        .trim()
+        .to_owned();
+    write!(err, "Location [global]: ")?;
+    err.flush()?;
+    let raw_location = read_terminal_line(input, VERTEX_INVALID_UTF8_MESSAGE)
+        .map_err(SecretReadError::into_anyhow)?;
+    let trimmed = raw_location.trim();
+    let location = if trimmed.is_empty() {
+        "global".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    Ok((project, location))
+}
+
+fn encode_vertex_terminal_payload(
+    client_id: &str,
+    client_secret: &str,
+    project: &str,
+    location: &str,
+) -> Zeroizing<String> {
+    Zeroizing::new(
+        serde_json::json!({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "project": project,
+            "location": location,
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -379,5 +478,72 @@ mod tests {
             assert_eq!(restored.c_iflag, original.c_iflag);
             assert_eq!(restored.c_cc, original.c_cc);
         }
+    }
+
+    #[test]
+    fn vertex_terminal_lines_encode_client_and_project_with_global_default() {
+        let mut secret_input =
+            std::io::Cursor::new(b"cid-1.apps.googleusercontent.com\nGOCSPX-secret-1\n");
+        let mut secret_err = Vec::new();
+        let (client_id, client_secret) =
+            read_vertex_secret_lines(&mut secret_input, &mut secret_err).unwrap();
+        let secret_prompts = String::from_utf8(secret_err).unwrap();
+        assert_eq!(secret_prompts, "Client ID: \nClient secret: \n");
+        assert!(!secret_prompts.contains("GOCSPX-secret-1"));
+
+        // Location 直接回车时默认回退 global，且自动裁剪首尾空白。
+        let mut default_loc_input = std::io::Cursor::new(b"  my-gcp-proj  \n\n");
+        let mut config_err = Vec::new();
+        let (project, location) =
+            read_vertex_config_lines(&mut default_loc_input, &mut config_err).unwrap();
+        assert_eq!(
+            String::from_utf8(config_err).unwrap(),
+            "Project ID: Location [global]: "
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&encode_vertex_terminal_payload(
+            &client_id,
+            &client_secret,
+            &project,
+            &location,
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "client_id": "cid-1.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-secret-1",
+                "project": "my-gcp-proj",
+                "location": "global"
+            })
+        );
+
+        // 显式输入区域时按输入保留。
+        let mut regional_input = std::io::Cursor::new(b"my-gcp-proj\nus-central1\n");
+        let mut regional_err = Vec::new();
+        let (project, location) =
+            read_vertex_config_lines(&mut regional_input, &mut regional_err).unwrap();
+        assert_eq!(
+            (project.as_str(), location.as_str()),
+            ("my-gcp-proj", "us-central1")
+        );
+    }
+
+    #[test]
+    fn login_provider_parser_accepts_vertex_and_revocation_hint_names_the_account_page() {
+        assert_eq!(
+            crate::help::parse_login_provider("vertex").unwrap(),
+            "vertex"
+        );
+        let bad = crate::help::parse_login_provider("secret-provider-991").unwrap_err();
+        assert!(!bad.contains("secret-provider-991"));
+
+        assert!(
+            revocation_message("vertex", RevocationStatus::Unconfirmed)
+                .contains("Google Account settings")
+        );
+        assert!(
+            revocation_message("chatgpt", RevocationStatus::Unconfirmed)
+                .contains("ChatGPT settings")
+        );
     }
 }

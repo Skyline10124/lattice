@@ -199,6 +199,7 @@ pub(super) struct Admission {
     owners: Vec<Arc<Owner>>,
     cleanups: Vec<Arc<OperationRecord>>,
     store_upgrade: Option<Arc<OperationRecord>>,
+    im_ledger_upgrade: Option<Arc<OperationRecord>>,
     pub(super) diagnostics: HashMap<TurnId, LocalError>,
     unconfirmed_operations: usize,
 }
@@ -212,6 +213,7 @@ impl Default for Admission {
             owners: Vec::new(),
             cleanups: Vec::new(),
             store_upgrade: None,
+            im_ledger_upgrade: None,
             diagnostics: HashMap::new(),
             unconfirmed_operations: 0,
         }
@@ -315,6 +317,30 @@ impl Drop for UpgradeGuard {
     }
 }
 
+struct ImLedgerUpgradeGuard {
+    backend: Arc<Backend>,
+    unknown: bool,
+}
+
+impl crate::stores::UpgradeRegistration for ImLedgerUpgradeGuard {
+    fn outcome_unknown(&mut self) {
+        self.unknown = true;
+    }
+}
+
+impl Drop for ImLedgerUpgradeGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.backend.admission);
+        // 提交结果未知或升级 worker panic 时结果不明；与排空超时共用同一记录，只计一次。
+        if let Some(operation) = state.im_ledger_upgrade.take()
+            && (self.unknown || std::thread::panicking())
+        {
+            state.count_unconfirmed(&operation);
+        }
+        self.backend.changed.send_modify(|v| *v += 1);
+    }
+}
+
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().expect("backend lock poisoned")
 }
@@ -373,6 +399,13 @@ impl Backend {
             .map_err(|error| ApiError::Configuration(error.clone()).into())
     }
 
+    fn vertex_auth(&self) -> Result<lattice_llm::auth::VertexAuth> {
+        self.gateway
+            .as_ref()
+            .map(|gateway| gateway.vertex_auth())
+            .map_err(|error| ApiError::Configuration(error.clone()).into())
+    }
+
     pub(super) fn begin_stop(&self) {
         let pending_component_waiters = {
             let mut state = lock(&self.admission);
@@ -398,6 +431,7 @@ impl Backend {
         self.metadata.stop();
         if let Ok(gateway) = &self.gateway {
             gateway.chatgpt_auth().stop_logins();
+            gateway.vertex_auth().stop_logins();
         }
         self.changed.send_modify(|v| *v += 1);
     }
@@ -411,7 +445,11 @@ impl Backend {
         let StopPhase::Draining { deadline } = state.stop else {
             return DrainDecision::Running;
         };
-        if state.owners.is_empty() && state.cleanups.is_empty() && state.store_upgrade.is_none() {
+        if state.owners.is_empty()
+            && state.cleanups.is_empty()
+            && state.store_upgrade.is_none()
+            && state.im_ledger_upgrade.is_none()
+        {
             let status = self.status_locked(&state);
             state.stop = StopPhase::Finished { status };
             self.changed.send_modify(|v| *v += 1);
@@ -425,6 +463,7 @@ impl Backend {
                 .map(|owner| owner.operation.clone())
                 .chain(state.cleanups.iter().cloned())
                 .chain(state.store_upgrade.iter().cloned())
+                .chain(state.im_ledger_upgrade.iter().cloned())
                 .collect();
             for op in &active_ops {
                 state.count_unconfirmed(op);
@@ -1473,10 +1512,47 @@ impl Backend {
             .map_err(LocalError::from)
     }
 
+    async fn im_ledger_format(self: &Arc<Self>) -> Result<StoreFormatStatus> {
+        self.components.bind_backend(self);
+        self.components.query_storage("im").await
+    }
+
+    async fn upgrade_im_ledger(self: &Arc<Self>) -> Result<ImLedgerUpgradeReply> {
+        let guard = {
+            let mut state = lock(&self.admission);
+            if state.is_stopping() {
+                return Err(LocalError::new(
+                    LocalErrorKind::Stopping,
+                    "后台正在停止，拒绝升级 IM 台账",
+                ));
+            }
+            if state.im_ledger_upgrade.is_some() {
+                return Err(LocalError::new(
+                    LocalErrorKind::StoreUnavailable,
+                    "IM 台账正在升级，请稍后重试",
+                ));
+            }
+            state.im_ledger_upgrade = Some(Arc::new(OperationRecord::default()));
+            ImLedgerUpgradeGuard {
+                backend: self.clone(),
+                unknown: false,
+            }
+        };
+        self.components.bind_backend(self);
+        self.components.upgrade_storage("im", guard).await
+    }
+
     async fn dispatch(self: &Arc<Self>, request: Request) -> Result<Response> {
         match request {
             Request::StoreFormat {} => self.store_format().await.map(Response::StoreFormat),
             Request::UpgradeStore {} => self.upgrade_store().await.map(Response::UpgradeStore),
+            Request::ImLedgerFormat {} => {
+                self.im_ledger_format().await.map(Response::ImLedgerFormat)
+            }
+            Request::UpgradeImLedger {} => self
+                .upgrade_im_ledger()
+                .await
+                .map(Response::UpgradeImLedger),
             Request::Status => Ok(Response::Status(self.status())),
             Request::AuthSet { provider, key } => {
                 let auth = super::auth::store(self.home.as_deref())?;
@@ -1499,6 +1575,17 @@ impl Backend {
                         revocation: Some(super::presentation::revocation_status(result.revocation)),
                     }));
                 }
+                if provider == "vertex" {
+                    let result = self
+                        .vertex_auth()?
+                        .remove()
+                        .await
+                        .map_err(super::auth::error)?;
+                    return Ok(Response::AuthRemoved(AuthRemoval {
+                        removed: result.removed,
+                        revocation: Some(super::presentation::revocation_status(result.revocation)),
+                    }));
+                }
                 let auth = super::auth::store(self.home.as_deref())?;
                 blocking(move || {
                     let removed = auth.remove_api_key(&provider).map_err(super::auth::error)?;
@@ -1510,12 +1597,20 @@ impl Backend {
                 .await
             }
             Request::AuthLogout { provider } => {
-                super::auth::require_chatgpt(&provider)?;
-                let revocation = self
-                    .chatgpt_auth()?
-                    .logout()
-                    .await
-                    .map_err(super::auth::error)?;
+                super::auth::require_login_provider(&provider)?;
+                let revocation = match provider.as_str() {
+                    "chatgpt" => self
+                        .chatgpt_auth()?
+                        .logout()
+                        .await
+                        .map_err(super::auth::error)?,
+                    "vertex" => self
+                        .vertex_auth()?
+                        .logout()
+                        .await
+                        .map_err(super::auth::error)?,
+                    _ => unreachable!("已校验登出 provider 仅限 chatgpt 或 vertex"),
+                };
                 Ok(Response::AuthLoggedOut(AuthLoggedOut {
                     revocation: super::presentation::revocation_status(revocation),
                 }))
@@ -2057,7 +2152,11 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
     };
     let mut writer = ipc::ResponseWriter::default();
     if let Request::AuthLogin { provider } = request {
-        let auth = super::auth::require_chatgpt(&provider).and_then(|()| {
+        enum LoginBackend {
+            Chatgpt(lattice_llm::auth::ChatgptAuth),
+            Vertex(lattice_llm::auth::VertexAuth),
+        }
+        let prepared = super::auth::require_login_provider(&provider).and_then(|()| {
             if backend.status().stopping {
                 Err(LocalError::new(
                     LocalErrorKind::Stopping,
@@ -2066,11 +2165,16 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
             } else {
                 let providers_path =
                     super::auth::directory(backend.home.as_deref())?.join("providers.toml");
-                backend.chatgpt_auth().map(|auth| (auth, providers_path))
+                let auth = match provider.as_str() {
+                    "chatgpt" => LoginBackend::Chatgpt(backend.chatgpt_auth()?),
+                    "vertex" => LoginBackend::Vertex(backend.vertex_auth()?),
+                    _ => unreachable!("已校验登录 provider 仅限 chatgpt 或 vertex"),
+                };
+                Ok((auth, providers_path))
             }
         });
-        return match auth {
-            Ok((auth, providers_path)) => {
+        return match prepared {
+            Ok((LoginBackend::Chatgpt(auth), providers_path)) => {
                 let metadata = backend.metadata.clone();
                 super::auth::login::exchange(
                     stream,
@@ -2079,7 +2183,7 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
                     move || {
                         let metadata = metadata.clone();
                         Box::pin(async move {
-                            match metadata.refresh_chatgpt().await {
+                            Some(match metadata.refresh_chatgpt().await {
                                 Ok(model_count) => {
                                     super::auth::login::AuthCatalogOutcome::Refreshed {
                                         model_count,
@@ -2088,10 +2192,16 @@ async fn connection(backend: Arc<Backend>, mut stream: UnixStream) -> Result<()>
                                 Err(error) => super::auth::login::AuthCatalogOutcome::Failed {
                                     warning: error.message,
                                 },
-                            }
+                            })
                         })
                     },
                 )
+                .await
+            }
+            Ok((LoginBackend::Vertex(auth), providers_path)) => {
+                super::auth::login::exchange(stream, &providers_path, auth.start_login(), || {
+                    Box::pin(async { None })
+                })
                 .await
             }
             Err(error) => writer.write(&mut stream, &Response::Error(error)).await,
@@ -2503,14 +2613,15 @@ async fn serve_with_backend_and_service(
             tail_backend.components.shutdown().await;
 
             // 第 4 步（尾段 1）：元数据调度任务、在途元数据刷新与认证关闭共用 5 秒上限。
-            // 三项各自以同一期限包裹：到期只停止等待尚未结束的一项，已经返回的错误照常记录。
+            // 各项各自以同一期限包裹：到期只停止等待尚未结束的一项，已经返回的错误照常记录。
             let tail_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let auth = tail_backend.chatgpt_auth().ok();
+            let chatgpt_auth = tail_backend.chatgpt_auth().ok();
+            let vertex_auth = tail_backend.vertex_auth().ok();
             let metadata = tail_backend.metadata.clone();
             #[cfg(test)]
             let metadata_drain_backend = tail_backend.clone();
             drop(tail_backend);
-            let (meta_join, _, auth_res) = tokio::join!(
+            let (meta_join, _, chatgpt_auth_res, vertex_auth_res) = tokio::join!(
                 tokio::time::timeout_at(tail_deadline, metadata_task),
                 tokio::time::timeout_at(tail_deadline, async move {
                     metadata.drain().await;
@@ -2518,7 +2629,13 @@ async fn serve_with_backend_and_service(
                     tests::pause(&metadata_drain_backend.gates.metadata_drain).await;
                 }),
                 tokio::time::timeout_at(tail_deadline, async move {
-                    match auth {
+                    match chatgpt_auth {
+                        Some(auth) => auth.shutdown().await,
+                        None => Ok(()),
+                    }
+                }),
+                tokio::time::timeout_at(tail_deadline, async move {
+                    match vertex_auth {
                         Some(auth) => auth.shutdown().await,
                         None => Ok(()),
                     }
@@ -2530,10 +2647,16 @@ async fn serve_with_backend_and_service(
                     LocalError::new(LocalErrorKind::Internal, "元数据调度任务异常终止")
                 });
             }
-            if let Ok(Err(error)) = auth_res {
+            if let Ok(Err(error)) = chatgpt_auth_res {
                 tail_failure.get_or_insert_with(|| {
                     let mapped = super::auth::error(error);
                     LocalError::new(mapped.kind, "关闭 ChatGPT 认证服务时后台工作任务失败")
+                });
+            }
+            if let Ok(Err(error)) = vertex_auth_res {
+                tail_failure.get_or_insert_with(|| {
+                    let mapped = super::auth::error(error);
+                    LocalError::new(mapped.kind, "关闭 Vertex 认证服务时后台工作任务失败")
                 });
             }
             tail_failure

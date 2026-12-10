@@ -166,23 +166,15 @@ impl InstallRig {
         fs::create_dir_all(&fake_sys_dir).map_err(|e| format!("创建假 systemctl 目录失败：{e}"))?;
 
         let lattice_bin = bin_dir.join("lattice");
-        fs::copy(&src_lattice, &lattice_bin).map_err(|e| format!("复制 lattice 失败：{e}"))?;
-        fs::set_permissions(&lattice_bin, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("设置 lattice 可执行权限失败：{e}"))?;
+        support::copy_executable(&src_lattice, &lattice_bin)?;
 
         let daemon_bin = bin_dir.join("lattice-daemon");
         if copy_daemon {
-            fs::copy(&src_daemon, &daemon_bin)
-                .map_err(|e| format!("复制 lattice-daemon 失败：{e}"))?;
-            fs::set_permissions(&daemon_bin, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("设置 lattice-daemon 可执行权限失败：{e}"))?;
+            support::copy_executable(&src_daemon, &daemon_bin)?;
         }
 
         let fake_systemctl = fake_sys_dir.join("systemctl");
-        fs::write(&fake_systemctl, FAKE_SYSTEMCTL_SCRIPT)
-            .map_err(|e| format!("写入假 systemctl 失败：{e}"))?;
-        fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("设置假 systemctl 权限失败：{e}"))?;
+        support::write_executable_script(&fake_systemctl, FAKE_SYSTEMCTL_SCRIPT.as_bytes())?;
 
         // 将 PATH 仅设为假 systemctl 目录，彻底阻断落入宿主真实 systemctl 的可能。
         world.set_env("PATH", fake_sys_dir.display().to_string());
@@ -517,7 +509,7 @@ impl CompatiblePeerFixture {
 
         let handle = std::thread::spawn(move || -> Result<(), String> {
             let operations = if expect_store_format {
-                vec!["status", "store_format"]
+                vec!["status", "store_format", "im_ledger_format"]
             } else {
                 vec!["status"]
             };
@@ -582,10 +574,14 @@ impl CompatiblePeerFixture {
                 if request != serde_json::json!({"operation": operation}) {
                     return Err(format!("预期 {operation} 请求，实际：{request}"));
                 }
-                let response = if operation == "store_format" {
-                    serde_json::json!({"response":"store_format", "value":{"status":"not_initialized"}})
-                } else {
-                    serde_json::json!({
+                let response = match operation {
+                    "store_format" => {
+                        serde_json::json!({"response":"store_format", "value":{"status":"not_initialized"}})
+                    }
+                    "im_ledger_format" => {
+                        serde_json::json!({"response":"im_ledger_format", "value":{"status":"not_initialized"}})
+                    }
+                    _ => serde_json::json!({
                         "response": "status",
                         "value": {
                             "epoch": "epoch-diff-build",
@@ -597,7 +593,7 @@ impl CompatiblePeerFixture {
                             "unconfirmed_operations": 0,
                             "components": [],
                         },
-                    })
+                    }),
                 };
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "message_id": 0,
@@ -1850,12 +1846,8 @@ fn fast_daemon_install_distinguishes_exec_path_and_arg_escaping_and_rejects_inva
         fs::create_dir_all(&dollar_pct_bin_dir).map_err(|e| e.to_string())?;
         let dollar_pct_lattice = dollar_pct_bin_dir.join("lattice");
         let dollar_pct_daemon = dollar_pct_bin_dir.join("lattice-daemon");
-        fs::copy(&rig.lattice_bin, &dollar_pct_lattice).map_err(|e| e.to_string())?;
-        fs::copy(&rig.daemon_bin, &dollar_pct_daemon).map_err(|e| e.to_string())?;
-        fs::set_permissions(&dollar_pct_lattice, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        fs::set_permissions(&dollar_pct_daemon, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        support::copy_executable(&rig.lattice_bin, &dollar_pct_lattice)?;
+        support::copy_executable(&rig.daemon_bin, &dollar_pct_daemon)?;
 
         let out_unquoted = run_binary(
             &world,
@@ -1909,12 +1901,8 @@ WantedBy=default.target\n"
         fs::create_dir_all(&space_bin_dir).map_err(|e| e.to_string())?;
         let space_lattice = space_bin_dir.join("lattice");
         let space_daemon = space_bin_dir.join("lattice-daemon");
-        fs::copy(&rig.lattice_bin, &space_lattice).map_err(|e| e.to_string())?;
-        fs::copy(&rig.daemon_bin, &space_daemon).map_err(|e| e.to_string())?;
-        fs::set_permissions(&space_lattice, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        fs::set_permissions(&space_daemon, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        support::copy_executable(&rig.lattice_bin, &space_lattice)?;
+        support::copy_executable(&rig.daemon_bin, &space_daemon)?;
 
         let out_space = run_binary(
             &world,
@@ -1974,11 +1962,9 @@ WantedBy=default.target\n"
             fs::create_dir_all(&bad_bin_dir).map_err(|e| format!("{label}: {e}"))?;
             let bad_lattice = bad_bin_dir.join("lattice");
             let bad_daemon = bad_bin_dir.join("lattice-daemon");
-            fs::copy(&rig.lattice_bin, &bad_lattice).map_err(|e| format!("{label}: {e}"))?;
-            fs::copy(&rig.daemon_bin, &bad_daemon).map_err(|e| format!("{label}: {e}"))?;
-            fs::set_permissions(&bad_lattice, fs::Permissions::from_mode(0o755))
+            support::copy_executable(&rig.lattice_bin, &bad_lattice)
                 .map_err(|e| format!("{label}: {e}"))?;
-            fs::set_permissions(&bad_daemon, fs::Permissions::from_mode(0o755))
+            support::copy_executable(&rig.daemon_bin, &bad_daemon)
                 .map_err(|e| format!("{label}: {e}"))?;
 
             let isolated_cfg = world.root().join(format!("reject-exec-cfg-{idx}"));
@@ -2360,153 +2346,486 @@ fn fast_daemon_store_preflight_current() {
     check_daemon_store_preflight(StoreKind::Current);
 }
 
+fn check_daemon_store_upgrade_fixture(from_version: u32) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../lattice-session/tests/fixtures/store-format/v{from_version}.redb"
+    ));
+
+    for action in ["restart", "install"] {
+        let spec =
+            ScenarioSpec::direct_local(format!("daemon-store-upgrade-v{from_version}-{action}"));
+        let world = ScenarioWorld::new(&spec.name).expect("创建场景世界失败");
+        let budget = world.budget(&spec);
+        let mut evidence =
+            ScenarioEvidence::new(&world, &spec.name, [FAKE_API_KEY.to_owned()]).unwrap();
+        let result = (|| -> Result<(), String> {
+            let rig = InstallRig::setup(&world, &format!("store-upgrade-v{from_version}"), true)?;
+            let (_, daemon_version) = read_build_versions(&rig, &world, &budget, &mut evidence)?;
+            let supported = daemon_version.store_format.expect("后台已声明会话库格式");
+            if supported < 13 {
+                return Err(format!("预期后台支持格式版本 >= 13，实际为 {supported}"));
+            }
+            let store_dir = world.session_store_dir();
+            let store_path = store_dir.join("lattice.redb");
+            let backup_path = store_dir.join(format!("lattice.redb.v{from_version}.bak"));
+            let old_backup_v10 = store_dir.join("lattice.redb.v10.bak");
+            fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
+            fs::set_permissions(store_dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+            fs::copy(&fixture, &store_path).map_err(|e| e.to_string())?;
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            fs::write(&old_backup_v10, b"older-v10-backup").map_err(|e| e.to_string())?;
+            fs::set_permissions(&old_backup_v10, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            let before_db = support::snapshot_redb_meta(&store_path)?;
+            let version_row = |version: u32| {
+                let mut value = version.to_be_bytes().to_vec();
+                value.extend_from_slice(version.to_string().as_bytes());
+                ("store_format_version".to_owned(), value)
+            };
+            if !before_db.1.contains(&version_row(from_version)) {
+                return Err(format!("升级前夹具必须为 v{from_version}"));
+            }
+
+            world
+                .start_daemon()
+                .map_err(|e| format!("启动场景后台失败：{e}"))?;
+
+            // 1. 升级前直接查会话应报 unsupported_version 并提示执行 `lattice daemon restart`。
+            let pre_list = rig.run_lattice(
+                &world,
+                &["session", "list"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command("升级前查询会话列表", &pre_list);
+            assert_exit_code(&pre_list, 1).map_err(|e| e.to_string())?;
+            assert_stderr_contains(&pre_list, "unsupported_version").map_err(|e| e.to_string())?;
+            assert_stderr_has_line(
+                &pre_list,
+                "提示：会话库格式过旧，请执行 `lattice daemon restart`",
+            )?;
+
+            // 2. 非终端不带 `--upgrade-store` 时拒绝自动转换，不动库与旧副本。
+            rig.clear_systemctl_log();
+            let without_flag = rig.run_lattice(
+                &world,
+                &["daemon", action],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command(
+                format!("非终端不带 --upgrade-store 执行 {action}"),
+                &without_flag,
+            );
+            assert_exit_code(&without_flag, 1).map_err(|e| e.to_string())?;
+            let base_stdout = if action == "restart" {
+                "已重启服务 lattice.service\n".to_owned()
+            } else {
+                format!(
+                    "已写入 unit 文件：{}\n已启用并启动服务 lattice.service\n",
+                    rig.unit_path().display()
+                )
+            };
+            assert_full_output(&without_flag.stdout, &base_stdout, "stdout")?;
+            let expected_no_flag_stderr = format!(
+                "会话库需要从版本 {from_version} 升级到版本 {supported}\n\
+                 升级前的副本将保存到：{}\n\
+                 升级成功后将删除以下旧副本：\n  {}\n\
+                 命令不在终端中运行，会话库未升级，升级前无法使用会话\n\
+                 若要升级，请加上 `--upgrade-store` 重新执行命令\n",
+                backup_path.display(),
+                old_backup_v10.display(),
+            );
+            assert_full_output(&without_flag.stderr, &expected_no_flag_stderr, "stderr")?;
+            if support::snapshot_redb_meta(&store_path)? != before_db {
+                return Err("未确认升级时不得改动会话库".into());
+            }
+            if !old_backup_v10.is_file() || backup_path.exists() {
+                return Err("未确认升级时不得写新副本或删旧副本".into());
+            }
+
+            // 3. 目录中已有同名副本文件时拒绝升级，不覆盖已有文件。
+            fs::write(&backup_path, b"pre-existing-collision").map_err(|e| e.to_string())?;
+            rig.clear_systemctl_log();
+            let collision = rig.run_lattice(
+                &world,
+                &["daemon", action, "--upgrade-store"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command(
+                format!("同名副本存在时执行 {action} --upgrade-store"),
+                &collision,
+            );
+            assert_exit_code(&collision, 1).map_err(|e| e.to_string())?;
+            assert_full_output(&collision.stdout, &base_stdout, "stdout")?;
+            let expected_collision_stderr = format!(
+                "错误：已存在同名文件，无法保存升级前的副本\n\
+                 会话库未升级，升级前无法使用会话\n\
+                 若要升级，请将 {} 移到其他目录，然后加上 `--upgrade-store` 重新执行命令\n",
+                backup_path.display(),
+            );
+            assert_full_output(&collision.stderr, &expected_collision_stderr, "stderr")?;
+            if fs::read(&backup_path).map_err(|e| e.to_string())? != b"pre-existing-collision" {
+                return Err("同名副本文件不得被覆盖".into());
+            }
+            fs::remove_file(&backup_path).map_err(|e| e.to_string())?;
+
+            // 4. 移走同名文件后执行 `--upgrade-store`：完成真实升级、留存原版本副本并清理 v10 旧副本。
+            // 注：步骤 1 的 `session list` 会触发 `SessionStore::open` 打开再关闭 redb，可能刷新
+            // redb 内部头字节，因此逐字节核对以升级执行前磁盘上的库文件为准，同时核对副本元数据快照。
+            let bytes_before_upgrade = fs::read(&store_path).map_err(|e| e.to_string())?;
+            rig.clear_systemctl_log();
+            let upgraded = rig.run_lattice(
+                &world,
+                &["daemon", action, "--upgrade-store"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command(format!("执行 {action} --upgrade-store 完成升级"), &upgraded);
+            assert_exit_code(&upgraded, 0).map_err(|e| e.to_string())?;
+            let expected_upgraded_stdout = format!(
+                "{base_stdout}\
+                 会话库已从版本 {from_version} 升级到版本 {supported}\n\
+                 升级前的副本已保存到：{}\n\
+                 已删除以下旧副本：\n  {}\n",
+                backup_path.display(),
+                old_backup_v10.display(),
+            );
+            assert_full_output(&upgraded.stdout, &expected_upgraded_stdout, "stdout")?;
+            assert_full_output(&upgraded.stderr, "", "stderr")?;
+            if fs::read(&backup_path).map_err(|e| e.to_string())? != bytes_before_upgrade {
+                return Err(format!(
+                    "保存的 v{from_version} 副本内容必须与升级前库文件逐字节一致"
+                ));
+            }
+            if support::snapshot_redb_meta(&backup_path)? != before_db {
+                return Err(format!(
+                    "保存的 v{from_version} 副本表结构与元信息必须与升级前夹具一致"
+                ));
+            }
+            if old_backup_v10.exists() {
+                return Err("升级成功后必须自动删除更早版本的旧副本".into());
+            }
+
+            // 5. 升级后再次执行命令应幂等成功，且真实会话、树节点、轮次与图片记录完整保留。
+            let idempotent = rig.run_lattice(
+                &world,
+                &["daemon", action, "--upgrade-store"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command(
+                format!("升级后重复执行 {action} --upgrade-store"),
+                &idempotent,
+            );
+            assert_exit_code(&idempotent, 0).map_err(|e| e.to_string())?;
+            assert_full_output(&idempotent.stdout, &base_stdout, "stdout")?;
+            assert_full_output(&idempotent.stderr, "", "stderr")?;
+
+            let list = rig.run_lattice(
+                &world,
+                &["--json", "session", "list"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command("升级后查询会话列表", &list);
+            assert_exit_code(&list, 0).map_err(|e| e.to_string())?;
+            let rows: serde_json::Value =
+                serde_json::from_slice(&list.stdout).map_err(|e| e.to_string())?;
+            let mut ids: Vec<_> = rows
+                .as_array()
+                .ok_or("session list 必须返回 JSON 数组")?
+                .iter()
+                .filter_map(|row| row["session_id"].as_str().map(str::to_owned))
+                .collect();
+            ids.sort();
+            if ids
+                != vec![
+                    "00000000000000000000000000000001".to_owned(),
+                    "00000000000000000000000000000002".to_owned(),
+                ]
+            {
+                return Err(format!("升级后保留的会话列表不符：{ids:?}"));
+            }
+
+            let log = rig.run_lattice(
+                &world,
+                &[
+                    "--json",
+                    "session",
+                    "log",
+                    "00000000000000000000000000000001",
+                ],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command("升级后查询含图会话日志", &log);
+            assert_exit_code(&log, 0).map_err(|e| e.to_string())?;
+            let log_json: serde_json::Value =
+                serde_json::from_slice(&log.stdout).map_err(|e| e.to_string())?;
+            let node_count = log_json["nodes"]
+                .as_array()
+                .ok_or("session log 缺少 nodes 数组")?
+                .len();
+            if node_count != 7 {
+                return Err(format!("预期保留 7 个会话树节点，实际 {node_count}"));
+            }
+
+            let inspect = rig.run_lattice(
+                &world,
+                &["session", "inspect", "00000000000000000000000000000001"],
+                budget.cap_timeout(spec.step_timeout()),
+            )?;
+            evidence.record_command("升级后检查含图会话上下文", &inspect);
+            assert_exit_code(&inspect, 0).map_err(|e| e.to_string())?;
+            let inspect_text = std::str::from_utf8(&inspect.stdout).map_err(|e| e.to_string())?;
+            for expected in [
+                "有效图片：2 张（31 字节）",
+                "png:17:0d681c52c258a79c544d8e6b3f5ab68668c233cf2cc4bcddc993938069423332",
+                "jpeg:14:8bf0daf315b1b72b5a117b82d328485cd4c1ae7ccfec3c61613a88f0f51b03f7",
+            ] {
+                if !inspect_text.contains(expected) {
+                    return Err(format!(
+                        "升级后含图会话上下文缺少预期图片记录 {expected}：{inspect_text}"
+                    ));
+                }
+            }
+
+            for tid in [
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+            ] {
+                let detail = rig.run_lattice(
+                    &world,
+                    &["--json", "session", "turn", tid],
+                    budget.cap_timeout(spec.step_timeout()),
+                )?;
+                evidence.record_command(format!("查询历史轮次 {tid}"), &detail);
+                assert_exit_code(&detail, 0).map_err(|e| e.to_string())?;
+                let turn: serde_json::Value =
+                    serde_json::from_slice(&detail.stdout).map_err(|e| e.to_string())?;
+                if turn["summary"]["outcome"] != "completed" || !turn["summary"]["notice"].is_null()
+                {
+                    return Err(format!("旧轮次应保持完成且无 notice：{turn}"));
+                }
+                let attempts = turn["steps"]
+                    .as_array()
+                    .ok_or("历史轮次必须有步骤数组")?
+                    .iter()
+                    .flat_map(|step| step["attempts"].as_array().into_iter().flatten())
+                    .collect::<Vec<_>>();
+                if attempts.is_empty() {
+                    return Err("历史轮次必须有已完成尝试".into());
+                }
+                for attempt in attempts {
+                    for end in [&attempt["end"], &attempt["progress"]["end"]] {
+                        if end["end"] != "completed" {
+                            return Err(format!("历史完成尝试结局不符：{attempt}"));
+                        }
+                        if from_version == 11 {
+                            if end.get("finish_reason") != Some(&serde_json::Value::Null) {
+                                return Err(format!(
+                                    "v11 历史完成尝试应显式保留 finish_reason: null：{attempt}"
+                                ));
+                            }
+                        } else if !end
+                            .get("finish_reason")
+                            .is_some_and(serde_json::Value::is_object)
+                        {
+                            return Err(format!(
+                                "v12 历史完成尝试应保留 finish_reason 对象：{attempt}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 重启后台再验证快照含 blob_meta 表且版本头为 supported。
+            world
+                .restart_daemon()
+                .map_err(|e| format!("升级后重启后台失败：{e}"))?;
+            let after_db = support::snapshot_redb_meta(&store_path)?;
+            if !after_db.0.iter().any(|t| t == "blob_meta") {
+                return Err(format!("升级后会话库缺少 blob_meta 表：{:?}", after_db.0));
+            }
+            if !after_db.1.contains(&version_row(supported)) {
+                return Err(format!(
+                    "升级后元信息版本未更新为 {supported}：{:?}",
+                    after_db.1
+                ));
+            }
+
+            world
+                .stop_daemon()
+                .map_err(|e| format!("停止场景后台失败：{e:?}"))?;
+            Ok(())
+        })();
+        evidence.finish_report(result.err()).unwrap();
+    }
+}
+
 #[test]
 fn fast_daemon_store_upgrade_from_v11_fixture() {
-    let spec = ScenarioSpec::direct_local("daemon-store-upgrade-v11");
-    let world = ScenarioWorld::new(&spec.name).unwrap();
+    check_daemon_store_upgrade_fixture(11);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v12_fixture() {
+    check_daemon_store_upgrade_fixture(12);
+}
+
+#[test]
+fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
+    let spec = ScenarioSpec::direct_local("fast-daemon-restart-im-ledger-upgrade");
+    let world = ScenarioWorld::new(&spec.name).expect("创建场景世界");
     let budget = world.budget(&spec);
-    let mut evidence =
-        ScenarioEvidence::new(&world, &spec.name, [FAKE_API_KEY.to_owned()]).unwrap();
-    let result = (|| -> Result<(), String> {
-        let rig = InstallRig::setup(&world, "store-upgrade-v11", true)?;
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../lattice-session/tests/fixtures/store-format/v11.redb");
-        let bytes = fs::read(fixture).map_err(|e| e.to_string())?;
-        let directory = world.session_store_dir();
-        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+    let mut evidence = ScenarioEvidence::new(&world, &spec.name, std::iter::empty::<String>())
+        .expect("创建场景证据");
+
+    world.set_env("SSL_CERT_FILE", "/nonexistent-cert");
+    world.set_env("SSL_CERT_DIR", "/nonexistent-dir");
+
+    let result: Result<(), String> = (|| {
+        let rig = InstallRig::setup(&world, "restart-im-ledger", true)?;
+        world
+            .start_daemon()
+            .map_err(|e| format!("启动场景后台失败：{e}"))?;
+
+        // 配置 IM 平台与凭据
+        let im_cfg_dir = world.home().join(".lattice/im");
+        fs::create_dir_all(&im_cfg_dir).map_err(|e| format!("创建 IM 配置目录失败：{e}"))?;
+        fs::set_permissions(
+            world.home().join(".lattice"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::set_permissions(&im_cfg_dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
-        let store = directory.join("lattice.redb");
-        let backup = directory.join("lattice.redb.v11.bak");
-        let old_backup = directory.join("lattice.redb.v10.bak");
-        for path in [&store, &old_backup] {
-            fs::write(path, &bytes).map_err(|e| e.to_string())?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
-        }
-        let before = support::snapshot_redb_meta(&store)?;
-        let version_row = |version: u32| {
-            let mut value = version.to_be_bytes().to_vec();
-            value.extend_from_slice(version.to_string().as_bytes());
-            ("store_format_version".to_owned(), value)
+        let escaped_ws = world
+            .project_dir()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+        let cfg = format!(
+            "[telegram]\nallowed_senders = [42]\nworkspace = \"{escaped_ws}\"\nagent = \"assistant\"\n"
+        );
+        let cfg_path = im_cfg_dir.join("config.toml");
+        fs::write(&cfg_path, cfg).map_err(|e| e.to_string())?;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+
+        let driver = LatticeDriver::from_env().map_err(|e| e.to_string())?;
+        let set_tok = driver
+            .run_with_stdin(
+                &world,
+                &LatticeCommand {
+                    args: vec!["im".into(), "auth".into(), "set".into(), "telegram".into()],
+                    timeout: Some(budget.cap_timeout(spec.step_timeout())),
+                },
+                b"123456:FAKE_RESTART_IM_TOKEN\n",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_exit_code(&set_tok, 0).map_err(|e| e.to_string())?;
+
+        // 写入 v1 IM 台账并设置 0700 / 0600 权限
+        let im_state_dir = world.session_store_dir().join("im");
+        fs::create_dir_all(&im_state_dir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&im_state_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let ledger_path = im_state_dir.join("ledger");
+        let backup_path = im_state_dir.join("ledger.v1.bak");
+        let v1_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "bindings": { "tg:42": "01960000000070008000000000000099" },
+            "inbound": {}
+        }))
+        .map_err(|e| e.to_string())?;
+        let write_v1 = || -> Result<(), String> {
+            let _ = fs::remove_file(&backup_path);
+            fs::write(&ledger_path, &v1_bytes).map_err(|e| e.to_string())?;
+            fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())
         };
-        if !before.1.contains(&version_row(11)) {
-            return Err("升级前夹具必须为 v11".into());
-        }
-        world.start_daemon().map_err(|e| e.to_string())?;
-        let refused = rig.run_lattice(
-            &world,
-            &["daemon", "restart"],
-            budget.cap_timeout(spec.step_timeout()),
-        )?;
-        evidence.record_command("非交互重启未授权升级", &refused);
-        assert_exit_code(&refused, 1).map_err(|e| e.to_string())?;
-        assert_full_output(&refused.stdout, "已重启服务 lattice.service\n", "stdout")?;
-        assert_full_output(
-            &refused.stderr,
-            &format!(
-                "会话库需要从版本 11 升级到版本 12\n升级前的副本将保存到：{}\n升级成功后将删除以下旧副本：\n  {}\n命令不在终端中运行，会话库未升级，升级前无法使用会话\n若要升级，请加上 `--upgrade-store` 重新执行命令\n",
-                backup.display(),
-                old_backup.display()
-            ),
-            "stderr",
-        )?;
-        if support::snapshot_redb_meta(&store)? != before
-            || backup.exists()
-            || !old_backup.is_file()
-        {
-            return Err("未确认时原库、旧副本应保持原样且不生成新副本".into());
-        }
-        let upgraded = rig.run_lattice(
+
+        // 1. 仅 IM 台账为 v1（无会话库）：`daemon restart --upgrade-store` 退出 0 并自动重挂 IM
+        write_v1()?;
+        rig.clear_systemctl_log();
+        let out_ok = rig.run_lattice(
             &world,
             &["daemon", "restart", "--upgrade-store"],
             budget.cap_timeout(spec.step_timeout()),
         )?;
-        evidence.record_command("显式升级 v11 到 v12", &upgraded);
-        assert_exit_code(&upgraded, 0).map_err(|e| e.to_string())?;
+        evidence.record_command(
+            "仅 IM 台账 v1 时执行 daemon restart --upgrade-store",
+            &out_ok,
+        );
+        assert_exit_code(&out_ok, 0).map_err(|e| e.to_string())?;
         assert_full_output(
-            &upgraded.stdout,
+            &out_ok.stdout,
             &format!(
-                "已重启服务 lattice.service\n会话库已从版本 11 升级到版本 12\n升级前的副本已保存到：{}\n已删除以下旧副本：\n  {}\n",
-                backup.display(),
-                old_backup.display()
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                backup_path.display()
             ),
             "stdout",
         )?;
-        assert_full_output(&upgraded.stderr, "", "stderr")?;
-        if fs::read(&backup).map_err(|e| e.to_string())? != bytes || old_backup.exists() {
-            return Err("升级必须保留逐字节相同的 v11 副本并删除 v10 副本".into());
+        assert_full_output(&out_ok.stderr, "", "stderr")?;
+        if fs::read(&backup_path).map_err(|e| e.to_string())? != v1_bytes {
+            return Err("daemon restart 应保存逐字节一致的 ledger.v1.bak".into());
         }
-        if !support::snapshot_redb_meta(&store)?
-            .1
-            .contains(&version_row(12))
-        {
-            return Err("升级后元信息必须为 v12".into());
-        }
-        let listed = rig.run_lattice(
+        let status_ok = rig.run_lattice(
             &world,
-            &["--json", "session", "list"],
+            &["daemon", "status"],
             budget.cap_timeout(spec.step_timeout()),
         )?;
-        evidence.record_command("查询升级后的历史会话", &listed);
-        assert_exit_code(&listed, 0).map_err(|e| e.to_string())?;
-        let sessions: serde_json::Value =
-            serde_json::from_slice(&listed.stdout).map_err(|e| e.to_string())?;
-        let mut ids = sessions
-            .as_array()
-            .ok_or("会话列表必须是数组")?
-            .iter()
-            .map(|session| session["session_id"].as_str().unwrap_or_default())
-            .collect::<Vec<_>>();
-        ids.sort();
-        if ids
-            != [
-                "00000000000000000000000000000001",
-                "00000000000000000000000000000002",
-            ]
-        {
-            return Err(format!("升级后应保留两个历史会话：{sessions}"));
+        assert_exit_code(&status_ok, 0).map_err(|e| e.to_string())?;
+        assert_stdout_has_line(&status_ok, "  im：已挂载")?;
+
+        // 2. 双存储独立推进：同时放置 v10 会话库（无法升级）与 v1 IM 台账 -> 会话库报错退出 1，但 IM 台账仍完成升级并挂载
+        write_v1()?;
+        let store_path = world.session_store_dir().join("lattice.redb");
+        support::write_meta_only_store(&store_path, 10)?;
+        rig.clear_systemctl_log();
+        let out_dual = rig.run_lattice(
+            &world,
+            &["daemon", "restart", "--upgrade-store"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        evidence.record_command(
+            "会话库 v10 受阻且 IM 台账 v1 可升时执行 daemon restart --upgrade-store",
+            &out_dual,
+        );
+        assert_exit_code(&out_dual, 1).map_err(|e| e.to_string())?;
+        assert_full_output(
+            &out_dual.stdout,
+            &format!(
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                backup_path.display()
+            ),
+            "stdout",
+        )?;
+        assert_full_output(
+            &out_dual.stderr,
+            &format!(
+                "错误：会话库格式过旧，无法升级\n会话库保持原样，但当前版本的 LATTICE 无法读取已有会话\n若要开始使用新的会话库，请将 {} 重命名或移到其他位置\n新名称请勿以 `.bak` 结尾，否则以后升级时可能被自动删除\n下次新建会话时，LATTICE 会自动创建新的会话库\n",
+                store_path.display()
+            ),
+            "stderr",
+        )?;
+        let upgraded_ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if upgraded_ledger["version"] != 2 {
+            return Err(format!(
+                "会话库受阻时 IM 台账仍应升级到 v2，实际：{upgraded_ledger}"
+            ));
         }
-        for tid in [
-            "00000000-0000-4000-8000-000000000001",
-            "00000000-0000-4000-8000-000000000002",
-        ] {
-            let detail = rig.run_lattice(
-                &world,
-                &["--json", "session", "turn", tid],
-                budget.cap_timeout(spec.step_timeout()),
-            )?;
-            evidence.record_command(format!("查询历史轮次 {tid}"), &detail);
-            assert_exit_code(&detail, 0).map_err(|e| e.to_string())?;
-            let turn: serde_json::Value =
-                serde_json::from_slice(&detail.stdout).map_err(|e| e.to_string())?;
-            if turn["summary"]["outcome"] != "completed" || !turn["summary"]["notice"].is_null() {
-                return Err(format!("旧轮次应保持完成且无 notice：{turn}"));
-            }
-            let attempts = turn["steps"]
-                .as_array()
-                .ok_or("历史轮次必须有步骤数组")?
-                .iter()
-                .flat_map(|step| step["attempts"].as_array().into_iter().flatten())
-                .collect::<Vec<_>>();
-            if attempts.is_empty() {
-                return Err("历史轮次必须有已完成尝试".into());
-            }
-            for attempt in attempts {
-                for end in [&attempt["end"], &attempt["progress"]["end"]] {
-                    if end["end"] != "completed"
-                        || end.get("finish_reason") != Some(&serde_json::Value::Null)
-                    {
-                        return Err(format!(
-                            "历史完成尝试应显式保留 finish_reason: null：{attempt}"
-                        ));
-                    }
-                }
-            }
-        }
+        let status_dual = rig.run_lattice(
+            &world,
+            &["daemon", "status"],
+            budget.cap_timeout(spec.step_timeout()),
+        )?;
+        assert_exit_code(&status_dual, 0).map_err(|e| e.to_string())?;
+        assert_stdout_has_line(&status_dual, "  im：已挂载")?;
+
         world
             .stop_daemon()
-            .map_err(|e| format!("停止隔离后台失败：{e:?}"))?;
+            .map_err(|e| format!("停止场景后台失败：{e:?}"))?;
         Ok(())
     })();
     evidence.finish_report(result.err()).unwrap();

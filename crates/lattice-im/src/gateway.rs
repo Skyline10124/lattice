@@ -27,23 +27,27 @@ use tokio::{
 use crate::{
     album::{AlbumCollector, BufferedAlbumItem, ClosedAlbum, LATE_ALBUM_FRAGMENT_REPLY},
     command::{
-        HELP_REPLY, ImCommand, ParsedInput, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format,
-        describe_local_error, execute_cancel_command, execute_status_command,
-        execute_usage_command, is_authorized_private_message, is_not_found_or_uninitialized,
-        parse_text_input,
+        ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY,
+        cancel_turn_and_format, describe_local_error, execute_cancel_command,
+        execute_status_command, execute_usage_command, help_reply, is_authorized_private_message,
+        is_not_found_or_uninitialized, parse_text_input,
     },
     config::TelegramGatewayConfig,
     identity::{ChatKey, InboundId, new_session_id, new_turn_id, telegram_channel},
     ledger::{InboundRecord, Ledger, LedgerError, LedgerPublicationGuard, LedgerPublicationLatch},
-    media::{IncomingMediaItem, MediaBatchOutcome, prepare_media_turn},
+    media::{
+        IncomingMediaItem, MediaBatchOutcome, download_preflighted_media, preflight_media_batch,
+    },
     redact::ImRedactor,
     reply::{
-        ActiveDrafts, ChatDraftThrottleMap, DraftLease, SendInterrupted, compose_final_reply,
-        drive_turn_drafts, send_text_reliably, wait_stop_signal,
+        ActiveDrafts, ChatDraftThrottleMap, ChatTypingThrottleMap, DraftLease, SendDisposition,
+        SendInterrupted, TypingLease, compose_final_reply, drive_turn_drafts, drive_typing_loop,
+        send_rich_reliably, send_text_reliably, sleep_or_stop, wait_stop_signal,
     },
     telegram::{
-        LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError, TelegramIo,
-        TelegramMessageContent, TelegramUpdate, TelegramUpdatePayload,
+        LONG_POLL_TIMEOUT_SECS, TELEGRAM_REDELIVERY_WINDOW, TelegramApiError,
+        TelegramBotCommandScope, TelegramIo, TelegramMessageContent, TelegramUpdate,
+        TelegramUpdatePayload, UnsupportedMediaKind, visible_bot_commands,
     },
     telegram_http::TelegramHttpClient,
 };
@@ -88,6 +92,25 @@ impl std::fmt::Debug for PreparedImGateway {
     }
 }
 
+/// 已完成本地台账初始化（不含任何网络请求）、可直接启动运行循环的 IM 网关实例。
+///
+/// 持有单代实例的 [`LedgerPublicationGuard`]：即使在启动运行循环前因后台停机被丢弃，
+/// 也会立即封闭台账发布门闩。
+pub struct InitializedImGateway {
+    config: TelegramGatewayConfig,
+    service: Service,
+    ledger: Ledger,
+    _publication_guard: LedgerPublicationGuard,
+}
+
+impl std::fmt::Debug for InitializedImGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitializedImGateway")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedImGateway {
     pub(crate) fn new(
         config: TelegramGatewayConfig,
@@ -101,6 +124,59 @@ impl PreparedImGateway {
         }
     }
 
+    /// 执行纯本地启动初始化：绑定发布门闩、打开并严格校验 `<state-root>/lattice/im/ledger`，
+    /// 并清理超过重投窗口的终态条目（不解析 DNS、不发起网络请求）。
+    pub async fn initialize(self) -> Result<InitializedImGateway, ImGatewayError> {
+        lattice_server::scoped_component_future(async move {
+            let publication_latch = LedgerPublicationLatch::new();
+            let publication_guard = LedgerPublicationGuard::new(publication_latch.clone());
+            let ledger = Ledger::open_and_prune_with_latch(
+                self.layout,
+                Utc::now(),
+                TELEGRAM_REDELIVERY_WINDOW,
+                publication_latch,
+            )
+            .await?;
+            Ok(InitializedImGateway {
+                config: self.config,
+                service: self.service,
+                ledger,
+                _publication_guard: publication_guard,
+            })
+        })
+        .await
+    }
+
+    /// 启动真实 Telegram HTTPS 轮询与消息处理循环，直至 `stop` 完成或后台进入停机阶段，
+    /// 并等待本实例派生的全部子任务（含台账写入与阻塞地址解析）完整收尾后返回。
+    pub async fn run(self, stop: impl Future<Output = ()> + Send) -> Result<(), ImGatewayError> {
+        self.initialize().await?.run(stop).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_with_io(
+        self,
+        io: Arc<dyn TelegramIo>,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<(), ImGatewayError> {
+        self.initialize().await?.run_with_io(io, stop).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_with_io_and_probe(
+        self,
+        io: Arc<dyn TelegramIo>,
+        stop: impl Future<Output = ()> + Send,
+        probe_out: tokio::sync::oneshot::Sender<GatewayDebugProbe>,
+    ) -> Result<(), ImGatewayError> {
+        self.initialize()
+            .await?
+            .run_with_io_and_probe(io, stop, probe_out)
+            .await
+    }
+}
+
+impl InitializedImGateway {
     /// 启动真实 Telegram HTTPS 轮询与消息处理循环，直至 `stop` 完成或后台进入停机阶段，
     /// 并等待本实例派生的全部子任务（含台账写入与阻塞地址解析）完整收尾后返回。
     pub async fn run(self, stop: impl Future<Output = ()> + Send) -> Result<(), ImGatewayError> {
@@ -140,18 +216,8 @@ impl PreparedImGateway {
             tokio::sync::oneshot::Sender<GatewayDebugProbe>,
         >,
     ) -> Result<(), ImGatewayError> {
-        // 0. 绑定当前实例生命周期的台账发布门闩：即使本 future 被宿主强制 abort 丢弃，也会立即封闭滞留的阻塞写入。
-        let publication_latch = LedgerPublicationLatch::new();
-        let _publication_guard = LedgerPublicationGuard::new(publication_latch.clone());
-
-        // 1. 打开台账并执行滑动窗口清理（仅删除早于 24h+5m 的 Delivered 条目）。
-        let ledger = Ledger::open_and_prune_with_latch(
-            self.layout.clone(),
-            Utc::now(),
-            TELEGRAM_REDELIVERY_WINDOW,
-            publication_latch,
-        )
-        .await?;
+        let _publication_guard = self._publication_guard;
+        let ledger = self.ledger;
 
         let redactor = ImRedactor::new([self.config.token.clone()]);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -177,6 +243,7 @@ impl PreparedImGateway {
             chat_queues: Arc::clone(&chat_queues),
             active_drafts: Arc::new(ActiveDrafts::default()),
             draft_throttles: ChatDraftThrottleMap::default(),
+            typing_throttles: ChatTypingThrottleMap::default(),
             shutdown_rx: shutdown_rx.clone(),
             spawn_tx,
             #[cfg(test)]
@@ -236,7 +303,13 @@ impl PreparedImGateway {
             }
         }
 
-        // 3. 不等待恢复任务结束，立即启动 getUpdates 长轮询主循环并纳入监督。
+        // 3. 在打开台账后并发派生 Telegram 私聊命令菜单同步任务，不阻塞恢复与长轮询。
+        let sync_rt = Arc::clone(&state);
+        join_set.spawn(lattice_server::scoped_component_future(async move {
+            sync_rt.sync_bot_commands_loop().await;
+        }));
+
+        // 4. 不等待恢复任务与命令菜单同步结束，立即启动 getUpdates 长轮询主循环并纳入监督。
         let poll_rt = Arc::clone(&state);
         let mut poll_task = tokio::spawn(lattice_server::scoped_component_future(async move {
             poll_rt.poll_updates_loop().await;
@@ -289,7 +362,7 @@ impl PreparedImGateway {
             }
         }
 
-        // 4. 等待轮询循环、全部动态子任务及收发适配器阻塞任务完整收尾。
+        // 5. 等待轮询循环、全部动态子任务及收发适配器阻塞任务完整收尾。
         if !poll_done
             && let Err(join_err) = (&mut poll_task).await
             && join_err.is_panic()
@@ -682,6 +755,7 @@ struct GatewayRuntime {
     chat_queues: Arc<ChatAdmissionQueues>,
     active_drafts: Arc<ActiveDrafts>,
     draft_throttles: ChatDraftThrottleMap,
+    typing_throttles: ChatTypingThrottleMap,
     shutdown_rx: watch::Receiver<bool>,
     spawn_tx: mpsc::UnboundedSender<BoxTask>,
     #[cfg(test)]
@@ -700,6 +774,34 @@ impl GatewayRuntime {
         let _ = self
             .spawn_tx
             .send(Box::pin(lattice_server::scoped_component_future(fut)));
+    }
+
+    fn start_typing(self: &Arc<Self>, chat: &ChatKey) -> TypingLease {
+        let (lease, cancel_rx) = TypingLease::new();
+        let rt = Arc::clone(self);
+        let chat = chat.clone();
+        self.spawn_tracked(async move {
+            drive_typing_loop(
+                &chat,
+                rt.io.as_ref(),
+                &rt.typing_throttles,
+                cancel_rx,
+                rt.shutdown_rx.clone(),
+            )
+            .await;
+        });
+        lease
+    }
+
+    async fn clear_typing_cooldown_on_delivered(
+        &self,
+        chat: &ChatKey,
+        res: Result<SendDisposition, SendInterrupted>,
+    ) -> Result<SendDisposition, SendInterrupted> {
+        if res == Ok(SendDisposition::Delivered) {
+            self.typing_throttles.clear_soft_cooldown(chat).await;
+        }
+        res
     }
 
     fn ack_update(&self, id: &InboundId) {
@@ -729,6 +831,81 @@ impl GatewayRuntime {
             in_flight_inbound: Arc::clone(&self.in_flight_inbound),
             inbound_id: Some(inbound_id),
         })
+    }
+
+    /// 启动后向 Telegram 同步私聊命令菜单（`setMyCommands`，作用域 `all_private_chats`）。
+    ///
+    /// - 成功一次即结束任务；
+    /// - 遇 `429`（完整遵守服务端 `retry_after`，缺省时走本地指数退避）或 `5xx`/网络瞬断，
+    ///   按与 `getUpdates` 一致的指数退避（初始 `200ms`，上限 `30s`）持续重试直至成功；
+    /// - 遇 `400`/`401`/`403`/`404` 等不可重试错误记录脱敏告警日志并立即结束，绝不中断网关运行；
+    /// - 收到停机信号立即中断返回。
+    async fn sync_bot_commands_loop(self: &Arc<Self>) {
+        let commands = visible_bot_commands();
+        let mut backoff = INITIAL_POLL_BACKOFF;
+        let mut stop = self.shutdown_rx.clone();
+
+        loop {
+            if self.is_stopping() {
+                return;
+            }
+            let sync_res = tokio::select! {
+                biased;
+                _ = wait_stop_signal(&mut stop) => return,
+                res = self
+                    .io
+                    .set_my_commands(&commands, TelegramBotCommandScope::AllPrivateChats) => res,
+            };
+
+            match sync_res {
+                Ok(()) => {
+                    tracing::debug!(count = commands.len(), "Telegram 私聊命令菜单同步完成");
+                    return;
+                }
+                Err(TelegramApiError::RateLimited {
+                    retry_after,
+                    diagnostic,
+                }) => {
+                    let wait = retry_after.unwrap_or(backoff);
+                    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                    let safe_diagnostic = self.redactor.sanitize_single_line(&diagnostic);
+                    tracing::warn!(
+                        wait_ms,
+                        diagnostic = %safe_diagnostic,
+                        "Telegram setMyCommands 触发限流，退避后重试"
+                    );
+                    if !sleep_or_stop(wait, &mut stop).await {
+                        return;
+                    }
+                    backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                }
+                Err(TelegramApiError::Retryable { diagnostic }) => {
+                    let wait_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
+                    let safe_diagnostic = self.redactor.sanitize_single_line(&diagnostic);
+                    tracing::warn!(
+                        wait_ms,
+                        diagnostic = %safe_diagnostic,
+                        "Telegram setMyCommands 失败，退避后重试"
+                    );
+                    if !sleep_or_stop(backoff, &mut stop).await {
+                        return;
+                    }
+                    backoff = backoff.saturating_mul(2).min(MAX_POLL_BACKOFF);
+                }
+                Err(
+                    TelegramApiError::Rejected { status, diagnostic }
+                    | TelegramApiError::UnauthorizedOrInvalid { status, diagnostic },
+                ) => {
+                    let safe_diagnostic = self.redactor.sanitize_single_line(&diagnostic);
+                    tracing::warn!(
+                        status,
+                        diagnostic = %safe_diagnostic,
+                        "Telegram setMyCommands 返回不可重试错误，停止同步命令菜单"
+                    );
+                    return;
+                }
+            }
+        }
     }
 
     async fn poll_updates_loop(self: &Arc<Self>) {
@@ -932,7 +1109,7 @@ impl GatewayRuntime {
                     (
                         Some(group_id),
                         content @ (TelegramMessageContent::Image { .. }
-                        | TelegramMessageContent::Unsupported),
+                        | TelegramMessageContent::Unsupported(_)),
                     ) => {
                         if self.ledger.inbound_record(&inbound_id).await.is_some() {
                             self.ack_update(&inbound_id);
@@ -967,7 +1144,9 @@ impl GatewayRuntime {
                                 file_size,
                                 caption,
                             } => IncomingMediaItem::image(file_id, file_size, caption),
-                            TelegramMessageContent::Unsupported => IncomingMediaItem::unsupported(),
+                            TelegramMessageContent::Unsupported(_) => {
+                                IncomingMediaItem::unsupported()
+                            }
                             TelegramMessageContent::Text(_) => {
                                 unreachable!("外层模式已限定为图片或不受支持媒体")
                             }
@@ -1000,15 +1179,21 @@ impl GatewayRuntime {
                             self.enqueue_closed_album(closed);
                         }
                         match content {
-                            TelegramMessageContent::Unsupported => {
+                            TelegramMessageContent::Unsupported(kind) => {
                                 // 不受支持的独立媒体或空消息：不写台账、不建会话，立即确认后回复提示。
+                                let reply_text = match kind {
+                                    UnsupportedMediaKind::General => UNSUPPORTED_MEDIA_REPLY,
+                                    UnsupportedMediaKind::StickerWithoutThumbnail => {
+                                        STICKER_WITHOUT_THUMBNAIL_REPLY
+                                    }
+                                };
                                 self.ack_update(&inbound_id);
                                 let rt = Arc::clone(self);
                                 self.spawn_tracked(async move {
                                     let _ = send_text_reliably(
                                         rt.io.as_ref(),
                                         &chat,
-                                        UNSUPPORTED_MEDIA_REPLY,
+                                        reply_text,
                                         rt.shutdown_rx.clone(),
                                     )
                                     .await;
@@ -1035,7 +1220,7 @@ impl GatewayRuntime {
                                         let _ = send_text_reliably(
                                             rt.io.as_ref(),
                                             &chat,
-                                            HELP_REPLY,
+                                            help_reply(),
                                             rt.shutdown_rx.clone(),
                                         )
                                         .await;
@@ -1211,32 +1396,47 @@ impl GatewayRuntime {
                         item.merged_inbound_ids,
                         item.chat,
                         vec![UserInputPart::Text { text }],
+                        None,
                     )
                     .await
                 }
                 LedgerInboundAction::SubmitMedia(ref media_items) => {
-                    match prepare_media_turn(
-                        self.io.as_ref(),
-                        media_items,
-                        self.shutdown_rx.clone(),
-                    )
-                    .await
-                    {
-                        MediaBatchOutcome::Interrupted => false,
+                    let (media_outcome, typing_lease) = match preflight_media_batch(media_items) {
+                        Err(reason) => (MediaBatchOutcome::Rejected(reason), None),
+                        Ok(batch) => {
+                            let lease = self.start_typing(&item.chat);
+                            let outcome = download_preflighted_media(
+                                self.io.as_ref(),
+                                batch,
+                                self.shutdown_rx.clone(),
+                            )
+                            .await;
+                            (outcome, Some(lease))
+                        }
+                    };
+                    match media_outcome {
+                        MediaBatchOutcome::Interrupted => {
+                            drop(typing_lease);
+                            false
+                        }
                         MediaBatchOutcome::Rejected(reason) => {
+                            drop(typing_lease);
                             let all_ids = item.all_inbound_ids();
                             self.ack_updates(&all_ids);
                             item.clear_all();
                             let chat_for_reply = item.chat;
                             let rt = Arc::clone(self);
                             self.spawn_tracked(async move {
-                                let _ = send_text_reliably(
+                                let res = send_text_reliably(
                                     rt.io.as_ref(),
                                     &chat_for_reply,
                                     &reason,
                                     rt.shutdown_rx.clone(),
                                 )
                                 .await;
+                                let _ = rt
+                                    .clear_typing_cooldown_on_delivered(&chat_for_reply, res)
+                                    .await;
                             });
                             !self.is_stopping()
                         }
@@ -1247,6 +1447,7 @@ impl GatewayRuntime {
                                 item.merged_inbound_ids,
                                 item.chat,
                                 parts,
+                                typing_lease,
                             )
                             .await
                         }
@@ -1299,13 +1500,14 @@ impl GatewayRuntime {
         // 台账重置已完成，确认提示异步投递，不阻塞同 chat 后续消息准入。
         let rt = Arc::clone(self);
         self.spawn_tracked(async move {
-            let _ = send_text_reliably(
+            let res = send_text_reliably(
                 rt.io.as_ref(),
                 &chat,
                 NEW_RESET_REPLY,
                 rt.shutdown_rx.clone(),
             )
             .await;
+            let _ = rt.clear_typing_cooldown_on_delivered(&chat, res).await;
         });
         true
     }
@@ -1317,6 +1519,7 @@ impl GatewayRuntime {
         merged_inbound_ids: Vec<InboundId>,
         chat: ChatKey,
         parts: Vec<UserInputPart>,
+        typing_lease: Option<TypingLease>,
     ) -> bool {
         let existing_binding = self.ledger.bound_session(&chat).await;
         let is_new = existing_binding.is_none();
@@ -1384,6 +1587,7 @@ impl GatewayRuntime {
 
         match submit_result {
             Ok(turn_handle) => {
+                let typing_lease = typing_lease.unwrap_or_else(|| self.start_typing(&chat));
                 if let Err(err) = self.ledger.mark_accepted(&primary_inbound_id).await {
                     tracing::error!(
                         inbound_id = %primary_inbound_id,
@@ -1400,11 +1604,13 @@ impl GatewayRuntime {
                         chat,
                         turn_handle,
                         draft_lease,
+                        typing_lease,
                     )
                     .await;
                 });
             }
             Err(err) if err.kind == LocalErrorKind::Stopping || err.recovery.is_some() => {
+                drop(typing_lease);
                 // 准入结果未确认：保持在单对话工作循环中等待按 TurnId 查询得出确定结论后再放行后续消息。
                 let mut no_startup_guard = None;
                 self.resolve_registered_until_settled(
@@ -1417,11 +1623,16 @@ impl GatewayRuntime {
                 .await;
             }
             Err(err) => {
+                drop(typing_lease);
                 // 明确拒绝：立即放行单对话队列，在后台任务中回复拒绝原因并将首条台账记为 Delivered。
                 let reply = describe_local_error(&err, &self.redactor);
                 let rt = Arc::clone(self);
                 self.spawn_tracked(async move {
-                    if send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone())
+                    let res =
+                        send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone())
+                            .await;
+                    if rt
+                        .clear_typing_cooldown_on_delivered(&chat, res)
                         .await
                         .is_ok()
                         && let Err(ledger_err) = rt
@@ -1492,6 +1703,7 @@ impl GatewayRuntime {
         chat: ChatKey,
         mut turn: InProcessTurn,
         draft_lease: DraftLease,
+        typing_lease: TypingLease,
     ) {
         drive_turn_drafts(
             &mut turn,
@@ -1499,6 +1711,7 @@ impl GatewayRuntime {
             draft_lease.draft_id(),
             self.io.as_ref(),
             &self.draft_throttles,
+            typing_lease,
             self.shutdown_rx.clone(),
         )
         .await;
@@ -1516,15 +1729,18 @@ impl GatewayRuntime {
 
         match outcome_res {
             Ok(outcome) => {
-                let final_text = compose_final_reply(&outcome, &self.redactor);
-                if send_text_reliably(
+                let final_reply = compose_final_reply(&outcome, &self.redactor);
+                let res = send_rich_reliably(
                     self.io.as_ref(),
                     &chat,
-                    &final_text,
+                    &final_reply,
                     self.shutdown_rx.clone(),
                 )
-                .await
-                .is_ok()
+                .await;
+                if self
+                    .clear_typing_cooldown_on_delivered(&chat, res)
+                    .await
+                    .is_ok()
                     && let Err(err) = self.ledger.mark_delivered(&inbound_id, Utc::now()).await
                 {
                     tracing::error!(
@@ -1681,11 +1897,11 @@ impl GatewayRuntime {
                     };
                     match outcome_res {
                         Ok(outcome) => {
-                            let final_text = compose_final_reply(&outcome, &self.redactor);
-                            return match send_text_reliably(
+                            let final_reply = compose_final_reply(&outcome, &self.redactor);
+                            return match send_rich_reliably(
                                 self.io.as_ref(),
                                 chat,
-                                &final_text,
+                                &final_reply,
                                 self.shutdown_rx.clone(),
                             )
                             .await

@@ -708,6 +708,7 @@ fn retryable(code: Option<&str>) -> bool {
                 | "service_unavailable"
                 | "aborted"
                 | "deadline_exceeded"
+                | "malformed_response"
         )
     )
 }

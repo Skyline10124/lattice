@@ -32,10 +32,15 @@ fn show_url(url: &SensitiveLoginUrl, err: &mut impl Write) -> io::Result<()> {
     writeln!(err, "Open this URL to sign in:\n{}", url.expose())
 }
 
-pub(super) async fn run(login: LocalAuthLogin, json: bool) -> anyhow::Result<ExitCode> {
+pub(super) async fn run(
+    provider: &str,
+    login: LocalAuthLogin,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
     let graphical =
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     interact(
+        provider,
         login,
         json,
         LoginInput::stdin,
@@ -103,6 +108,7 @@ async fn send_action(
 }
 
 async fn interact(
+    provider: &str,
     login: LocalAuthLogin,
     json: bool,
     input: impl FnOnce() -> io::Result<LoginInput>,
@@ -111,6 +117,7 @@ async fn interact(
     err: &mut impl Write,
 ) -> anyhow::Result<ExitCode> {
     interact_with_hooks(
+        provider,
         login,
         json,
         input,
@@ -122,7 +129,9 @@ async fn interact(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn interact_with_hooks(
+    provider: &str,
     mut login: LocalAuthLogin,
     json: bool,
     input: impl FnOnce() -> io::Result<LoginInput>,
@@ -170,7 +179,7 @@ async fn interact_with_hooks(
                         if matches!(outcome, AuthLoginOutcome::Cancelled {}) && let Some(error) = input_error.take() {
                             return Err(input_failure(error));
                         }
-                        return render(&outcome, json, out, err);
+                        return render(provider, &outcome, json, out, err);
                     }
                     None => return Err(LocalError::from(io::Error::new(io::ErrorKind::UnexpectedEof, "login connection ended")).into()),
                 },
@@ -233,12 +242,13 @@ pub(crate) fn input_failure(error: io::Error) -> anyhow::Error {
 }
 
 fn render(
+    provider: &str,
     outcome: &AuthLoginOutcome,
     json: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> anyhow::Result<ExitCode> {
-    let mut value = serde_json::json!({"type":"auth","action":"login","provider":"chatgpt"});
+    let mut value = serde_json::json!({"type":"auth","action":"login","provider":provider});
     let code = match outcome {
         AuthLoginOutcome::SignedIn { status, catalog } => {
             value["status"] = status.availability.status_str().into();
@@ -248,12 +258,14 @@ fn render(
             if let Some(expiry) = &status.expires_at {
                 value["expires_at"] = expiry.clone().into();
             }
-            value["catalog"] = serde_json::to_value(catalog)?;
-            if !json && let AuthCatalogOutcome::Failed { warning } = catalog {
-                writeln!(
-                    err,
-                    "Signed in; ChatGPT model directory refresh failed: {warning}"
-                )?;
+            if let Some(catalog) = catalog {
+                value["catalog"] = serde_json::to_value(catalog)?;
+                if !json && let AuthCatalogOutcome::Failed { warning } = catalog {
+                    writeln!(
+                        err,
+                        "Signed in; ChatGPT model directory refresh failed: {warning}"
+                    )?;
+                }
             }
             ExitCode::SUCCESS
         }
@@ -265,7 +277,7 @@ fn render(
     if json {
         writeln!(out, "{value}")?;
     } else {
-        writeln!(out, "chatgpt {}", value["status"].as_str().unwrap())?;
+        writeln!(out, "{provider} {}", value["status"].as_str().unwrap())?;
     }
     Ok(code)
 }
@@ -287,15 +299,15 @@ mod output_tests {
                 expires_at: None,
                 diagnostic: None,
             },
-            catalog: AuthCatalogOutcome::Failed {
+            catalog: Some(AuthCatalogOutcome::Failed {
                 warning: "HTTP 503".into(),
-            },
+            }),
         };
         for json in [false, true] {
             let mut out = Vec::new();
             let mut err = Vec::new();
             assert_eq!(
-                render(&outcome, json, &mut out, &mut err).unwrap(),
+                render("chatgpt", &outcome, json, &mut out, &mut err).unwrap(),
                 ExitCode::SUCCESS
             );
             if json {
@@ -321,6 +333,7 @@ mod output_tests {
         let mut out = Vec::new();
         assert_eq!(
             render(
+                "chatgpt",
                 &AuthLoginOutcome::Cancelled {},
                 true,
                 &mut out,
@@ -336,6 +349,7 @@ mod output_tests {
         );
         out.clear();
         render(
+            "chatgpt",
             &AuthLoginOutcome::SignedIn {
                 status: lattice_local::ProviderAuthStatus {
                     provider: "chatgpt".into(),
@@ -344,7 +358,7 @@ mod output_tests {
                     expires_at: None,
                     diagnostic: None,
                 },
-                catalog: AuthCatalogOutcome::Refreshed { model_count: 2 },
+                catalog: Some(AuthCatalogOutcome::Refreshed { model_count: 2 }),
             },
             true,
             &mut out,
@@ -358,5 +372,46 @@ mod output_tests {
             value["catalog"],
             serde_json::json!({"status":"refreshed","model_count":2})
         );
+    }
+
+    #[test]
+    fn signed_in_without_catalog_omits_catalog_field_and_uses_provider_name() {
+        let outcome = AuthLoginOutcome::SignedIn {
+            status: lattice_local::ProviderAuthStatus {
+                provider: "vertex".into(),
+                availability: lattice_local::Availability::Ready,
+                email: Some("dev@example.com".into()),
+                expires_at: Some("2099-01-01T00:00:00Z".into()),
+                diagnostic: None,
+            },
+            catalog: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            render("vertex", &outcome, true, &mut out, &mut err).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "auth",
+                "action": "login",
+                "provider": "vertex",
+                "status": "ready",
+                "email": "dev@example.com",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })
+        );
+        assert!(err.is_empty());
+
+        out.clear();
+        assert_eq!(
+            render("vertex", &outcome, false, &mut out, &mut err).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "vertex ready\n");
+        assert!(err.is_empty());
     }
 }

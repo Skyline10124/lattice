@@ -302,7 +302,7 @@ mod tests {
                         &mut server,
                         &LoginResponse::AuthLoginResult(AuthLoginOutcome::SignedIn {
                             status: signed_in(),
-                            catalog: AuthCatalogOutcome::Refreshed { model_count: 0 },
+                            catalog: Some(AuthCatalogOutcome::Refreshed { model_count: 0 }),
                         }),
                     )
                     .await
@@ -311,5 +311,46 @@ mod tests {
             let error = bounded(login.next()).await.err().unwrap();
             assert_eq!(error.kind, LocalErrorKind::Protocol);
         }
+    }
+
+    #[tokio::test]
+    async fn client_delivers_signed_in_without_catalog() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut login = LocalAuthLogin::from_stream(client);
+        let mut writer = ipc::ResponseWriter::default();
+        writer
+            .write(
+                &mut server,
+                &LoginResponse::AuthLoginAuthorization {
+                    authorization_url: AuthKey::new(URL.into()),
+                },
+            )
+            .await
+            .unwrap();
+        authorization(&mut login).await;
+        let expected = ProviderAuthStatus {
+            provider: "vertex".into(),
+            availability: Availability::Ready,
+            email: Some("dev@example.com".into()),
+            expires_at: Some("2099-01-01T00:00:00Z".into()),
+            diagnostic: None,
+        };
+        writer
+            .write(
+                &mut server,
+                &LoginResponse::AuthLoginResult(AuthLoginOutcome::SignedIn {
+                    status: expected.clone(),
+                    catalog: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let Some(AuthLoginEvent::Finished(AuthLoginOutcome::SignedIn { status, catalog })) =
+            bounded(login.next()).await.unwrap()
+        else {
+            panic!("无 catalog 的登录结果应正常交付");
+        };
+        assert_eq!(status, expected);
+        assert_eq!(catalog, None);
     }
 }

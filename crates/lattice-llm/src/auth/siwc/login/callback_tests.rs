@@ -112,7 +112,7 @@ async fn request(address: SocketAddr, text: &str) -> String {
 
 #[tokio::test]
 async fn listener_serves_only_callback_get_and_static_receipt_then_releases_port() {
-    let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), "ChatGPT")
         .await
         .unwrap();
     let address = listener.listener.local_addr().unwrap();
@@ -188,11 +188,11 @@ async fn listener_serves_only_callback_get_and_static_receipt_then_releases_port
 
 #[tokio::test]
 async fn cancellation_closes_partial_http_connection_and_port_conflict_is_explicit() {
-    let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), "ChatGPT")
         .await
         .unwrap();
     let address = listener.listener.local_addr().unwrap();
-    let error = Listener::bind(address).await.err().unwrap();
+    let error = Listener::bind(address, "ChatGPT").await.err().unwrap();
     assert!(error.to_string().contains(&address.port().to_string()));
     assert!(error.to_string().contains("AddrInUse"));
     let task = tokio::spawn(async move { listener.receive().await });

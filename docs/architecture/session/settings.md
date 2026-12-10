@@ -29,7 +29,7 @@ status: active
 
 ## 设置版本
 
-设置版本（`SettingsVersion`）是对完整 `SessionSettings` 规范 JSON 计算的带域前缀 SHA-256 摘要（前缀 `lattice-session-settings-v1\0` 与 8 字节大端长度后接规范 JSON 字节），编码为 64 位小写十六进制字符串：
+设置版本（`SettingsVersion`）是完整会话设置的内容摘要（带域前缀的 SHA-256，64 位小写十六进制）。客户端只比较它是否相等：
 
 - 内容相同则版本相同；把设置改回原值会恢复原来的 `SettingsVersion`。
 - Session 记录的 `created_at` 与 `updated_at` 时间戳不参与计算。
@@ -55,7 +55,7 @@ status: active
 
 ## 档位规则
 
-推理档位的解析与回退只在 `configure` 的 `resolve_settings` 中执行，共五个分支：
+推理档位的解析与回退只在 `configure` 中执行，共五个分支：
 
 | 分支 | 条件 | 结果 | 回复中的 `adjustment` |
 | --- | --- | --- | --- |
@@ -65,7 +65,7 @@ status: active
 | 4 | 目标模型非空、没有给出 `effort`，且目标模型与基准模型相同 | 严格使用基准档位：为空则保持为空，模型支持则保留；不支持则拒绝，诊断来源在给出 `agent` 时为 `(from [agent].effort in <路径>)`，未给出 `agent` 时为 `(from session settings)` | `None` |
 | 5 | 目标模型非空、没有给出 `effort`，且目标模型与基准模型不同 | 依次尝试基准档位与 agent 快照中的默认档位（`profile.default_effort`），取目标模型支持的第一个；都不支持时结果档位为空 | 结果与基准档位不同时为 `Some({ from, to })`，相同时为 `None` |
 
-模型的档位能力取自 `lattice_llm::model_supported_efforts`：读取 `providers.toml`、模型元数据与 provider `features`，不读取凭据；配置或元数据错误如实返回，不当作空候选。推理档位与协议请求参数的对应关系见[推理档位](../llm/reasoning.md#推理档位)。
+模型支持哪些档位由模型层根据 `providers.toml`、模型元数据与 provider `features` 给出，不读取凭据；配置或元数据错误如实返回，不当作没有候选。推理档位与协议请求参数的对应关系见[推理档位](../llm/reasoning.md#推理档位)。
 
 ## 校验与失败
 

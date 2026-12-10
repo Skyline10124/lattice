@@ -11,7 +11,6 @@ book/
 # 本地环境与基准配置
 .env
 .envrc
-benchmarks/**/benchmark.env
 
 # Agent 与开发工具本地配置
 .codex/

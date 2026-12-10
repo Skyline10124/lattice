@@ -5219,6 +5219,663 @@
       }
     }
   },
+  "google-vertex": {
+    "models": {
+      "gemini-2.5-flash-image": {
+        "cost": {
+          "input": 0.3,
+          "output": 2.5
+        },
+        "id": "gemini-2.5-flash-image",
+        "limit": {
+          "context": 65536,
+          "output": 32768
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Nano Banana",
+        "reasoning": false,
+        "status": "deprecated",
+        "tool_call": false
+      },
+      "gemini-2.5-flash-tts": {
+        "cost": {
+          "input": 0.5,
+          "output": 10.0
+        },
+        "id": "gemini-2.5-flash-tts",
+        "limit": {
+          "context": 32768,
+          "output": 16384
+        },
+        "modalities": {
+          "input": [
+            "text"
+          ]
+        },
+        "name": "Gemini 2.5 Flash TTS",
+        "reasoning": false,
+        "tool_call": false
+      },
+      "gemini-2.5-pro-tts": {
+        "cost": {
+          "input": 1.0,
+          "output": 20.0
+        },
+        "id": "gemini-2.5-pro-tts",
+        "limit": {
+          "context": 32768,
+          "output": 16384
+        },
+        "modalities": {
+          "input": [
+            "text"
+          ]
+        },
+        "name": "Gemini 2.5 Pro TTS",
+        "reasoning": false,
+        "tool_call": false
+      },
+      "gemini-3-flash-preview": {
+        "cost": {
+          "cache_read": 0.05,
+          "input": 0.5,
+          "output": 3.0
+        },
+        "id": "gemini-3-flash-preview",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3 Flash Preview",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "status": "beta",
+        "tool_call": true
+      },
+      "gemini-3-pro-image": {
+        "cost": {
+          "cache_read": 0.2,
+          "input": 2.0,
+          "output": 12.0
+        },
+        "id": "gemini-3-pro-image",
+        "limit": {
+          "context": 65536,
+          "output": 32768
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "pdf"
+          ]
+        },
+        "name": "Nano Banana Pro",
+        "reasoning": true,
+        "reasoning_options": [],
+        "tool_call": false
+      },
+      "gemini-3.1-flash-image": {
+        "cost": {
+          "cache_read": 0.05,
+          "input": 0.5,
+          "output": 3.0
+        },
+        "id": "gemini-3.1-flash-image",
+        "limit": {
+          "context": 131072,
+          "output": 32768
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "pdf"
+          ]
+        },
+        "name": "Nano Banana 2",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": false
+      },
+      "gemini-3.1-flash-lite": {
+        "cost": {
+          "cache_read": 0.025,
+          "input": 0.25,
+          "output": 1.5
+        },
+        "id": "gemini-3.1-flash-lite",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.1 Flash Lite",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-3.1-flash-lite-image": {
+        "cost": {
+          "cache_read": 0.025,
+          "input": 0.25,
+          "output": 1.5
+        },
+        "id": "gemini-3.1-flash-lite-image",
+        "limit": {
+          "context": 65536,
+          "output": 4096
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "pdf"
+          ]
+        },
+        "name": "Nano Banana 2 Lite",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-3.1-pro-preview": {
+        "cost": {
+          "cache_read": 0.2,
+          "input": 2.0,
+          "output": 12.0
+        },
+        "id": "gemini-3.1-pro-preview",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.1 Pro Preview",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "status": "beta",
+        "tool_call": true
+      },
+      "gemini-3.1-pro-preview-customtools": {
+        "cost": {
+          "cache_read": 0.2,
+          "input": 2.0,
+          "output": 12.0
+        },
+        "id": "gemini-3.1-pro-preview-customtools",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.1 Pro Preview Custom Tools",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "status": "beta",
+        "tool_call": true
+      },
+      "gemini-3.5-flash": {
+        "cost": {
+          "cache_read": 0.15,
+          "input": 1.5,
+          "output": 9.0
+        },
+        "id": "gemini-3.5-flash",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.5 Flash",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-3.5-flash-lite": {
+        "cost": {
+          "cache_read": 0.03,
+          "input": 0.3,
+          "output": 2.5
+        },
+        "id": "gemini-3.5-flash-lite",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.5 Flash Lite",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-3.6-flash": {
+        "cost": {
+          "cache_read": 0.075,
+          "input": 0.75,
+          "output": 3.75
+        },
+        "id": "gemini-3.6-flash",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.6 Flash",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "status": "deprecated",
+        "tool_call": true
+      },
+      "gemini-3.7-flash": {
+        "cost": {
+          "cache_read": 0.075,
+          "input": 0.75,
+          "output": 3.75
+        },
+        "id": "gemini-3.7-flash",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.7 Flash",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "status": "deprecated",
+        "tool_call": true
+      },
+      "gemini-3.8-flash": {
+        "cost": {
+          "cache_read": 0.075,
+          "input": 0.75,
+          "output": 3.75
+        },
+        "id": "gemini-3.8-flash",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 3.8 Flash",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-4-argon": {
+        "cost": {
+          "cache_read": 0.2,
+          "input": 4.0,
+          "output": 20.0
+        },
+        "id": "gemini-4-argon",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 4 Argon",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-4-carbon": {
+        "cost": {
+          "cache_read": 0.2,
+          "input": 4.0,
+          "output": 20.0
+        },
+        "id": "gemini-4-carbon",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 4 Carbon",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-4-hydrogen": {
+        "cost": {
+          "cache_read": 0.075,
+          "input": 1.5,
+          "output": 7.5
+        },
+        "id": "gemini-4-hydrogen",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 4 Hydrogen",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-4-neon": {
+        "cost": {
+          "cache_read": 0.15,
+          "input": 3.0,
+          "output": 15.0
+        },
+        "id": "gemini-4-neon",
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "audio",
+            "pdf"
+          ]
+        },
+        "name": "Gemini 4 Neon",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ]
+          }
+        ],
+        "tool_call": true
+      },
+      "gemini-embedding-001": {
+        "cost": {
+          "input": 0.15,
+          "output": 0.0
+        },
+        "id": "gemini-embedding-001",
+        "limit": {
+          "context": 2048,
+          "output": 1
+        },
+        "modalities": {
+          "input": [
+            "text"
+          ]
+        },
+        "name": "Gemini Embedding 001",
+        "reasoning": false,
+        "tool_call": false
+      },
+      "gemini-nano-banana-2.1": {
+        "cost": {
+          "cache_read": 0.15,
+          "input": 1.5,
+          "output": 7.5
+        },
+        "id": "gemini-nano-banana-2.1",
+        "limit": {
+          "context": 131072,
+          "output": 32768
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image",
+            "video",
+            "pdf"
+          ]
+        },
+        "name": "Nano Banana 2.1",
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": [
+              "minimal",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "tool_call": false
+      }
+    }
+  },
   "groq": {
     "models": {
       "allam-2-7b": {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use futures::future::BoxFuture;
-use lattice_llm::auth::{ChatgptLogin, LoginError, SensitiveLoginUrl};
+use lattice_llm::auth::{LoginError, OAuthLogin, SensitiveLoginUrl};
 use tokio::{net::UnixStream, sync::mpsc, task::JoinHandle};
 
 use super::AuthKey;
@@ -31,7 +31,7 @@ pub(in crate::local) trait LoginAttempt: Send + Sync {
     ) -> BoxFuture<'_, std::result::Result<lattice_llm::auth::ProviderAuthStatus, LoginError>>;
 }
 
-impl LoginAttempt for ChatgptLogin {
+impl LoginAttempt for OAuthLogin {
     fn authorization_url(&self) -> &SensitiveLoginUrl {
         self.authorization_url()
     }
@@ -64,7 +64,10 @@ impl Drop for Input {
 fn outcome(
     providers_path: &std::path::Path,
     result: std::result::Result<
-        (lattice_llm::auth::ProviderAuthStatus, AuthCatalogOutcome),
+        (
+            lattice_llm::auth::ProviderAuthStatus,
+            Option<AuthCatalogOutcome>,
+        ),
         LoginError,
     >,
 ) -> LoginResponse {
@@ -96,7 +99,7 @@ fn outcome(
 async fn finish(
     providers_path: &std::path::Path,
     result: std::result::Result<lattice_llm::auth::ProviderAuthStatus, LoginError>,
-    refresh: &impl Fn() -> BoxFuture<'static, AuthCatalogOutcome>,
+    refresh: &impl Fn() -> BoxFuture<'static, Option<AuthCatalogOutcome>>,
 ) -> LoginResponse {
     let result = match result {
         Ok(status) => Ok((status, refresh().await)),
@@ -110,7 +113,7 @@ pub(in crate::local) async fn exchange<A: LoginAttempt>(
     stream: UnixStream,
     providers_path: &std::path::Path,
     start: impl std::future::Future<Output = std::result::Result<A, LoginError>>,
-    refresh: impl Fn() -> BoxFuture<'static, AuthCatalogOutcome> + Send + Sync,
+    refresh: impl Fn() -> BoxFuture<'static, Option<AuthCatalogOutcome>> + Send + Sync,
 ) -> Result<()> {
     let (mut read, mut write) = stream.into_split();
     let (sender, messages) = mpsc::channel(1);

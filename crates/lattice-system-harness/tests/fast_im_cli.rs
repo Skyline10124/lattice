@@ -650,3 +650,269 @@ fn fast_im_component_lifecycle_inotify_reload_auth_and_secret_redaction() {
         .finish_report(result.err())
         .unwrap_or_else(|report| panic!("{report}"));
 }
+
+fn write_private_ledger(
+    state_lattice_dir: &Path,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    let im_state_dir = state_lattice_dir.join("im");
+    fs::create_dir_all(&im_state_dir).map_err(|e| format!("创建状态 im 目录失败：{e}"))?;
+    fs::set_permissions(&im_state_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("设置状态 im 目录权限失败：{e}"))?;
+    let ledger_path = im_state_dir.join("ledger");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&ledger_path)
+        .map_err(|e| format!("打开测试台账文件失败：{e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("写入测试台账文件失败：{e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("刷盘测试台账文件失败：{e}"))?;
+    Ok(ledger_path)
+}
+
+#[test]
+fn fast_im_ledger_version_incompatible_reload_and_upgrade_ledger() {
+    let spec = ScenarioSpec::direct_local("fast-im-ledger-upgrade");
+    let world = ScenarioWorld::new(&spec.name).expect("创建场景世界");
+    let budget = world.budget(&spec);
+    let driver = LatticeDriver::from_env().expect("LATTICE_BIN 必须指向已构建的二进制");
+    let mut evidence = ScenarioEvidence::new(
+        &world,
+        &spec.name,
+        all_secrets().into_iter().map(String::from),
+    )
+    .expect("创建场景证据");
+
+    world.set_env("SSL_CERT_FILE", "/nonexistent-cert");
+    world.set_env("SSL_CERT_DIR", "/nonexistent-dir");
+
+    let result: Result<(), String> = (|| {
+        world
+            .start_daemon_with(&DaemonOptions::default())
+            .map_err(|error| format!("启动场景后台失败：{error}"))?;
+
+        let im_cfg_dir = world.home().join(".lattice/im");
+        let valid_cfg = valid_telegram_config(world.project_dir());
+        write_private_im_config(&im_cfg_dir, &valid_cfg)?;
+
+        let stdin_token = format!("{IM_SECRET_TOKEN}\n");
+        let set_out = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["im", "auth", "set", "telegram"],
+            Some(stdin_token.as_bytes()),
+        )?;
+        assert_exit_code(&set_out, 0).map_err(|e| e.to_string())?;
+
+        // 1. 写入 v1 台账，验证普通 `im reload`（文本与 --json）同步报告 Unmounted、退出 1，且与 `daemon status` 一致、不动原文件
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "bindings": {
+                "tg:42": "01960000000070008000000000000042"
+            },
+            "inbound": {}
+        });
+        let v1_bytes = serde_json::to_vec_pretty(&v1_json).map_err(|e| e.to_string())?;
+        let ledger_path = write_private_ledger(world.session_store_dir(), &v1_bytes)?;
+        let expected_v1_reason = "im/ledger：台账格式过旧，请执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`";
+
+        let reload_v1 = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["im", "reload"],
+            None,
+        )?;
+        assert_exit_code(&reload_v1, 1).map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&reload_v1.stdout)
+            != format!("IM：未挂载；{expected_v1_reason}\n")
+        {
+            return Err(format!(
+                "v1 台账 `im reload` 输出不符：{:?}",
+                String::from_utf8_lossy(&reload_v1.stdout)
+            ));
+        }
+
+        let reload_v1_json = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["--json", "im", "reload"],
+            None,
+        )?;
+        assert_exit_code(&reload_v1_json, 1).map_err(|e| e.to_string())?;
+        let reload_val: serde_json::Value =
+            serde_json::from_slice(&reload_v1_json.stdout).map_err(|e| e.to_string())?;
+        if reload_val != serde_json::json!({"status": "unmounted", "reason": expected_v1_reason}) {
+            return Err(format!(
+                "`--json im reload` 在 v1 台账上应返回 unmounted，实际：{reload_val}"
+            ));
+        }
+
+        let status_v1 = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["--json", "daemon", "status"],
+            None,
+        )?;
+        assert_exit_code(&status_v1, 0).map_err(|e| e.to_string())?;
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&status_v1.stdout).map_err(|e| e.to_string())?;
+        if status_val["components"]
+            != serde_json::json!([{
+                "name": "im",
+                "state": {"status": "unmounted", "reason": expected_v1_reason}
+            }])
+        {
+            return Err(format!(
+                "`daemon status` 必须与 `im reload` 同步一致，实际：{}",
+                status_val["components"]
+            ));
+        }
+        if fs::read(&ledger_path).map_err(|e| e.to_string())? != v1_bytes {
+            return Err("普通 `im reload` 绝不得修改 v1 台账文件".into());
+        }
+
+        // 2. 损坏台账同样在 `im reload` 中同步返回 Unmounted 且退出 1、不覆写原文件
+        let corrupt_bytes = b"{broken-json";
+        write_private_ledger(world.session_store_dir(), corrupt_bytes)?;
+        let reload_corrupt = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["im", "reload"],
+            None,
+        )?;
+        assert_exit_code(&reload_corrupt, 1).map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&reload_corrupt.stdout)
+            != "IM：未挂载；im/ledger：台账内容损坏（JSON 语法、字段或键约束校验失败）\n"
+        {
+            return Err(format!(
+                "损坏台账 `im reload` 输出不符：{:?}",
+                String::from_utf8_lossy(&reload_corrupt.stdout)
+            ));
+        }
+        if fs::read(&ledger_path).map_err(|e| e.to_string())? != corrupt_bytes {
+            return Err("损坏台账拒开时绝不得改写原文件".into());
+        }
+
+        // 恢复 v1 台账
+        write_private_ledger(world.session_store_dir(), &v1_bytes)?;
+
+        // 3. `--json im reload --upgrade-ledger` 以退出码 2 拒绝且不动台账
+        let conflict = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["--json", "im", "reload", "--upgrade-ledger"],
+            None,
+        )?;
+        assert_exit_code(&conflict, 2).map_err(|e| e.to_string())?;
+        let conflict_json: serde_json::Value =
+            serde_json::from_slice(&conflict.stdout).map_err(|e| e.to_string())?;
+        if conflict_json["kind"] != "bad_request" {
+            return Err(format!(
+                "JSON 冲突应返回 bad_request，实际：{conflict_json}"
+            ));
+        }
+        if fs::read(&ledger_path).map_err(|e| e.to_string())? != v1_bytes {
+            return Err("被拒的 `--json im reload --upgrade-ledger` 不得改动台账".into());
+        }
+
+        // 4. `lattice im reload --upgrade-ledger` 原地升级 v1 -> v2、写 0600 副本、保留绑定并立即挂载成功
+        let upgraded = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["im", "reload", "--upgrade-ledger"],
+            None,
+        )?;
+        assert_exit_code(&upgraded, 0).map_err(|e| e.to_string())?;
+        let backup_path = world.session_store_dir().join("im/ledger.v1.bak");
+        let expected_stdout = format!(
+            "IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\nIM：已挂载\n",
+            backup_path.display()
+        );
+        if String::from_utf8_lossy(&upgraded.stdout) != expected_stdout {
+            return Err(format!(
+                "`im reload --upgrade-ledger` stdout 不符：\n期望：{expected_stdout:?}\n实际：{:?}",
+                String::from_utf8_lossy(&upgraded.stdout)
+            ));
+        }
+        if !upgraded.stderr.is_empty() {
+            return Err(format!(
+                "`im reload --upgrade-ledger` 成功时 stderr 应为空，实际：{:?}",
+                String::from_utf8_lossy(&upgraded.stderr)
+            ));
+        }
+        if fs::read(&backup_path).map_err(|e| e.to_string())? != v1_bytes {
+            return Err("ledger.v1.bak 应与原 v1 台账逐字节一致".into());
+        }
+        let bak_mode = fs::symlink_metadata(&backup_path)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        if bak_mode != 0o600 {
+            return Err(format!("ledger.v1.bak 权限应为 0600，实际：{bak_mode:o}"));
+        }
+        let new_ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if new_ledger["version"] != 2
+            || new_ledger["bindings"]["tg:42"] != "01960000000070008000000000000042"
+        {
+            return Err(format!("升级后 v2 台账应保留全部绑定，实际：{new_ledger}"));
+        }
+
+        let status_after = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["daemon", "status"],
+            None,
+        )?;
+        assert_exit_code(&status_after, 0).map_err(|e| e.to_string())?;
+        if !String::from_utf8_lossy(&status_after.stdout)
+            .lines()
+            .any(|line| line == "  im：已挂载")
+        {
+            return Err(format!(
+                "升级后 `daemon status` 应显示 `  im：已挂载`，实际：{:?}",
+                String::from_utf8_lossy(&status_after.stdout)
+            ));
+        }
+
+        let stopped = run_cli(
+            &world,
+            &driver,
+            &budget,
+            &mut evidence,
+            &["daemon", "stop"],
+            None,
+        )?;
+        assert_exit_code(&stopped, 0).map_err(|e| e.to_string())?;
+        world
+            .daemon_departed()
+            .map_err(|errors| format!("后台退场检查失败：{errors:?}"))?;
+        Ok(())
+    })();
+
+    evidence
+        .finish_report(result.err())
+        .unwrap_or_else(|report| panic!("{report}"));
+}

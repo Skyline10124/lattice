@@ -1178,7 +1178,9 @@ pub(crate) mod upgrade_tests {
         drop(api);
         assert_eq!(
             bounded(query).await.unwrap(),
-            WireFormat::Current { version: 12 }
+            WireFormat::Current {
+                version: crate::current_store_format_version(),
+            }
         );
         manager.disable_writes().await;
         assert!(
@@ -1257,7 +1259,8 @@ pub(crate) mod upgrade_tests {
         use lattice_session::store::{
             HardCutInfo, UpgradeFailureStage, rewrite_test_store_meta_version,
         };
-        for version in [10, 12] {
+        let current = crate::current_store_format_version();
+        for version in [10, current] {
             let dir = tempfile::tempdir().unwrap();
             let layout = StateLayout::in_state_root(dir.path());
             let sid = create_test_session(&layout, false);
@@ -1272,17 +1275,17 @@ pub(crate) mod upgrade_tests {
             *manager.upgrade_ops.lock().unwrap() = Some(Arc::new(Fixed(Mutex::new(Some(
                 UpgradeResult::CommitUncertain {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                 },
             )))));
             let result = manager.upgrade_store(()).await.unwrap();
-            if version == 12 {
+            if version == current {
                 assert_eq!(
                     result,
                     WireUpgrade::CommitVerifiedUpgraded {
                         from_version: 10,
-                        to_version: 12,
+                        to_version: current,
                         backup_path: backup.clone()
                     }
                 );
@@ -1304,7 +1307,7 @@ pub(crate) mod upgrade_tests {
                     result,
                     WireUpgrade::CommitVerifiedNotUpgraded {
                         from_version: 10,
-                        to_version: 12,
+                        to_version: current,
                         backup_path: backup.clone()
                     }
                 );
@@ -1358,13 +1361,13 @@ pub(crate) mod upgrade_tests {
             ));
             assert_eq!(
                 manager.query_store_format().await.unwrap(),
-                WireFormat::Current { version: 12 }
+                WireFormat::Current { version: current }
             );
         }
         manager.acquire(true).await.unwrap();
         assert_eq!(
             manager.upgrade_store(()).await.unwrap(),
-            WireUpgrade::AlreadyCurrent { version: 12 }
+            WireUpgrade::AlreadyCurrent { version: current }
         );
     }
     struct Gate {
@@ -1424,6 +1427,7 @@ pub(crate) mod upgrade_tests {
 
     #[tokio::test]
     async fn cancelled_store_workers_keep_leases_until_finished_and_panic_wakes_waiters() {
+        let current = crate::current_store_format_version();
         for (query, panic) in [(true, false), (false, false), (false, true)] {
             let dir = tempfile::tempdir().unwrap();
             let layout = StateLayout::in_state_root(dir.path());
@@ -1431,7 +1435,7 @@ pub(crate) mod upgrade_tests {
             let manager = StoreManager::new(layout);
             let (entered, release) = gate(
                 &manager,
-                UpgradeResult::AlreadyCurrent { version: 12 },
+                UpgradeResult::AlreadyCurrent { version: current },
                 panic,
             );
             let task = tokio::spawn({
@@ -1489,7 +1493,7 @@ pub(crate) mod upgrade_tests {
                 manager.acquire(true).await.unwrap();
                 assert_eq!(
                     manager.upgrade_store(()).await.unwrap(),
-                    WireUpgrade::AlreadyCurrent { version: 12 }
+                    WireUpgrade::AlreadyCurrent { version: current }
                 );
             }
         }

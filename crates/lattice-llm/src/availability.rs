@@ -19,6 +19,8 @@ pub enum ConfigurationRequirement {
     Declaration,
     ApiKey,
     ChatgptLogin,
+    VertexClient,
+    VertexLogin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +52,14 @@ impl Availability {
             Self::Unconfigured {
                 requirement: ConfigurationRequirement::ChatgptLogin,
             } => Some("ChatGPT is not signed in; run lattice auth login chatgpt".to_owned()),
+            Self::Unconfigured {
+                requirement: ConfigurationRequirement::VertexClient,
+            } => Some(
+                "Vertex OAuth client is not configured; run lattice auth set vertex".to_owned(),
+            ),
+            Self::Unconfigured {
+                requirement: ConfigurationRequirement::VertexLogin,
+            } => Some("Vertex is not signed in; run lattice auth login vertex".to_owned()),
             Self::Unconfigured {
                 requirement: ConfigurationRequirement::Declaration,
             } => Some(format!(
@@ -91,6 +101,20 @@ pub(crate) fn provider_availability(
             Ok(credentials) if credentials.chatgpt_logged_in() => Availability::Ready,
             Ok(_) => Availability::Unconfigured {
                 requirement: ConfigurationRequirement::ChatgptLogin,
+            },
+            Err(error) => Availability::Invalid {
+                reason: error.to_string(),
+            },
+        },
+        Auth::OauthVertex => match credentials {
+            Ok(credentials) if credentials.vertex_logged_in() => Availability::Ready,
+            Ok(credentials) if credentials.vertex_client_configured() => {
+                Availability::Unconfigured {
+                    requirement: ConfigurationRequirement::VertexLogin,
+                }
+            }
+            Ok(_) => Availability::Unconfigured {
+                requirement: ConfigurationRequirement::VertexClient,
             },
             Err(error) => Availability::Invalid {
                 reason: error.to_string(),
@@ -140,6 +164,7 @@ mod tests {
             id: ProviderId::parse(id).unwrap(),
             protocol,
             base_url: "http://localhost:8000/v1".to_owned(),
+            quota_project: None,
             auth,
             declared,
             catalog: None,
@@ -156,6 +181,8 @@ mod tests {
             WithApiKey,
             ChatgptLoggedOut,
             ChatgptSignedIn,
+            VertexClientOnly,
+            VertexSignedIn,
             Corrupted,
         }
 
@@ -187,6 +214,22 @@ mod tests {
                 ),
                 StoreState::ChatgptSignedIn => write_auth(
                     json!({"version": 1, "providers": {"chatgpt": crate::auth::tests::chatgpt()}})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                StoreState::VertexClientOnly => write_auth(
+                    json!({"version": 1, "providers": {"vertex": {
+                        "type": "vertex",
+                        "client_id": "vertex-client-id",
+                        "client_secret": "vertex-client-secret",
+                        "project": "demo-proj",
+                        "location": "global"
+                    }}})
+                    .to_string()
+                    .as_bytes(),
+                ),
+                StoreState::VertexSignedIn => write_auth(
+                    json!({"version": 1, "providers": {"vertex": crate::auth::tests::vertex()}})
                         .to_string()
                         .as_bytes(),
                 ),
@@ -267,6 +310,32 @@ mod tests {
                 store_state,
                 expected,
             );
+        }
+
+        for declared in [false, true] {
+            for (store_state, expected) in [
+                (
+                    StoreState::Empty,
+                    Availability::Unconfigured {
+                        requirement: ConfigurationRequirement::VertexClient,
+                    },
+                ),
+                (
+                    StoreState::VertexClientOnly,
+                    Availability::Unconfigured {
+                        requirement: ConfigurationRequirement::VertexLogin,
+                    },
+                ),
+                (StoreState::VertexSignedIn, Availability::Ready),
+                (
+                    StoreState::Corrupted,
+                    Availability::Invalid {
+                        reason: "auth.json: invalid credential structure".to_owned(),
+                    },
+                ),
+            ] {
+                check("vertex", Auth::OauthVertex, declared, store_state, expected);
+            }
         }
     }
 }

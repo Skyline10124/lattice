@@ -14,7 +14,7 @@ mod wire_shape;
 
 pub use auth::{
     AuthCatalogOutcome, AuthKey, AuthLoginOutcome, AuthStatus, LoginAction, LoginResponse,
-    ProviderAuthStatus, RevocationStatus, require_chatgpt,
+    ProviderAuthStatus, RevocationStatus, require_login_provider,
 };
 pub use drain_timeout::{DrainTimeout, parse_drain_timeout};
 pub use lattice_context::{
@@ -51,8 +51,8 @@ pub use types::{
     ConfigureReply, ConfigureRequest, ConfigureResult, ConfigureSession, ConflictReason,
     ConnectionStatus, ContextImage, ContextOpReply, ContextOpRequest, DaemonStatus,
     EffortAdjustment, FeedReply, FeedRequest, HISTORY_TURNS, ImAuthRemoveReply, ImAuthSetReply,
-    ImAuthStatus, ImCredentialStatus, ImMountResult, ImPlatformAuthStatus, InspectReply,
-    LocalError, LocalErrorKind, LocalHistory, LocalUpdate, MAX_HISTORY_TURNS,
+    ImAuthStatus, ImCredentialStatus, ImLedgerUpgradeReply, ImMountResult, ImPlatformAuthStatus,
+    InspectReply, LocalError, LocalErrorKind, LocalHistory, LocalUpdate, MAX_HISTORY_TURNS,
     PlannedContextOpRequest, PlannedFeedRequest, PlannedTurnRequest, RecoveryCause, RecoveryNeed,
     Request, RequestConflict, Response, Result, SessionHead, SessionListRow,
     StoreBackupCleanupWarning, StoreDiagnostic, StoreFormatStatus, StoreHardCutInfo,

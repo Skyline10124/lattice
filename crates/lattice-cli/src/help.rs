@@ -52,16 +52,18 @@ enum JsonSupport {
     RootOrSession,
     StreamJsonl,
     TurnFollow,
+    ImReload,
     SingleJson,
     Unsupported,
 }
 
-/// 命令行参数解析错误（含不支持 `--json` 与 `models refresh` 过滤选项冲突）。
+/// 命令行参数解析错误（含不支持 `--json`、`models refresh` 过滤冲突与 `im reload --upgrade-ledger` JSON 冲突）。
 #[derive(Debug)]
 pub(crate) enum CliParseError {
     Clap(clap::Error),
     JsonUnsupported(&'static str),
     ModelsRefreshFilterConflict,
+    ImReloadUpgradeJsonConflict,
 }
 
 impl From<clap::Error> for CliParseError {
@@ -120,6 +122,10 @@ fn localize_recursive(mut cmd: clap::Command, path: &[&str]) -> clap::Command {
                 .help("以 JSON 输出结果，配合 --follow 时输出 JSONL 流")
                 .long_help(None)
                 .display_order(1000),
+            JsonSupport::ImReload => arg
+                .help("以 JSON 输出结果，不能与 --upgrade-ledger 同时使用")
+                .long_help(None)
+                .display_order(1000),
             JsonSupport::SingleJson => arg
                 .help("以 JSON 输出结果")
                 .long_help(None)
@@ -162,6 +168,7 @@ fn json_support_for_path(path: &[&str]) -> JsonSupport {
         [] | ["session"] => JsonSupport::RootOrSession,
         ["run"] | ["session", "send"] | ["session", "trigger"] => JsonSupport::StreamJsonl,
         ["session", "turn"] => JsonSupport::TurnFollow,
+        ["im", "reload"] => JsonSupport::ImReload,
         ["daemon", "install"] | ["daemon", "start"] | ["daemon", "restart"] | ["tui"] => {
             JsonSupport::Unsupported
         }
@@ -288,6 +295,10 @@ pub(crate) fn cli_error_message(args: &[OsString], parse_error: &CliParseError) 
         CliParseError::JsonUnsupported(command) => json_unsupported_message(command),
         CliParseError::ModelsRefreshFilterConflict => {
             "`--auth` 和 `--provider` 不能与 `models refresh` 同时使用；执行 `lattice models --help` 查看用法"
+                .to_owned()
+        }
+        CliParseError::ImReloadUpgradeJsonConflict => {
+            "`--upgrade-ledger` 不能与 `--json` 同时使用；执行 `lattice im reload --help` 查看用法"
                 .to_owned()
         }
         CliParseError::Clap(error) => {
@@ -418,9 +429,9 @@ pub(crate) fn parse_invocation_id(value: &str) -> Result<lattice_local::Invocati
 }
 
 pub(crate) fn parse_login_provider(value: &str) -> Result<String, String> {
-    if value == "chatgpt" {
+    if matches!(value, "chatgpt" | "vertex") {
         Ok(value.to_owned())
     } else {
-        Err("不支持的登录 provider，当前仅支持 chatgpt".to_owned())
+        Err("不支持的登录 provider，当前仅支持 chatgpt、vertex".to_owned())
     }
 }

@@ -16,7 +16,16 @@ pub(super) const CONFIGS: TableDefinition<&str, &[u8]> = TableDefinition::new("c
 pub(super) const TURN_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("turn_index");
 pub(super) const INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("invocation_index");
 pub(super) const BLOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("blobs");
-pub(super) const VERSION: u32 = 12;
+pub(super) const BLOB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("blob_meta");
+pub(super) const VERSION: u32 = 13;
+/// redb 页缓存上限（32 MiB），防止图片大页在打开或运行期长期占满默认 1 GiB 读缓存。
+pub(super) const CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) fn database_builder() -> redb::Builder {
+    let mut builder = redb::Database::builder();
+    builder.set_cache_size(CACHE_BYTES);
+    builder
+}
 
 pub(super) fn attach_path<T>(path: &std::path::Path, result: Result<T>) -> Result<T> {
     result.map_err(|err| match err {
@@ -202,14 +211,44 @@ pub(super) fn decode_config_key(key: &str) -> Result<[u8; 32]> {
 pub(super) fn blob_key(digest: &[u8; 32]) -> String {
     hex_digest::encode_hex(digest)
 }
-pub(super) fn decode_blob_key(key: &str) -> Result<[u8; 32]> {
-    hex_digest::decode_hex(key).ok_or_else(|| corrupt("blobs", "key", "图片摘要键格式无效"))
+pub(super) fn decode_blob_key_in(table: &str, key: &str) -> Result<[u8; 32]> {
+    hex_digest::decode_hex(key).ok_or_else(|| corrupt(table, "key", "图片摘要键格式无效"))
 }
 pub(super) fn encode_blob(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + bytes.len());
     out.extend_from_slice(&VERSION.to_be_bytes());
     out.extend_from_slice(bytes);
     out
+}
+pub(super) fn decode_blob_meta(key: &str, bytes: &[u8]) -> Result<BlobMeta> {
+    let meta: BlobMeta = decode("blob_meta", key, bytes)?;
+    if canonical(&meta)? != payload("blob_meta", key, bytes)? {
+        return Err(corrupt("blob_meta", key, "图片元数据编码非规范 JSON"));
+    }
+    if meta.byte_length == 0 || meta.byte_length > lattice_conversation::MAX_IMAGE_BYTES as u64 {
+        return Err(corrupt("blob_meta", key, "图片元数据字节长度越界"));
+    }
+    Ok(meta)
+}
+pub(super) fn decode_verified_blob<'a>(
+    path: &std::path::Path,
+    key: &str,
+    digest: &[u8; 32],
+    value: &'a [u8],
+) -> Result<(BlobMeta, &'a [u8])> {
+    let raw = attach_path(path, payload("blobs", key, value))?;
+    let image = lattice_conversation::ImageRef::from_bytes(raw)
+        .map_err(|err| corrupt("blobs", key, &format!("图片载荷无效：{err}")))?;
+    if &image.sha256 != digest {
+        return Err(corrupt("blobs", key, "图片摘要与键不匹配"));
+    }
+    Ok((
+        BlobMeta {
+            media_type: image.media_type,
+            byte_length: image.byte_length,
+        },
+        raw,
+    ))
 }
 pub(super) fn table_error(e: redb::TableError) -> StoreError {
     match e {
@@ -222,7 +261,7 @@ pub(super) fn table_error(e: redb::TableError) -> StoreError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct BlobMeta {
     pub media_type: lattice_conversation::ImageMediaType,
     pub byte_length: u64,
@@ -296,23 +335,19 @@ macro_rules! load_records {
             r.index
                 .insert(id, decode("invocation_index", k.value(), v.value())?);
         }
-        for entry in $tx.open_table(BLOBS).map_err(table_error)?.iter()? {
+        for entry in $tx.open_table(BLOB_META).map_err(table_error)?.iter()? {
             let (k, v) = entry?;
             let key_str = k.value();
-            let digest = decode_blob_key(key_str)?;
-            let raw = payload("blobs", key_str, v.value())?;
-            let image = lattice_conversation::ImageRef::from_bytes(raw)
-                .map_err(|err| corrupt("blobs", key_str, &format!("图片载荷无效：{err}")))?;
-            if image.sha256 != digest {
-                return Err(corrupt("blobs", key_str, "图片摘要与键不匹配"));
+            let digest = decode_blob_key_in("blob_meta", key_str)?;
+            r.blobs
+                .insert(digest, decode_blob_meta(key_str, v.value())?);
+        }
+        let blobs_table = $tx.open_table(BLOBS).map_err(table_error)?;
+        {
+            use redb::ReadableTableMetadata;
+            if blobs_table.len()? != r.blobs.len() as u64 {
+                return Err(corrupt("blobs", "len", "blobs 与 blob_meta 条目数量不一致"));
             }
-            r.blobs.insert(
-                digest,
-                BlobMeta {
-                    media_type: image.media_type,
-                    byte_length: image.byte_length,
-                },
-            );
         }
         Ok(r)
     }};
@@ -340,6 +375,7 @@ pub(super) fn initialize(tx: &redb::WriteTransaction) -> Result<()> {
     tx.open_table(TURN_INDEX).map_err(table_error)?;
     tx.open_table(INDEX).map_err(table_error)?;
     tx.open_table(BLOBS).map_err(table_error)?;
+    tx.open_table(BLOB_META).map_err(table_error)?;
     Ok(())
 }
 

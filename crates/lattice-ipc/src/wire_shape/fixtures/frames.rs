@@ -33,13 +33,13 @@ use crate::{
     ComponentStatus, ConfigureReply, ConfigureRequest, ConfigureSession, ConflictReason,
     ContextImage, ContextOpReply, ContextOpRequest, DaemonStatus, EffortAdjustment, FeedReply,
     FeedRequest, ImAuthRemoveReply, ImAuthSetReply, ImAuthStatus, ImCredentialStatus,
-    ImMountResult, ImPlatformAuthStatus, InspectReply, LocalError, LocalErrorKind, LocalHistory,
-    LoginAction, LoginResponse, ModelCandidateQuery, RecoveryCause, RecoveryNeed, Request,
-    Response, RevocationStatus, SessionHead, SessionListRow, StoreBackupCleanupWarning,
-    StoreDiagnostic, StoreFormatStatus, StoreHardCutInfo, StoreNoMigrationPathInfo,
-    StoreNoMigrationReason, StoreUpgradeFailureStage, StoreUpgradePlan, StoreUpgradeReport,
-    StoreUpgradeResult, TextSegment, TextUpdate, TriggerRequest, TurnInputItem, TurnLookup,
-    TurnRef, TurnRequest, TurnView, UserInputPart, ViewUpdate,
+    ImLedgerUpgradeReply, ImMountResult, ImPlatformAuthStatus, InspectReply, LocalError,
+    LocalErrorKind, LocalHistory, LoginAction, LoginResponse, ModelCandidateQuery, RecoveryCause,
+    RecoveryNeed, Request, Response, RevocationStatus, SessionHead, SessionListRow,
+    StoreBackupCleanupWarning, StoreDiagnostic, StoreFormatStatus, StoreHardCutInfo,
+    StoreNoMigrationPathInfo, StoreNoMigrationReason, StoreUpgradeFailureStage, StoreUpgradePlan,
+    StoreUpgradeReport, StoreUpgradeResult, TextSegment, TextUpdate, TriggerRequest, TurnInputItem,
+    TurnLookup, TurnRef, TurnRequest, TurnView, UserInputPart, ViewUpdate,
 };
 
 fn daemon_status_sample() -> DaemonStatus {
@@ -47,7 +47,7 @@ fn daemon_status_sample() -> DaemonStatus {
         epoch: "epoch-0001".to_owned(),
         build_id: "1a2b3c4d5e6f".to_owned(),
         protocol_version: crate::ipc::PROTOCOL_VERSION,
-        store_format_version: lattice_session::current_store_format_version(),
+        store_format_version: 12,
         stopping: false,
         owners: 1,
         unconfirmed_operations: 0,
@@ -60,7 +60,7 @@ fn daemon_status_with_components() -> DaemonStatus {
         epoch: "epoch-0001".to_owned(),
         build_id: "1a2b3c4d5e6f+7890abcdef12".to_owned(),
         protocol_version: crate::ipc::PROTOCOL_VERSION,
-        store_format_version: lattice_session::current_store_format_version(),
+        store_format_version: 12,
         stopping: false,
         owners: 1,
         unconfirmed_operations: 0,
@@ -584,11 +584,18 @@ pub(super) fn register(book: &mut CaseBook) {
                 "signed_in",
                 AuthLoginOutcome::SignedIn { .. } => AuthLoginOutcome::SignedIn {
                     status: provider_auth_status_full(),
-                    catalog: AuthCatalogOutcome::Refreshed { model_count: 12 },
+                    catalog: Some(AuthCatalogOutcome::Refreshed { model_count: 12 }),
                 }
             ),
             ("cancelled", AuthLoginOutcome::Cancelled {} => AuthLoginOutcome::Cancelled {}),
         }
+    );
+    book.insert(
+        "fragment/auth_login_outcome/signed_in_without_catalog",
+        &AuthLoginOutcome::SignedIn {
+            status: provider_auth_status_signed_in(),
+            catalog: None,
+        },
     );
 
     enum_fragments!(
@@ -620,9 +627,9 @@ pub(super) fn register(book: &mut CaseBook) {
                 LoginResponse::AuthLoginResult(_) => LoginResponse::AuthLoginResult(
                     AuthLoginOutcome::SignedIn {
                         status: provider_auth_status_signed_in(),
-                        catalog: AuthCatalogOutcome::Failed {
+                        catalog: Some(AuthCatalogOutcome::Failed {
                             warning: "catalog endpoint timed out".to_owned(),
-                        },
+                        }),
                     }
                 )
             ),
@@ -697,6 +704,8 @@ pub(super) fn register(book: &mut CaseBook) {
         Request {
             ("store_format", Request::StoreFormat {} => Request::StoreFormat {}),
             ("upgrade_store", Request::UpgradeStore {} => Request::UpgradeStore {}),
+            ("im_ledger_format", Request::ImLedgerFormat {} => Request::ImLedgerFormat {}),
+            ("upgrade_im_ledger", Request::UpgradeImLedger {} => Request::UpgradeImLedger {}),
             ("status", Request::Status => Request::Status),
             ("stop", Request::Stop => Request::Stop),
             (
@@ -882,6 +891,14 @@ pub(super) fn register(book: &mut CaseBook) {
         removed: false,
         mount: ImMountResult::Disabled,
     };
+    let im_ledger_upgrade_reply_full = ImLedgerUpgradeReply {
+        result: StoreUpgradeResult::AlreadyCurrent { version: 2 },
+        mount: Some(ImMountResult::Mounted),
+    };
+    let im_ledger_upgrade_reply_minimal = ImLedgerUpgradeReply {
+        result: StoreUpgradeResult::AlreadyCurrent { version: 2 },
+        mount: None,
+    };
     let im_platform_status_present = ImPlatformAuthStatus {
         platform: "telegram".to_owned(),
         credential: ImCredentialStatus::Present,
@@ -994,6 +1011,8 @@ pub(super) fn register(book: &mut CaseBook) {
         Response {
             ("store_format", Response::StoreFormat(_) => Response::StoreFormat(StoreFormatStatus::Current { version: 11 })),
             ("upgrade_store", Response::UpgradeStore(_) => Response::UpgradeStore(StoreUpgradeResult::AlreadyCurrent { version: 11 })),
+            ("im_ledger_format", Response::ImLedgerFormat(_) => Response::ImLedgerFormat(StoreFormatStatus::Current { version: 2 })),
+            ("upgrade_im_ledger", Response::UpgradeImLedger(_) => Response::UpgradeImLedger(im_ledger_upgrade_reply_full.clone())),
             ("status", Response::Status(_) => Response::Status(daemon_status_sample())),
             ("auth_updated", Response::AuthUpdated => Response::AuthUpdated),
             ("auth_removed", Response::AuthRemoved(_) => Response::AuthRemoved(auth_removal_full.clone())),
@@ -1070,6 +1089,11 @@ pub(super) fn register(book: &mut CaseBook) {
         "im_auth_remove_reply",
         &im_auth_remove_reply_full,
         &im_auth_remove_reply_minimal,
+    );
+    book.insert_struct_pair(
+        "im_ledger_upgrade_reply",
+        &im_ledger_upgrade_reply_full,
+        &im_ledger_upgrade_reply_minimal,
     );
     book.insert_struct_pair(
         "im_platform_auth_status",

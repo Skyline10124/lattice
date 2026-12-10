@@ -125,7 +125,7 @@ impl ProviderRegistry {
                     "built-in provider protocol cannot be overridden; to use another protocol, create a new provider id".to_owned(),
                 ));
             }
-            if provider_id == "chatgpt" {
+            if matches!(provider_id.as_str(), "chatgpt" | "vertex") {
                 let forbidden = raw
                     .base_url
                     .as_ref()
@@ -136,7 +136,7 @@ impl ProviderRegistry {
                 if let Some(span) = forbidden {
                     return Err(error_at(
                         span.start,
-                        "chatgpt only permits handwritten model metadata".to_owned(),
+                        format!("{provider_id} only permits handwritten model metadata"),
                     ));
                 }
             }
@@ -158,6 +158,12 @@ impl ProviderRegistry {
                 return Err(error_at(
                     raw.auth.as_ref().map_or(offset, |value| value.span().start),
                     "oauth:chatgpt is reserved for chatgpt".to_owned(),
+                ));
+            }
+            if auth == Auth::OauthVertex && provider_id != "vertex" {
+                return Err(error_at(
+                    raw.auth.as_ref().map_or(offset, |value| value.span().start),
+                    "oauth:vertex is reserved for vertex".to_owned(),
                 ));
             }
             let base_url = if let Some(url) = raw.base_url {
@@ -232,6 +238,7 @@ impl ProviderRegistry {
                     id: provider_id,
                     protocol,
                     base_url,
+                    quota_project: None,
                     auth,
                     declared: true,
                     catalog,

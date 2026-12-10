@@ -5,16 +5,18 @@
 
 use std::{
     io::{self, Write},
+    path::PathBuf,
     process::ExitCode,
 };
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use lattice_local::{
     ImAuthRemoveReply, ImAuthSetReply, ImAuthStatus, ImCredentialStatus, ImMountResult,
-    LocalClient, LocalError, LocalErrorKind, StateLayout,
+    LocalClient, LocalError, LocalErrorKind, StateLayout, xdg_state_root,
 };
 use zeroize::Zeroizing;
 
+use super::daemon::store_upgrade;
 use super::secret_input::{SecretReadError, read_secret_from_stdin};
 
 const TELEGRAM_PLATFORM: &str = "telegram";
@@ -30,7 +32,14 @@ pub(crate) enum ImAction {
         action: ImAuthAction,
     },
     /// 重载 IM 配置与凭据
-    Reload,
+    Reload(ImReloadArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct ImReloadArgs {
+    /// 重载前升级旧版 IM 台账
+    #[arg(long = "upgrade-ledger")]
+    pub(crate) upgrade_ledger: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -75,14 +84,18 @@ fn validate_platform(platform: &str) -> Result<(), LocalError> {
     }
 }
 
-fn resolve_client() -> Result<LocalClient, LocalError> {
-    let layout = StateLayout::resolve().map_err(|_| {
+fn resolve_state_root() -> Result<PathBuf, LocalError> {
+    xdg_state_root().map_err(|_| {
         LocalError::new(
             LocalErrorKind::Internal,
             "无法解析状态根目录：请设置绝对路径的 XDG_STATE_HOME 或 HOME",
         )
-    })?;
-    Ok(LocalClient::new(layout))
+    })
+}
+
+fn resolve_client() -> Result<LocalClient, LocalError> {
+    let state_root = resolve_state_root()?;
+    Ok(LocalClient::new(StateLayout::in_state_root(&state_root)))
 }
 
 fn render_im_error(error: &LocalError, err: &mut impl Write) -> std::io::Result<()> {
@@ -184,7 +197,27 @@ pub(crate) async fn run(action: ImAction, json: bool) -> anyhow::Result<ExitCode
                 handle_write_result(render_auth_status(&status, json, &mut io::stdout()), json)
             }
         },
-        ImAction::Reload => {
+        ImAction::Reload(args) => {
+            if args.upgrade_ledger {
+                let state_root = match resolve_state_root() {
+                    Ok(root) => root,
+                    Err(error) => return report_im_error(error, false),
+                };
+                let client = LocalClient::new(StateLayout::in_state_root(&state_root));
+                let mount =
+                    match store_upgrade::upgrade_im_ledger_for_reload(&client, &state_root).await {
+                        Ok(Some(mount)) => mount,
+                        Ok(None) => match client.im_reload().await {
+                            Ok(mount) => mount,
+                            Err(error) => return report_im_error(error, false),
+                        },
+                        Err(code) => return Ok(code),
+                    };
+                return handle_write_result(
+                    render_reload_result(&mount, false, &mut io::stdout()),
+                    false,
+                );
+            }
             let client = match resolve_client() {
                 Ok(client) => client,
                 Err(error) => return report_im_error(error, json),

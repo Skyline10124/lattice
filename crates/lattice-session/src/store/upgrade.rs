@@ -220,13 +220,13 @@ fn meta_version(meta: &impl redb::ReadableTable<&'static str, &'static [u8]>) ->
 }
 
 fn inspect_store_version(path: &Path) -> Result<u32> {
-    match redb::ReadOnlyDatabase::open(path) {
+    match codec::database_builder().open_read_only(path) {
         Ok(db) => {
             let read = db.begin_read()?;
             meta_version(&read.open_table(codec::META).map_err(codec::table_error)?)
         }
         Err(redb::DatabaseError::RepairAborted) => {
-            let db = redb::Database::open(path)?;
+            let db = codec::database_builder().open(path)?;
             let read = db.begin_read()?;
             meta_version(&read.open_table(codec::META).map_err(codec::table_error)?)
         }
@@ -415,7 +415,53 @@ fn copy_backup(file: &File, path: &Path, temp_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_tables(tx: &redb::WriteTransaction) -> Result<()> {
+pub(super) struct MigrationContext<'a> {
+    tx: &'a redb::WriteTransaction,
+    from_version: u32,
+}
+
+impl<'a> MigrationContext<'a> {
+    #[cfg(test)]
+    pub(super) fn for_test(tx: &'a redb::WriteTransaction, from_version: u32) -> Self {
+        Self { tx, from_version }
+    }
+
+    /// 流式扫描旧版 `blobs` 表，核验键格式、版本头、长度、魔数与 SHA-256，产出 `blob_meta` JSON 映射。
+    pub(super) fn scan_blobs_meta(
+        &self,
+    ) -> std::result::Result<std::collections::BTreeMap<String, serde_json::Value>, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let blobs = self
+            .tx
+            .open_table(codec::BLOBS)
+            .map_err(|err| format!("打开旧版 blobs 表失败：{err}"))?;
+        for entry in blobs
+            .iter()
+            .map_err(|err| format!("遍历旧版 blobs 表失败：{err}"))?
+        {
+            let (key, value) = entry.map_err(|err| format!("读取旧版 blobs 条目失败：{err}"))?;
+            let key_str = key.value();
+            let digest = codec::decode_blob_key_in("blobs", key_str).map_err(|e| e.to_string())?;
+            let raw = old_payload("blobs", key_str, value.value(), self.from_version)
+                .map_err(|e| e.to_string())?;
+            let image = lattice_conversation::ImageRef::from_bytes(raw)
+                .map_err(|err| format!("旧版 blobs/{key_str} 图片载荷无效：{err}"))?;
+            if image.sha256 != digest {
+                return Err(format!("旧版 blobs/{key_str} 图片摘要与键不匹配"));
+            }
+            let meta = codec::BlobMeta {
+                media_type: image.media_type,
+                byte_length: image.byte_length,
+            };
+            let json =
+                serde_json::to_value(meta).map_err(|err| format!("序列化图片元数据失败：{err}"))?;
+            out.insert(key_str.to_owned(), json);
+        }
+        Ok(out)
+    }
+}
+
+fn check_tables(tx: &redb::WriteTransaction, from_version: u32) -> Result<()> {
     let names: BTreeSet<_> = tx
         .list_tables()?
         .map(|table| table.name().to_owned())
@@ -433,6 +479,17 @@ fn check_tables(tx: &redb::WriteTransaction) -> Result<()> {
         if !names.contains(name) {
             return Err(corrupt("schema", name, "缺少必需表"));
         }
+    }
+    if from_version >= 13 {
+        if !names.contains("blob_meta") {
+            return Err(corrupt("schema", "blob_meta", "缺少必需表"));
+        }
+    } else if names.contains("blob_meta") {
+        return Err(corrupt(
+            "schema",
+            "blob_meta",
+            "旧版会话库不应包含 blob_meta 表",
+        ));
     }
     Ok(())
 }
@@ -469,6 +526,11 @@ fn load_snapshot(tx: &redb::WriteTransaction, from_version: u32) -> Result<JsonS
         configs: read!(codec::CONFIGS),
         turn_index: read!(codec::TURN_INDEX),
         invocation_index: read!(codec::INDEX),
+        blob_meta: if from_version >= 13 {
+            read!(codec::BLOB_META)
+        } else {
+            std::collections::BTreeMap::new()
+        },
     })
 }
 
@@ -490,6 +552,7 @@ fn write_snapshot(tx: &redb::WriteTransaction, snapshot: &JsonStoreSnapshot) -> 
     write!(codec::CONFIGS, &snapshot.configs, as_str);
     write!(codec::TURN_INDEX, &snapshot.turn_index, as_str);
     write!(codec::INDEX, &snapshot.invocation_index, as_str);
+    write!(codec::BLOB_META, &snapshot.blob_meta, as_str);
     Ok(())
 }
 
@@ -561,7 +624,7 @@ fn run_upgrade(
     copy_backup(&file, path, &temp).map_err(|e| attempt.store_error(Backup, from_version, e))?;
     // 同一文件句柄接管独占锁，复制、版本复核与提交之间没有释放锁的窗口。
     let db = db_slot.insert(
-        redb::Database::builder()
+        codec::database_builder()
             .create_file(file)
             .map_err(|e| attempt.store_error(PrepareTransaction, from_version, e.into()))?,
     );
@@ -571,8 +634,11 @@ fn run_upgrade(
     tx.set_durability(redb::Durability::Immediate)
         .map_err(|e| attempt.store_error(PrepareTransaction, from_version, e.into()))?;
     let locked_version = (|| -> Result<u32> {
-        check_tables(&tx)?;
-        meta_version(&tx.open_table(codec::META).map_err(codec::table_error)?)
+        let version = meta_version(&tx.open_table(codec::META).map_err(codec::table_error)?)?;
+        if version == from_version {
+            check_tables(&tx, from_version)?;
+        }
+        Ok(version)
     })()
     .map_err(|e| attempt.store_error(PrepareTransaction, from_version, e))?;
     if locked_version != from_version {
@@ -604,8 +670,12 @@ fn run_upgrade(
 
     let mut snapshot = load_snapshot(&tx, from_version)
         .map_err(|e| attempt.store_error(PrepareTransaction, from_version, e))?;
+    let migration_ctx = MigrationContext {
+        tx: &tx,
+        from_version,
+    };
     for step in chain {
-        (step.migrate)(&mut snapshot)
+        (step.migrate)(&mut snapshot, &migration_ctx)
             .map_err(|detail| attempt.failure(Transform, step.to, detail, None))?;
     }
     write_snapshot(&tx, &snapshot)

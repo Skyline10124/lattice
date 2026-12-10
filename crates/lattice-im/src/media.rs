@@ -76,13 +76,16 @@ impl std::fmt::Debug for MediaBatchOutcome {
     }
 }
 
-struct PreflightedBatch<'a> {
+/// 已通过零网络静态快筛、待按序受控下载的入站图片批次。
+pub(crate) struct PreflightedBatch<'a> {
     images: Vec<&'a IncomingImageItem>,
     joined_caption: Option<String>,
 }
 
 /// 下载前静态快筛：不发起任何网络请求，预先拦截不支持媒体、张数超限、已知大小超限与说明文字超限。
-fn preflight_media_batch(items: &[IncomingMediaItem]) -> Result<PreflightedBatch<'_>, String> {
+pub(crate) fn preflight_media_batch(
+    items: &[IncomingMediaItem],
+) -> Result<PreflightedBatch<'_>, String> {
     let mut images = Vec::with_capacity(items.len());
     for item in items {
         match item {
@@ -256,17 +259,12 @@ async fn download_single_file_bounded(
     }
 }
 
-/// 对单图或已闭合相册执行静态快筛、按序受控下载、累计体积与文件头魔数核验，产出待提交的 `UserInputPart` 列表。
-pub(crate) async fn prepare_media_turn(
+/// 对已通过静态快筛的图片批次执行按序受控下载、累计体积与文件头魔数核验，产出待提交的 `UserInputPart` 列表。
+pub(crate) async fn download_preflighted_media(
     io: &dyn TelegramIo,
-    items: &[IncomingMediaItem],
+    preflight: PreflightedBatch<'_>,
     mut stop: watch::Receiver<bool>,
 ) -> MediaBatchOutcome {
-    let preflight = match preflight_media_batch(items) {
-        Ok(batch) => batch,
-        Err(reason) => return MediaBatchOutcome::Rejected(reason),
-    };
-
     let mut total_bytes: usize = 0;
     let mut parts = Vec::with_capacity(
         preflight.images.len() + usize::from(preflight.joined_caption.is_some()),
@@ -322,6 +320,18 @@ pub(crate) async fn prepare_media_turn(
 }
 
 #[cfg(test)]
+pub(crate) async fn prepare_media_turn(
+    io: &dyn TelegramIo,
+    items: &[IncomingMediaItem],
+    stop: watch::Receiver<bool>,
+) -> MediaBatchOutcome {
+    match preflight_media_batch(items) {
+        Ok(batch) => download_preflighted_media(io, batch, stop).await,
+        Err(reason) => MediaBatchOutcome::Rejected(reason),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, sync::Mutex as StdMutex};
 
@@ -346,9 +356,25 @@ mod tests {
             Ok(TelegramPollBatch::default())
         }
 
+        async fn set_my_commands(
+            &self,
+            _commands: &[crate::telegram::TelegramBotCommand],
+            _scope: crate::telegram::TelegramBotCommandScope,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
         fn acknowledge(&self, _inbound_ids: &[InboundId]) {}
 
         async fn send_message(&self, _chat: &ChatKey, _text: &str) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn send_chat_action(
+            &self,
+            _chat: &ChatKey,
+            _action: crate::telegram::TelegramChatAction,
+        ) -> Result<(), TelegramApiError> {
             Ok(())
         }
 
@@ -357,6 +383,23 @@ mod tests {
             _chat: &ChatKey,
             _draft_id: i64,
             _text: &str,
+            _can_stop: bool,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+
+        async fn send_rich_message(
+            &self,
+            _chat: &ChatKey,
+            _html: &str,
+        ) -> Result<(), TelegramApiError> {
+            Ok(())
+        }
+        async fn send_rich_message_draft(
+            &self,
+            _chat: &ChatKey,
+            _draft_id: i64,
+            _html: &str,
             _can_stop: bool,
         ) -> Result<(), TelegramApiError> {
             Ok(())

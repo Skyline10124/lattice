@@ -32,7 +32,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Args, Debug, Clone, Default)]
 pub(crate) struct RestartArgs {
-    /// 发现旧版会话库时直接升级，跳过终端确认
+    /// 发现旧版会话库或 IM 台账时直接升级，跳过终端确认
     #[arg(long = "upgrade-store")]
     pub(crate) upgrade_store: bool,
 }
@@ -49,7 +49,7 @@ pub(crate) struct InstallArgs {
         value_parser = parse_drain_timeout
     )]
     pub(crate) drain_timeout: DrainTimeout,
-    /// 发现旧版会话库时直接升级，跳过终端确认
+    /// 发现旧版会话库或 IM 台账时直接升级，跳过终端确认
     #[arg(long = "upgrade-store")]
     pub(crate) upgrade_store: bool,
 }

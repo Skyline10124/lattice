@@ -105,6 +105,12 @@ pub(super) fn configuration_requirement(
         lattice_llm::ConfigurationRequirement::ChatgptLogin => {
             lattice_ipc::ConfigurationRequirement::ChatgptLogin
         }
+        lattice_llm::ConfigurationRequirement::VertexClient => {
+            lattice_ipc::ConfigurationRequirement::VertexClient
+        }
+        lattice_llm::ConfigurationRequirement::VertexLogin => {
+            lattice_ipc::ConfigurationRequirement::VertexLogin
+        }
     }
 }
 
@@ -392,6 +398,16 @@ mod tests {
                 lattice_llm::ConfigurationRequirement::ChatgptLogin,
                 lattice_ipc::ConfigurationRequirement::ChatgptLogin,
             ),
+            (
+                "requirement/vertex_client",
+                lattice_llm::ConfigurationRequirement::VertexClient,
+                lattice_ipc::ConfigurationRequirement::VertexClient,
+            ),
+            (
+                "requirement/vertex_login",
+                lattice_llm::ConfigurationRequirement::VertexLogin,
+                lattice_ipc::ConfigurationRequirement::VertexLogin,
+            ),
         ] {
             assert_eq!(
                 configuration_requirement(llm_req),
@@ -431,6 +447,24 @@ mod tests {
                 },
                 lattice_ipc::Availability::Unconfigured {
                     requirement: lattice_ipc::ConfigurationRequirement::ChatgptLogin,
+                },
+            ),
+            (
+                "availability/unconfigured_vertex_client",
+                lattice_llm::Availability::Unconfigured {
+                    requirement: lattice_llm::ConfigurationRequirement::VertexClient,
+                },
+                lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexClient,
+                },
+            ),
+            (
+                "availability/unconfigured_vertex_login",
+                lattice_llm::Availability::Unconfigured {
+                    requirement: lattice_llm::ConfigurationRequirement::VertexLogin,
+                },
+                lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexLogin,
                 },
             ),
             (
@@ -741,6 +775,56 @@ mod tests {
                 ),
             },
             "provider_auth_status/unconfigured_declaration 转换结果不符"
+        );
+        assert_eq!(
+            provider_auth_status(
+                providers_path,
+                lattice_llm::auth::ProviderAuthStatus {
+                    provider: "vertex".to_owned(),
+                    availability: lattice_llm::Availability::Unconfigured {
+                        requirement: lattice_llm::ConfigurationRequirement::VertexClient,
+                    },
+                    email: None,
+                    expires_at: None,
+                },
+            ),
+            lattice_ipc::ProviderAuthStatus {
+                provider: "vertex".to_owned(),
+                availability: lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexClient,
+                },
+                email: None,
+                expires_at: None,
+                diagnostic: Some(
+                    "Vertex OAuth client is not configured; run lattice auth set vertex".to_owned()
+                ),
+            },
+            "provider_auth_status/unconfigured_vertex_client 转换结果不符"
+        );
+        assert_eq!(
+            provider_auth_status(
+                providers_path,
+                lattice_llm::auth::ProviderAuthStatus {
+                    provider: "vertex".to_owned(),
+                    availability: lattice_llm::Availability::Unconfigured {
+                        requirement: lattice_llm::ConfigurationRequirement::VertexLogin,
+                    },
+                    email: None,
+                    expires_at: None,
+                },
+            ),
+            lattice_ipc::ProviderAuthStatus {
+                provider: "vertex".to_owned(),
+                availability: lattice_ipc::Availability::Unconfigured {
+                    requirement: lattice_ipc::ConfigurationRequirement::VertexLogin,
+                },
+                email: None,
+                expires_at: None,
+                diagnostic: Some(
+                    "Vertex is not signed in; run lattice auth login vertex".to_owned()
+                ),
+            },
+            "provider_auth_status/unconfigured_vertex_login 转换结果不符"
         );
 
         let auth_status_full = lattice_llm::auth::AuthStatus {
@@ -1134,7 +1218,8 @@ mod tests {
             assert_eq!(manager.upgrade_store(()).await.unwrap(), expected);
         }
         // 核对提交后的三种结果仍经真实重开产生，比较完整线上字段。
-        for version in [Some(12), Some(10), None] {
+        let current = crate::current_store_format_version();
+        for version in [Some(current), Some(10), None] {
             let dir = tempfile::tempdir().unwrap();
             let layout = lattice_session::StateLayout::in_state_root(dir.path());
             if let Some(version) = version {
@@ -1146,19 +1231,19 @@ mod tests {
             let path = layout.lattice_root().join("lattice.redb");
             let backup = layout.lattice_root().join("lattice.redb.v10.bak");
             let expected = match version {
-                Some(12) => w::StoreUpgradeResult::CommitVerifiedUpgraded {
+                Some(v) if v == current => w::StoreUpgradeResult::CommitVerifiedUpgraded {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                 },
                 Some(10) => w::StoreUpgradeResult::CommitVerifiedNotUpgraded {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                 },
                 None => w::StoreUpgradeResult::CommitOutcomeUnknown {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup.clone(),
                     reason: "会话库尚未初始化".into(),
                     store: Some(Box::new(w::StoreDiagnostic::NotInitialized { path })),
@@ -1169,7 +1254,7 @@ mod tests {
             *manager.upgrade_ops.lock().unwrap() = Some(Arc::new(Reply(Mutex::new(Some(
                 UpgradeResult::CommitUncertain {
                     from_version: 10,
-                    to_version: 12,
+                    to_version: current,
                     backup_path: backup,
                 },
             )))));
