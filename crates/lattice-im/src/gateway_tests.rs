@@ -2435,8 +2435,8 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
         "同一 chat 两份草稿间隔不得小于 1 秒"
     );
 
-    // 无新 SSE 增量，推进虚拟时间 25 秒触发保活草稿刷新
-    tokio::time::advance(Duration::from_secs(25)).await;
+    // 无新 SSE 增量，推进虚拟时间 15 秒触发保活草稿刷新
+    tokio::time::advance(Duration::from_secs(15)).await;
     let drafts3 = io1.wait_draft_count(4).await;
     assert_eq!(drafts3[3].1, inst1_draft_id);
 
@@ -3169,7 +3169,7 @@ async fn acknowledged_commands_redelivered_behind_blocked_head_are_not_reexecute
     harness.shutdown().await;
 }
 
-// 场景 18：使用真实 Service 模拟 30 秒慢草稿超时（超过 25 秒保活间隔），验证草稿循环绝不陷入紧循环且轮次结束立即发送最终回复（ADR §13）
+// 场景 18：使用真实 Service 模拟 30 秒慢草稿超时（超过 15 秒保活间隔），验证草稿循环绝不陷入紧循环且轮次结束立即发送最终回复（ADR §13）
 #[tokio::test(start_paused = true)]
 async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
@@ -3204,13 +3204,13 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     let sse_ping = ": keepalive\n\n";
     let ping_wire = format!("{:X}\r\n{sse_ping}\r\n", sse_ping.len());
 
-    // 1. 首次思考块草稿请求已发出并将耗时 30 秒（超过 25 秒保活间隔）
+    // 1. 首次思考块草稿请求已发出并将耗时 30 秒（超过 15 秒保活间隔）
     io.wait_draft_entered(1).await;
 
     // 2. 分段推进虚拟时间 30 秒（每 15 秒向模型流写入 SSE 注释帧防止模型侧空闲超时），让第 1 次草稿超时返回，
     //    再额外推进 5 秒（共 35 秒）：
-    //    修复前：因发送前记录时间（now=30s >= 0+25s），返回瞬间立即紧循环发起第 2 次 30s 草稿且永不检查终态；
-    //    修复后：以返回时刻为保活基准（下一次保活在 30s+25s=55s），在 35s 时绝不会紧循环重发第 2 次草稿！
+    //    修复前：因发送前记录时间（now=30s >= 0+15s），返回瞬间立即紧循环发起第 2 次 30s 草稿且永不检查终态；
+    //    修复后：以返回时刻为保活基准（下一次保活在 30s+15s=45s），在 35s 时绝不会紧循环重发第 2 次草稿！
     for _ in 0..2 {
         tokio::time::advance(Duration::from_secs(15)).await;
         sock1.write_all(ping_wire.as_bytes()).await.unwrap();
@@ -3226,14 +3226,14 @@ async fn slow_30s_draft_requests_never_livelock_or_block_final_reply_delivery() 
     assert_eq!(
         io.draft_entered_count(),
         1,
-        "30 秒草稿超时返回后不得立即紧循环重发，应等待返回后满 25 秒保活周期"
+        "30 秒草稿超时返回后不得立即紧循环重发，应等待返回后满 15 秒保活周期"
     );
 
-    // 3. 再推进 20 秒到达 55 秒保活点，触发第 2 次 30 秒慢草稿请求进入在途状态
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // 3. 再推进 10 秒到达 45 秒保活点，触发第 2 次 30 秒慢草稿请求进入在途状态
+    tokio::time::advance(Duration::from_secs(5)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
-    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
     io.wait_draft_entered(2).await;
 
     // 4. 在第 2 次 30 秒草稿请求刚进行了 2 秒（尚余 28 秒真实在途阻塞）时，恢复真实时钟并完成模型流：
@@ -3384,9 +3384,9 @@ async fn restores_thinking_draft_on_model_retry_without_restarting_typing() {
     harness.shutdown().await;
 }
 
-// 场景 20：成功慢草稿请求（每次耗时 6 秒）按发起时刻计算 25 秒保活，连续投递间隔严格保持 25 秒（不超过 Telegram 30 秒有效期，ADR §13）
+// 场景 20：成功慢草稿请求（每次耗时 6 秒）按发起时刻计算 15 秒保活，连续投递间隔严格保持 15 秒（不超过 iOS 客户端约 20 秒的草稿过期时间，ADR §13）
 #[tokio::test(start_paused = true)]
-async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
+async fn slow_6s_successful_draft_requests_keep_15s_interval_within_20s_ttl() {
     let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
     let io = Arc::new(FakeTelegramIo::default());
     io.set_slow_draft_behavior(Duration::from_secs(6), Ok(()));
@@ -3432,11 +3432,11 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     assert_eq!(text_drafts[1].2, "<p>长思考期间的草稿预览</p>");
     let t1 = io.draft_timestamps.lock().unwrap()[1];
 
-    // 2. 从 t=12s 再推进 19 秒到达 t=31s（距第 2 次发起满 25 秒），第 3 次保活请求必须准时发起（而非等到 t=37s），并在 t=37s 完成
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // 2. 从 t=12s 再推进 9 秒到达 t=21s（距第 2 次发起满 15 秒），第 3 次保活请求必须准时发起（而非等到 t=27s），并在 t=27s 完成
+    tokio::time::advance(Duration::from_secs(4)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
-    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
     io.wait_draft_entered(3).await;
 
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -3447,21 +3447,21 @@ async fn slow_6s_successful_draft_requests_keep_25s_interval_within_30s_ttl() {
     let interval_1_2 = t2.duration_since(t1);
     assert_eq!(
         interval_1_2,
-        Duration::from_secs(25),
-        "每次成功请求耗时 6 秒时，两次草稿投递间隔必须为 25 秒（小于 30 秒有效期），不得叠加为 31 秒"
+        Duration::from_secs(15),
+        "每次成功请求耗时 6 秒时，两次草稿投递间隔必须为 15 秒（小于 iOS 约 20 秒的过期时间），不得叠加为 21 秒"
     );
 
-    // 3. 再推进 19 秒到达 t=56s，第 4 次保活请求准时发起并在 t=62s 完成，投递间隔同样为 25 秒
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // 3. 再推进 9 秒到达 t=36s，第 4 次保活请求准时发起并在 t=42s 完成，投递间隔同样为 15 秒
+    tokio::time::advance(Duration::from_secs(4)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
-    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
     io.wait_draft_entered(4).await;
 
     tokio::time::advance(Duration::from_secs(6)).await;
     let _ = io.wait_draft_count(4).await;
     let t3 = io.draft_timestamps.lock().unwrap()[3];
-    assert_eq!(t3.duration_since(t2), Duration::from_secs(25));
+    assert_eq!(t3.duration_since(t2), Duration::from_secs(15));
 
     tokio::time::resume();
     let done_frame =
@@ -9319,7 +9319,7 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
     let (gw_stop, gw_task) = harness.spawn_gateway(Arc::clone(&io));
     let chat = chat_key_from_id(PRIVATE_CHAT_ID);
 
-    // 第 1 轮：仅输出隐藏推理，验证立即发出 typing 与思考块草稿、4 秒续发 typing、25 秒保活思考块草稿，
+    // 第 1 轮：仅输出隐藏推理，验证立即发出 typing 与思考块草稿、4 秒续发 typing、15 秒保活思考块草稿，
     // 且首段含正文的草稿成功后立即停止 typing。
     io.push_updates(vec![private_text_update(
         9501,
@@ -9378,11 +9378,11 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
         Duration::from_secs(8)
     );
 
-    // 补足至 25 秒（分段发送 SSE 心跳避免空闲超时）：验证思考块草稿按 25 秒保活且仍不泄露推理
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // 补足至 15 秒（分段发送 SSE 心跳避免空闲超时）：验证思考块草稿按 15 秒保活且仍不泄露推理
+    tokio::time::advance(Duration::from_secs(4)).await;
     sock1.write_all(ping_wire.as_bytes()).await.unwrap();
     sock1.flush().await.unwrap();
-    tokio::time::advance(Duration::from_secs(7)).await;
+    tokio::time::advance(Duration::from_secs(3)).await;
     let keepalive_drafts = io.wait_draft_count(2).await;
     assert_eq!(keepalive_drafts[1].1, round1_draft_id);
     assert_eq!(keepalive_drafts[1].2, "<tg-thinking>思考中…</tg-thinking>");

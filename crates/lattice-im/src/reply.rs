@@ -29,8 +29,9 @@ pub(crate) const MAX_TELEGRAM_MESSAGE_CHARS: usize = 4096;
 /// 单个对话共享的流式草稿最小刷新间隔（每秒至多 1 条）。
 pub(crate) const DRAFT_THROTTLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// 流式草稿正文未变化时的保活刷新周期（早于 Telegram 约 30 秒草稿失效窗口）。
-pub(crate) const DRAFT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+/// 流式草稿正文未变化时的保活刷新周期。iOS 客户端从最后一次更新起约 20 秒就在本地移除草稿
+///（Telegram 文档给出的服务端预览窗口是 30 秒），所以取 15 秒，给网络抖动留余量。
+pub(crate) const DRAFT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// 首字到达前的 `sendChatAction("typing")` 刷新周期（早于 Telegram 约 5 秒输入中状态有效期）。
 pub(crate) const TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
@@ -486,13 +487,13 @@ pub(crate) async fn sleep_or_stop(wait: Duration, stop: &mut watch::Receiver<boo
     }
 }
 
-/// 单轮草稿节流、思考块草稿、重试清空与 25 秒保活状态机。
+/// 单轮草稿节流、思考块草稿、重试清空与 15 秒保活状态机。
 ///
 /// - **思考块草稿**：轮次刚被接受且尚未产出可见正文时，以 `latest_text = ""`、`dirty = true` 立即推送一次
-///   `sendRichMessageDraft` 的思考块与 `can_stop = true`，展示客户端原生思考占位与停止按钮并按 25 秒保活；
+///   `sendRichMessageDraft` 的思考块与 `can_stop = true`，展示客户端原生思考占位与停止按钮并按 15 秒保活；
 ///   若首次发送前已有就绪的非空正文，则直接发送该正文。
 /// - **清空更新**：模型重试或步骤切换产生空快照 `""` 时，回到思考块，替换失败尝试残留正文。
-/// - **成功保活与失败退避分离**：成功请求按**发起时刻** `started_at` 计算 25 秒保活（避免慢请求把耗时叠加到刷新周期而越过 Telegram 30 秒草稿有效期）；
+/// - **成功保活与失败退避分离**：成功请求按**发起时刻** `started_at` 计算 15 秒保活（避免慢请求把耗时叠加到刷新周期而越过 iOS 客户端约 20 秒的草稿过期时间）；
 ///   失败请求不立即重试，按指数退避（及 429 `retry_after`）延迟后续发送，并在保活窗口已过时以失败完成时刻起算下一轮保活，避免慢超时后紧循环。
 struct DraftPacer<'a> {
     chat: &'a ChatKey,
@@ -661,7 +662,7 @@ fn drain_ready_turn_updates(turn: &mut InProcessTurn, pacer: &mut DraftPacer<'_>
 }
 
 /// 驱动单轮流式草稿推送：接单后立即发送思考块草稿（若已有非空正文则直接发送该正文），
-/// 合并节流窗口内的中间快照，并在无新增量时每 25 秒保活刷新。
+/// 合并节流窗口内的中间快照，并在无新增量时每 15 秒保活刷新。
 ///
 /// 首次成功发出**含正文**草稿后立即释放 `typing` 守卫停止输入中续发；若轮次在发出含正文的草稿前结束或收到停机信号，
 /// 退出时自动释放 `typing` 守卫并取消在途慢草稿请求，确保最终回复不被阻塞。
@@ -1614,7 +1615,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn draft_pacer_throttles_to_1s_coalesces_keeps_alive_at_25s_and_truncates_tail() {
+    async fn draft_pacer_throttles_to_1s_coalesces_keeps_alive_at_15s_and_truncates_tail() {
         let start = tokio::time::Instant::now();
         let io = Arc::new(RecordingDraftIo::default());
         let throttles = Arc::new(ChatDraftThrottleMap::default());
@@ -1706,8 +1707,8 @@ mod tests {
             assert_eq!(recorded[1].3, "<p>尾部正文</p>");
         }
 
-        // 正文不再变化，推进 24 秒仍不重发，满 25 秒（即 t=26s）触发保活刷新
-        tokio::time::advance(Duration::from_secs(24)).await;
+        // 正文不再变化，推进 14 秒仍不重发，满 15 秒（即 t=16s）触发保活刷新
+        tokio::time::advance(Duration::from_secs(14)).await;
         tokio::task::yield_now().await;
         assert_eq!(io.drafts.lock().unwrap().len(), 2);
 
@@ -1718,9 +1719,9 @@ mod tests {
             assert_eq!(
                 recorded.len(),
                 3,
-                "无新增量的在途轮次应在 25 秒时保活刷新草稿"
+                "无新增量的在途轮次应在 15 秒时保活刷新草稿"
             );
-            assert_eq!(recorded[2].0.duration_since(start), Duration::from_secs(26));
+            assert_eq!(recorded[2].0.duration_since(start), Duration::from_secs(16));
         }
 
         // 模型重试或步骤切换发出空快照 "" 时，必须发送思考块草稿清除先前残留正文，随后新尝试正文正常发出
@@ -1884,7 +1885,7 @@ mod tests {
         assert_eq!(started0, start);
         pacer.finish_send(started0, true, Ok(())).await;
 
-        // 仍无正文时，25 秒后保活思考块草稿
+        // 仍无正文时，满保活间隔后保活思考块草稿
         assert_eq!(
             pacer.next_deadline().await,
             Some(start + DRAFT_KEEPALIVE_INTERVAL)
@@ -1893,7 +1894,7 @@ mod tests {
         let (preview1, started1) = pacer
             .prepare_send()
             .await
-            .expect("满 25 秒应保活思考块草稿");
+            .expect("满保活间隔应保活思考块草稿");
         assert_eq!(
             preview1.payload,
             DraftPayload::Rich("<tg-thinking>思考中…</tg-thinking>".into())
@@ -1901,7 +1902,7 @@ mod tests {
         assert!(!preview1.has_assistant_text);
         pacer.finish_send(started1, true, Ok(())).await;
 
-        // 200ms 后首字到达，受 1 秒节流约束在 t=26s 发出
+        // 200ms 后首字到达，受 1 秒节流约束，在上一次保活后满 1 秒发出
         tokio::time::advance(Duration::from_millis(200)).await;
         pacer.record_snapshot("首字正文".into());
         assert_eq!(
