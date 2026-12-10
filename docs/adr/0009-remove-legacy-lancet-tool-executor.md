@@ -4,7 +4,7 @@ status: accepted
 
 # ADR 0009：从 LATTICE 剥离旧 LANCET，工具执行收窄为 `ToolExecutor`
 
-- 部分被取代：ADR 0012（第 4 节与归属中为项目绑定保留的 `ProjectStoreKey` 改为规范项目路径；范围见 ADR 0012 的[与其他 ADR 的关系](0012-backend-owns-session-settings.md#与其他-adr-的关系)）
+- 部分被取代：ADR 0012（第 4 节与归属中为项目绑定保留的 `ProjectStoreKey` 改为规范项目路径；范围见 ADR 0012 的[与其他 ADR 的关系](0012-backend-owns-session-settings.md#与其他-adr-的关系)）；ADR 0016（第 2 节中生产执行器 `NoTools` 与 `open_turn` 的工作区参数：生产执行器改为 `act` 执行器，`open_turn` 改接节点名，`Cancelled` 与 `Deadline` 写入终态，子调用由协调层提交；范围见 ADR 0016 的[与其他 ADR 的关系](0016-context-exchange-protocol.md#与其他-adr-的关系)）
 
 ## 背景
 

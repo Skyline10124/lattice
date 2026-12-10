@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR 0016：上下文交换协议 CXP 与 LATTICE 侧的 `act`
