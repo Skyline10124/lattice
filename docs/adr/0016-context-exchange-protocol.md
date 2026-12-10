@@ -53,7 +53,7 @@ status: proposed
 - 2026-12-07：CXP v2 删除 `execute` 的 `labels`（“删掉吧”）。
 - 2026-12-07：每个操作作用于恰好一个句柄，句柄不作普通参数，文档与线上字段不用“接收者”一词；CXP 节点在 LATTICE 中只用一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
 - 2026-12-08：执行器拆成两层：CXP 网关只管节点，像 `lattice-llm` 一样由 `lattice-server` 直接依赖；`act` 执行器在 `lattice-server` 中实现 `ToolExecutor`，以子进程启动 `lattice-act`，`lattice-server` 不依赖 `lattice-act`（“ok”）。
-- 2026-12-10：节点与会话解耦（“节点是节点，会话是会话”）：会话不经工作区路径、也不经 agent profile 选择节点，而在会话设置中保存节点名单；新会话的默认名单在 `~/.lattice/nodes.toml` 的 `default`（“给 default”）；节点监听 `~/.lattice/nodes/<名字>.sock`，名字只在套接字的文件名里定义一次；去掉会话的工作区绑定另立 ADR（“另立 ADR”）。
+- 2026-12-10：节点与会话解耦（“节点是节点，会话是会话”）：会话不经工作区路径、也不经 agent profile 选择节点，而在会话设置中保存节点名单；新会话的默认名单在 `~/.lattice/nodes.toml` 的 `default`（“给 default”）；节点监听 `~/.lattice/nodes/<名字>.sock`，名字只在套接字的文件名里定义一次；去掉会话的工作区绑定另立 ADR（“另立 ADR”），即 ADR 0017；项目内的 profile 随之不再读取（“只读全局 profile”）。
 
 决策各节的方向在 2026-12-03 至 12-06 的逐题问答中经维护者确认；上限数值、投影形状等细节由本 ADR 补充。
 
@@ -514,7 +514,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 - 审批、`seam` 的运行时拦截与跨 CXP 节点的污点追踪。
 - 逐项记录 `proc.run` 子进程对可写目录的写入（lancet 的已知缺口）。
 - 按槽位推送视图：先整条推，测出问题再优化。
-- 去掉会话的工作区绑定（Session 记录的项目路径、项目绑定核对、项目内的 agent profile、IPC 与 IM 配置中的 `workspace`）：另立 ADR。本 ADR 中节点的选择不依赖工作区。
+- 去掉会话的工作区绑定（Session 记录的项目路径、项目绑定核对、项目内的 agent profile、IPC 与 IM 配置中的 `workspace`）：ADR 0017（提议中）。本 ADR 中节点的选择不依赖工作区。
 - TUI 的节点选择面板（`/nodes`）：`--nodes` 与 `configure` 已能选择节点，面板后续再加。
 - 合并两个仓库。
 - 批次中无效调用（含本轮目录之外的工具名）的反馈与继续，以及统一的模型反馈文案：#220。
@@ -555,7 +555,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `act` 在后台进程内运行（#309 的前提） | `starlark` 进入后台的依赖闭包；解释器失控会拖垮后台，取消无法强制打断，内存没有硬上限 |
 | 解释器仍用 WASM 组件 | 与进程边界重复；`wasmtime` 回到 LATTICE（ADR 0009 第 1 节已移除）；原生进程启动更快 |
 | agent profile 选择 CXP 节点 | 节点由用户运行，与 agent 无关；换 agent 会改变 CXP 挂载 |
-| 按工作区路径映射选择节点（`nodes.toml` 的 `[[workspace]]`） | 会话的路径绑定将由另立的 ADR 去掉，映射随之重写；目录授权在节点配置与映射表中各声明一次；路径写法不规范时静默匹配不上 |
+| 按工作区路径映射选择节点（`nodes.toml` 的 `[[workspace]]`） | 会话的路径绑定将由 ADR 0017 去掉，映射随之重写；目录授权在节点配置与映射表中各声明一次；路径写法不规范时静默匹配不上 |
 | 按节点报告的目录反推会话用哪些节点 | 开轮要先连接并 `describe` 全部节点才知道谁覆盖会话根，不相干的节点不可用也会拖垮整轮（不静默去掉的规则）；目录不在项目里的节点永远匹配不上 |
 | 所有会话挂载全部节点 | 节点授予写与执行，应按会话需要给；每个 CXP 挂载的方法与技能索引进每个请求的 `act` 说明，每轮付 token；任一 CXP 挂载不可用整轮拒绝，一个节点停了会让所有会话提交失败 |
 | 在 `nodes.toml` 中列节点与套接字（`[nodes.<名字>] socket`） | 套接字路径在节点配置与 `nodes.toml` 中各写一遍，两处必须一致；约定目录下的文件名就是节点名，只定义一次 |
@@ -643,7 +643,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | [ADR 0010 第 4 节](0010-protocol-adapters-and-configured-providers.md#4-全局配置与凭据) | 扩展：配置目录增加 `nodes.toml` 与 `nodes/`；项目目录不提供 CXP 节点 |
 | [ADR 0011 第 3 节](0011-im-gateway-inside-backend.md#3-后台由-systemd-user-service-托管) | 修订：unit 增加 `KillMode=mixed`，停机时 SIGTERM 只发给后台主进程；后台退出后，systemd 以 SIGKILL 回收残留的 `lattice-act` |
 | [ADR 0011 第 14 节](0011-im-gateway-inside-backend.md#14-工具) | 落实：IM 发起的轮次按 `im/config.toml` 的 `nodes` 使用 CXP 节点，不按发送者区分 |
-| [ADR 0012](0012-backend-owns-session-settings.md) | 扩展：会话设置增加 `nodes`，`configure` 请求增加 `nodes`；会话的项目绑定不变，去掉它另立 ADR |
+| [ADR 0012](0012-backend-owns-session-settings.md) | 扩展：会话设置增加 `nodes`，`configure` 请求增加 `nodes`；会话的项目绑定不变，ADR 0017 去掉它 |
 | [ADR 0014](0014-model-context-domain.md) | 扩展：工具结果的投影增加 `effects`；ContextOp 不能改写它 |
 | [ADR 0015 第 2 节](0015-retain-sessions-across-store-format-upgrades.md#2-每次升版登记一份转换) | 沿用：升版时登记转换 |
 | lancet ADR 0001、0002 | 部分由 lancet ADR 0004 取代：协议移入本仓库，`act` 移到 LATTICE |
