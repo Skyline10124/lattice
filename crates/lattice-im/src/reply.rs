@@ -1,7 +1,7 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 首字前 `typing` 状态续发、流式草稿节流保活、活跃草稿停止按钮映射、最终回复组装与可靠重试发送。
+//! 首字前 `typing` 状态续发、思考块草稿与流式草稿节流保活、活跃草稿停止按钮映射、最终回复组装、4096 字符三级切分与可靠重试发送。
 
 use std::{
     collections::BTreeMap,
@@ -41,6 +41,8 @@ const MAX_TYPING_BACKOFF: Duration = Duration::from_secs(30);
 const INITIAL_SEND_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_SEND_BACKOFF: Duration = Duration::from_secs(30);
 
+const THINKING_DRAFT_HTML: &str = "<tg-thinking>思考中…</tg-thinking>";
+
 /// 截取纯文本草稿的末尾至多 4096 个 Unicode 字符。
 pub(crate) fn truncate_plain_draft_tail(text: &str) -> String {
     let start = text
@@ -51,16 +53,21 @@ pub(crate) fn truncate_plain_draft_tail(text: &str) -> String {
     text[start..].to_owned()
 }
 
-/// 一次待发的草稿：富消息 HTML，或富草稿被拒后降级的纯文本尾部。
 #[derive(Debug, PartialEq, Eq)]
 enum DraftPayload {
     Rich(String),
     Plain(String),
 }
 
-impl DraftPayload {
+#[derive(Debug, PartialEq, Eq)]
+struct PreparedDraft {
+    payload: DraftPayload,
+    has_assistant_text: bool,
+}
+
+impl PreparedDraft {
     fn was_rich(&self) -> bool {
-        matches!(self, Self::Rich(_))
+        matches!(self.payload, DraftPayload::Rich(_))
     }
 
     async fn send(
@@ -69,9 +76,11 @@ impl DraftPayload {
         chat: &ChatKey,
         draft_id: i64,
     ) -> Result<(), TelegramApiError> {
-        match self {
-            Self::Rich(html) => io.send_rich_message_draft(chat, draft_id, html, true).await,
-            Self::Plain(text) => io.send_message_draft(chat, draft_id, text, true).await,
+        match &self.payload {
+            DraftPayload::Rich(html) => {
+                io.send_rich_message_draft(chat, draft_id, html, true).await
+            }
+            DraftPayload::Plain(text) => io.send_message_draft(chat, draft_id, text, true).await,
         }
     }
 }
@@ -477,10 +486,12 @@ pub(crate) async fn sleep_or_stop(wait: Duration, stop: &mut watch::Receiver<boo
     }
 }
 
-/// 单轮草稿节流、重试清空与 25 秒保活状态机。
+/// 单轮草稿节流、思考块草稿、重试清空与 25 秒保活状态机。
 ///
-/// - **无可见正文不发草稿**：快照为空或只有空白时（首字之前，或模型重试清空后）不发送草稿，也不排保活；
-///   已发出的旧草稿不再刷新，由 Telegram 在约 30 秒后自行失效，新的可见正文到达后再按节流发出。
+/// - **思考块草稿**：轮次刚被接受且尚未产出可见正文时，以 `latest_text = ""`、`dirty = true` 立即推送一次
+///   `sendRichMessageDraft` 的思考块与 `can_stop = true`，展示客户端原生思考占位与停止按钮并按 25 秒保活；
+///   若首次发送前已有就绪的非空正文，则直接发送该正文。
+/// - **清空更新**：模型重试或步骤切换产生空快照 `""` 时，回到思考块，替换失败尝试残留正文。
 /// - **成功保活与失败退避分离**：成功请求按**发起时刻** `started_at` 计算 25 秒保活（避免慢请求把耗时叠加到刷新周期而越过 Telegram 30 秒草稿有效期）；
 ///   失败请求不立即重试，按指数退避（及 429 `retry_after`）延迟后续发送，并在保活窗口已过时以失败完成时刻起算下一轮保活，避免慢超时后紧循环。
 struct DraftPacer<'a> {
@@ -502,7 +513,7 @@ impl<'a> DraftPacer<'a> {
             draft_id,
             throttles,
             latest_text: String::new(),
-            dirty: false,
+            dirty: true,
             plain_only: false,
             last_sent_at: None,
             consecutive_failures: 0,
@@ -534,33 +545,41 @@ impl<'a> DraftPacer<'a> {
         }
     }
 
-    /// 当前快照对应的草稿；没有可见正文时为 `None`。
-    fn visible_draft(&self) -> Option<DraftPayload> {
-        if self.plain_only {
-            (!self.latest_text.trim().is_empty())
-                .then(|| DraftPayload::Plain(truncate_plain_draft_tail(&self.latest_text)))
-        } else {
-            select_rich_draft_tail(&self.latest_text).map(DraftPayload::Rich)
-        }
-    }
-
-    async fn prepare_send(&mut self) -> Option<(DraftPayload, tokio::time::Instant)> {
+    async fn prepare_send(&mut self) -> Option<(PreparedDraft, tokio::time::Instant)> {
         match self.backoff {
             DeadlineBound::Ready => {}
             DeadlineBound::Until(until) if tokio::time::Instant::now() >= until => {}
             DeadlineBound::Until(_) | DeadlineBound::Indefinite => return None,
         }
-        let Some(draft) = self.visible_draft() else {
-            self.dirty = false;
-            self.last_sent_at = None;
-            return None;
-        };
         if !self.throttles.try_claim_now(self.chat).await {
             return None;
         }
         let started_at = tokio::time::Instant::now();
+        let preview = if self.plain_only {
+            let has_assistant_text = !self.latest_text.trim().is_empty();
+            let text = if has_assistant_text {
+                truncate_plain_draft_tail(&self.latest_text)
+            } else {
+                String::new()
+            };
+            PreparedDraft {
+                payload: DraftPayload::Plain(text),
+                has_assistant_text,
+            }
+        } else {
+            match select_rich_draft_tail(&self.latest_text) {
+                Some(html) => PreparedDraft {
+                    payload: DraftPayload::Rich(html),
+                    has_assistant_text: true,
+                },
+                None => PreparedDraft {
+                    payload: DraftPayload::Rich(THINKING_DRAFT_HTML.into()),
+                    has_assistant_text: false,
+                },
+            }
+        };
         self.dirty = false;
-        Some((draft, started_at))
+        Some((preview, started_at))
     }
 
     async fn finish_send(
@@ -641,9 +660,10 @@ fn drain_ready_turn_updates(turn: &mut InProcessTurn, pacer: &mut DraftPacer<'_>
     }
 }
 
-/// 驱动单轮流式草稿推送：首段可见正文出现后才开始发送，合并节流窗口内的中间快照，并在无新增量时每 25 秒保活刷新。
+/// 驱动单轮流式草稿推送：接单后立即发送思考块草稿（若已有非空正文则直接发送该正文），
+/// 合并节流窗口内的中间快照，并在无新增量时每 25 秒保活刷新。
 ///
-/// 首次成功发出草稿后立即释放 `typing` 守卫停止输入中续发；若轮次在发出草稿前结束或收到停机信号，
+/// 首次成功发出**含正文**草稿后立即释放 `typing` 守卫停止输入中续发；若轮次在发出含正文的草稿前结束或收到停机信号，
 /// 退出时自动释放 `typing` 守卫并取消在途慢草稿请求，确保最终回复不被阻塞。
 /// 草稿发送失败仅记录调试日志且不重试，等待下一次正文更新或保活周期刷新。
 pub(crate) async fn drive_turn_drafts(
@@ -703,7 +723,7 @@ pub(crate) async fn drive_turn_drafts(
             }
         };
 
-        if send_res.is_ok() {
+        if send_res.is_ok() && preview.has_assistant_text {
             typing.take();
         }
         pacer
@@ -1703,24 +1723,28 @@ mod tests {
             assert_eq!(recorded[2].0.duration_since(start), Duration::from_secs(26));
         }
 
-        // 模型重试或步骤切换发出空快照 "" 时，驱动循环既不发空草稿也不保活旧草稿，新尝试正文到达后正常发出
+        // 模型重试或步骤切换发出空快照 "" 时，必须发送思考块草稿清除先前残留正文，随后新尝试正文正常发出
         tokio::time::advance(Duration::from_secs(1)).await;
         tx.send(String::new()).unwrap();
         tokio::task::yield_now().await;
-        tokio::time::advance(DRAFT_KEEPALIVE_INTERVAL * 2).await;
-        tokio::task::yield_now().await;
-        assert_eq!(
-            io.drafts.lock().unwrap().len(),
-            3,
-            "空快照既不得发送草稿，也不得再保活旧草稿"
-        );
+        {
+            let recorded = io.drafts.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                4,
+                "重试产生空快照时必须向 Telegram 发送思考块草稿"
+            );
+            assert_eq!(recorded[3].3, "<tg-thinking>思考中…</tg-thinking>");
+            assert!(recorded[3].5);
+        }
 
+        tokio::time::advance(Duration::from_secs(1)).await;
         tx.send("重试后新正文".into()).unwrap();
         tokio::task::yield_now().await;
         {
             let recorded = io.drafts.lock().unwrap();
-            assert_eq!(recorded.len(), 4);
-            assert_eq!(recorded[3].3, "<p>重试后新正文</p>");
+            assert_eq!(recorded.len(), 5);
+            assert_eq!(recorded[4].3, "<p>重试后新正文</p>");
         }
 
         drop(tx);
@@ -1843,51 +1867,69 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn draft_pacer_sends_nothing_without_visible_text_and_stops_keepalive_after_clear() {
+    async fn draft_pacer_emits_initial_thinking_draft_and_keeps_alive_before_first_text() {
         let start = tokio::time::Instant::now();
         let throttles = ChatDraftThrottleMap::default();
         let chat = ChatKey::from_platform_id("tg", "701");
         let mut pacer = DraftPacer::new(&chat, 9, &throttles);
 
-        // 首字前没有待发草稿；空白快照既不发送也不排保活
-        assert_eq!(pacer.next_deadline().await, None);
-        pacer.record_snapshot(String::new());
-        assert_eq!(pacer.next_deadline().await, None);
-        pacer.record_snapshot(" \n".into());
+        // 未收到任何文本快照时，t=0 立即准备发送思考块草稿 ""
         assert_eq!(pacer.next_deadline().await, Some(start));
-        assert!(pacer.prepare_send().await.is_none());
-        assert_eq!(pacer.next_deadline().await, None);
-
-        // 首个可见正文立即发出
-        pacer.record_snapshot("首字正文".into());
-        assert_eq!(pacer.next_deadline().await, Some(start));
-        let (draft0, started0) = pacer.prepare_send().await.expect("首字正文应立即发出");
-        assert_eq!(draft0, DraftPayload::Rich("<p>首字正文</p>".into()));
+        let (preview0, started0) = pacer.prepare_send().await.expect("应立即发送思考块草稿");
+        assert_eq!(
+            preview0.payload,
+            DraftPayload::Rich("<tg-thinking>思考中…</tg-thinking>".into())
+        );
+        assert!(!preview0.has_assistant_text);
         assert_eq!(started0, start);
         pacer.finish_send(started0, true, Ok(())).await;
 
-        // 无新增量时 25 秒后保活同一正文
+        // 仍无正文时，25 秒后保活思考块草稿
         assert_eq!(
             pacer.next_deadline().await,
             Some(start + DRAFT_KEEPALIVE_INTERVAL)
         );
         tokio::time::advance(DRAFT_KEEPALIVE_INTERVAL).await;
-        let (draft1, started1) = pacer.prepare_send().await.expect("满 25 秒应保活草稿");
-        assert_eq!(draft1, DraftPayload::Rich("<p>首字正文</p>".into()));
+        let (preview1, started1) = pacer
+            .prepare_send()
+            .await
+            .expect("满 25 秒应保活思考块草稿");
+        assert_eq!(
+            preview1.payload,
+            DraftPayload::Rich("<tg-thinking>思考中…</tg-thinking>".into())
+        );
+        assert!(!preview1.has_assistant_text);
         pacer.finish_send(started1, true, Ok(())).await;
 
-        // 模型重试清空快照：不发空草稿，也不再保活已发出的草稿
-        tokio::time::advance(Duration::from_secs(2)).await;
-        pacer.record_snapshot(String::new());
+        // 200ms 后首字到达，受 1 秒节流约束在 t=26s 发出
+        tokio::time::advance(Duration::from_millis(200)).await;
+        pacer.record_snapshot("首字正文".into());
+        assert_eq!(
+            pacer.next_deadline().await,
+            Some(started1 + DRAFT_THROTTLE_INTERVAL)
+        );
         assert!(pacer.prepare_send().await.is_none());
-        assert_eq!(pacer.next_deadline().await, None);
 
-        // 新正文到达后在节流窗口外立即发出
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let (preview2, started2) = pacer.prepare_send().await.expect("满 1 秒应发出首字正文");
+        assert_eq!(
+            preview2.payload,
+            DraftPayload::Rich("<p>首字正文</p>".into())
+        );
+        assert!(preview2.has_assistant_text);
+        pacer.finish_send(started2, true, Ok(())).await;
+
+        // 超过 1 秒后再次收到新正文，立即发出
+        tokio::time::advance(Duration::from_secs(2)).await;
         pacer.record_snapshot("后续正文".into());
         let now = tokio::time::Instant::now();
         assert_eq!(pacer.next_deadline().await, Some(now));
-        let (draft2, _) = pacer.prepare_send().await.expect("节流窗口外应立即发送");
-        assert_eq!(draft2, DraftPayload::Rich("<p>后续正文</p>".into()));
+        let (preview3, _) = pacer.prepare_send().await.expect("节流窗口外应立即发送");
+        assert_eq!(
+            preview3.payload,
+            DraftPayload::Rich("<p>后续正文</p>".into())
+        );
+        assert!(preview3.has_assistant_text);
     }
 
     #[test]
@@ -2002,9 +2044,8 @@ mod tests {
         let chat = ChatKey::from_platform_id("tg", "705");
         let throttles = ChatDraftThrottleMap::default();
         let mut pacer = DraftPacer::new(&chat, 55, &throttles);
-        pacer.record_snapshot("**首段**".into());
-        let (rich, started) = pacer.prepare_send().await.unwrap();
-        assert_eq!(rich, DraftPayload::Rich("<p><b>首段</b></p>".into()));
+        let (thinking, started) = pacer.prepare_send().await.unwrap();
+        assert!(!thinking.has_assistant_text);
         pacer
             .finish_send(
                 started,
@@ -2016,13 +2057,15 @@ mod tests {
             )
             .await;
         tokio::time::advance(DRAFT_THROTTLE_INTERVAL).await;
-        let (plain, started) = pacer.prepare_send().await.unwrap();
-        assert_eq!(plain, DraftPayload::Plain("**首段**".into()));
+        let (empty, started) = pacer.prepare_send().await.unwrap();
+        assert_eq!(empty.payload, DraftPayload::Plain(String::new()));
+        assert!(!empty.has_assistant_text);
         pacer.finish_send(started, false, Ok(())).await;
         pacer.record_snapshot(format!("**头部{}", "🎉".repeat(4096)));
         tokio::time::advance(DRAFT_THROTTLE_INTERVAL).await;
         let (tail, _) = pacer.prepare_send().await.unwrap();
-        assert_eq!(tail, DraftPayload::Plain("🎉".repeat(4096)));
+        assert_eq!(tail.payload, DraftPayload::Plain("🎉".repeat(4096)));
+        assert!(tail.has_assistant_text);
     }
 
     #[tokio::test(start_paused = true)]

@@ -163,9 +163,10 @@ sequenceDiagram
     IM->>SV: submit(trigger_channel="im/telegram:<chat_id>")
     SV-->>IM: InProcessTurn
     IM->>LG: 首条改为 Accepted
+    IM->>TG: sendRichMessageDraft（尚无可见正文时推送思考块，带停止按钮）
     loop 轮次执行期间
         SV-->>IM: 助手正文快照
-        IM->>TG: sendRichMessageDraft（有可见正文才发送，带停止按钮；同一对话每秒至多 1 条；首个草稿送达后停止 typing）
+        IM->>TG: sendRichMessageDraft（同一对话每秒至多 1 条；首个含正文的草稿送达后停止 typing）
     end
     SV-->>IM: 结局
     IM->>TG: sendRichMessage（按序发送最终回复的全部分片）
@@ -195,8 +196,8 @@ sequenceDiagram
    - `Registered` 找回到已接受时改为 `Accepted` 并补发最终回复；找回到不存在时回复该消息未被执行并记 `DeliveredTurn`；在途或暂时错误时退避重试。
    - `Accepted` 恢复时等待结局并发送最终回复，不补发草稿与 `typing`。
 5. **即时反馈与停止按钮**
-   - 合法图片在快筛通过后、纯文本在提交成功后开始发送 `typing`，持续到首个草稿送达、轮次结束或停机；未授权消息、命令、被拒的媒体与 `Busy` 不发送。`typing` 失败只影响自身，不影响草稿与回复。
-   - 草稿从首段可见正文起推送，此前只有 `typing`，要取消用 `/cancel`。草稿带停止按钮；收到停止生成事件时，按对话与草稿找到在途轮次并取消，回复与 `/cancel` 相同；找不到（已收尾或跨实例）时不回复。
+   - 合法图片在快筛通过后、纯文本在提交成功后开始发送 `typing`，持续到首个含正文的草稿送达、轮次结束或停机；未授权消息、命令、被拒的媒体与 `Busy` 不发送。`typing` 失败只影响自身，不影响草稿与回复。
+   - 轮次进入草稿循环时尚无正文，先推送带停止按钮的思考块（`<tg-thinking>` 占位）。收到停止生成事件时，按对话与草稿找到在途轮次并取消，回复与 `/cancel` 相同；找不到（已收尾或跨实例）时不回复。
 6. **Markdown、切分与发送错误**
    - 实时草稿与最终回复（含恢复补发）的助手正文以 Telegram 富消息发送。网关只生成白名单标签的 HTML：GFM 的块与行内样式映射为对应标签，模型文字一律转义，原始 HTML 按文字显示，图片按链接处理而不加载，链接只接受 `http`、`https`、`mailto` 与 `tg`。内置命令、错误与拒绝提示保持纯文本。
    - `Completed` 带 notice 时，把脱敏单行说明按等级以纯文本尾注附在正文后（`［警告：…］`、`［错误：…］` 或 `［…］`）；正文与尾注都为空时回复本轮未输出文本正文。其他结局回复纯文本说明，见[关闭 Step 与 Turn](session/steps.md#关闭-step-与-turn)。

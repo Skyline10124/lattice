@@ -2235,7 +2235,7 @@ mod tests {
             ),
             (
                 "sendRichMessageDraft",
-                r#"{"chat_id":42,"draft_id":7,"rich_message":{"html":"<p>草稿</p>"},"can_stop":true}"#,
+                r#"{"chat_id":42,"draft_id":7,"rich_message":{"html":"<tg-thinking>思考中…</tg-thinking>"},"can_stop":true}"#,
             ),
         ] {
             let (base, srv) = serve_ok_once().await;
@@ -2271,7 +2271,7 @@ mod tests {
                             &base,
                             &chat,
                             7,
-                            "<p>草稿</p>",
+                            "<tg-thinking>思考中…</tg-thinking>",
                             true,
                         )
                         .await
