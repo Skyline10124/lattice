@@ -79,7 +79,7 @@ status: active
 
 一次 provider 请求是一次尝试，以 TurnId、步骤序号与尝试序号标识。HTTP 层对 provider 明确没有处理的请求的重发（例如复用的连接在发出前已被服务端关闭）计入同一次尝试，只在日志中留下记录。
 
-协调层先在 Step 节点新增这次尝试并提交，此时它是 `Sent`，停在这里的结论为 `Stopped { ProcessExit }`；再让 ModelStepDriver 打开和消费流。请求结束时，把尝试推进到 `Ended`，带上实际终态：
+协调层先在 Step 节点新增这次尝试并提交，此时它是 `Sent`，停在这里的结论为 `Stopped { ProcessExit }`；再让 ModelStepDriver 打开和消费流。请求结束时，把尝试推进到 `Ended`，带上实际的结束方式 `AttemptEnd`：
 
 ```text
 AttemptEnd = Completed { step, finish_reason }
@@ -99,11 +99,11 @@ cause = ProviderError { retryable }
 
 | 尝试结果 | 保存什么及下一动作 |
 | --- | --- |
-| `ProviderError { retryable: true }`，该步骤尝试预算未尽 | 同一事务写入终态与等待时长，等待后以下一尝试序号请求。等待取冻结的指数退避与 provider 建议等待中较长者；退避上限不约束建议等待。已收到多少流内容不影响重试资格。等待期间收到取消或 deadline 已到时不再发起请求，按[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)以相应原因停止 |
-| 不可重试，或可重试但尝试预算已尽 | 写入终态，同一事务以 `Stop` 关闭 Step，Turn 随之关闭，`cause` 取自该尝试 |
+| `ProviderError { retryable: true }`，该步骤尝试预算未尽 | 同一事务写入结束方式与等待时长，等待后以下一尝试序号请求。等待取冻结的指数退避与 provider 建议等待中较长者；退避上限不约束建议等待。已收到多少流内容不影响重试资格。等待期间收到取消或 deadline 已到时不再发起请求，按[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)以相应原因停止 |
+| 不可重试，或可重试但尝试预算已尽 | 写入结束方式，同一事务以 `Stop` 关闭 Step，Turn 随之关闭，`cause` 取自该尝试 |
 | provider 建议等待超过 60 秒，或不短于 Turn 剩余时间 | 记为不可重试的 `ProviderError`，立即以 `Stop` 关闭，不截短等待后重发；诊断保留 provider 的原因与建议等待，用户看到的是限流而不是超时 |
-| `Completed`，回复无工具调用 | 尝试终态、回复与 Step 的 `Finish` 关闭同一事务写入 |
-| `Completed`，回复含工具调用 | 尝试终态、完整回复与调用槽位同一事务写入，进入[调用槽位](steps.md#调用槽位)的执行 |
+| `Completed`，回复无工具调用 | 尝试的结束方式、回复与 Step 的 `Finish` 关闭同一事务写入 |
+| `Completed`，回复含工具调用 | 尝试的结束方式、完整回复与调用槽位同一事务写入，进入[调用槽位](steps.md#调用槽位)的执行 |
 | 完整输出的批次校验失败 | 写入 `InvalidBatch`，整批拒绝、不重试，以 `Stop` 关闭 |
 | 进程退出，实际结果未保存 | 尝试停在 `Sent`，Step 停在 `Requesting`，结论都是进程退出，见[执行者消失后的 Turn](recovery.md#执行者消失后的-turn) |
 

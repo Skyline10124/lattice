@@ -13,7 +13,7 @@ Step 节点保存这一步的全部内容：
 | 部分 | 内容 |
 | --- | --- |
 | `progress` | 这一步最后到达的阶段；`Closed` 带结束方式 `end` |
-| 尝试 | 按尝试序号排列的各次模型请求：来源（协议与 provider `id`）、用量、用量完整性判定、费用估算与 `progress`，`Ended` 带终态与诊断；安排了重试的尝试另有等待时长 |
+| 尝试 | 按尝试序号排列的各次模型请求：来源（协议与 provider `id`）、用量、用量完整性判定、费用估算与 `progress`，`Ended` 带结束方式与诊断；安排了重试的尝试另有等待时长 |
 | 回复 | 完整模型回复；还没有完整回复时为空 |
 | 槽位 | 回复中每个工具调用一个，顺序与回复一致：调用的身份与 `progress`，`Terminal` 带结构化工具结果 |
 | 推进时间 | 最后一次推进这一步的时间 |
@@ -28,8 +28,8 @@ StepEnd = Continue | Finish | Stop { cause }
 | --- | --- | --- |
 | 接受 | 本轮的 `Input` 节点与图片（仅 `submit`）、配置表中尚无的配置、带 `turn_start` 的预留第 0 步与 TurnId 索引，见[请求接受](acceptance.md#请求接受) | Step `Reserved` |
 | 开始请求 | Step 推进到 `Requesting`；新增一次尝试，`Sent` | 等待 provider |
-| 尝试停止 | 该尝试推进到 `Ended`，带实际终态与诊断；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
-| 登记调用 | 该尝试以 `Completed` 推进到 `Ended`；写入完整回复；每个调用一个槽位，`Registered`；写入 InvocationId 索引；Step 推进到 `Executing` | `Executing` |
+| 尝试停止 | 该尝试推进到 `Ended`，带实际的结束方式与诊断；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
+| 登记调用 | 该尝试推进到 `Ended`，结束方式为 `Completed`；写入完整回复；每个调用一个槽位，`Registered`；写入 InvocationId 索引；Step 推进到 `Executing` | `Executing` |
 | 调用开始 | 一个槽位推进到 `Started` | 等待执行器返回 |
 | 调用返回 | 一个槽位推进到 `Terminal`，带工具结局与载荷 | 下一调用或关闭 Step |
 | 关闭 Step | Step 推进到 `Closed`，带实际的结束方式；无工具调用的回复同时写入 `Completed` 与回复；`Continue` 时同一事务预留下一个 Step 并前移当前位置 | 下一 Step 或 Turn 结束 |
@@ -67,7 +67,7 @@ stateDiagram-v2
 
 1. 检查取消与本轮 deadline，把该槽位推进到 `Started` 并提交。从这时起，它停下时的结论是 `Indeterminate(NoResult)`。这是“可能已执行”的保守边界：它不证明执行器已开始或外部效果已发生，但越过它之后不能仅凭没有结果推定未执行。
 2. 把调用连同取消标志与本轮 deadline 交给工具执行器，取得它的返回。
-3. 执行器因调用期间到达 deadline 返回 `Deadline` 时，不写槽位终态，直接以 `Stop { Deadline }` 关闭 Step，槽位留在 `Started`（[ADR 0009](../../adr/0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor)）。其他返回把该槽位推进到 `Terminal` 并提交，写入结局与载荷。
+3. 执行器因调用期间到达 deadline 返回 `Deadline` 时，不把槽位推进到 `Terminal`，直接以 `Stop { Deadline }` 关闭 Step，槽位留在 `Started`（[ADR 0009](../../adr/0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor)）。其他返回把该槽位推进到 `Terminal` 并提交，写入结局与载荷。
 
 每个槽位任何时刻都有一种结局，以及按结局确定形状的载荷：`Terminal` 的槽位保存它们，其他阶段由阶段确定。结局与[模型尝试](acceptance.md#模型请求与执行预算)一样分两维：结局是结束形状，原因放在载荷的 `ToolError` 或 `IndeterminateCause` 里。判定只看槽位到达了哪个阶段，以及执行器返回了什么。
 
@@ -141,7 +141,7 @@ Step 没有到达 `Closed` 时，它的结束方式是所在阶段的结论：`S
 
 **用量汇总。** Turn、当前路径与全会话的用量都由各次尝试汇总得出，读取时计算，不补写旧尝试：
 
-- 每次尝试保存五项可选计数（输入、缓存读、缓存写、输出与其中的推理）、用量完整性判定（`usage_kind`，见[用量与价格表的比对](../llm/usage.md#用量与价格表的比对)）与可选的费用估算 `{ usd, exact }`。开始请求时判定为 `partial`、费用未知，请求结束时与实际进度同事务写入模型网关的结果；没有终态的 `Sent` 尝试保持 `partial` 与未知费用。
+- 每次尝试保存五项可选计数（输入、缓存读、缓存写、输出与其中的推理）、用量完整性判定（`usage_kind`，见[用量与价格表的比对](../llm/usage.md#用量与价格表的比对)）与可选的费用估算 `{ usd, exact }`。开始请求时判定为 `partial`、费用未知，请求结束时与实际进度同事务写入模型网关的结果；停在 `Sent` 的尝试保持 `partial` 与未知费用。
 - 汇总带 `attempts` 与 `partial_attempts`。五项计数各有 `known`（已报告计数的小计）、`complete` 与 `overflowed`：`complete` 表示没有未报告的尝试且未溢出，与该项有没有单价无关。费用汇总有 `known`、`unknown_attempts` 与 `overflowed`。有尝试而某项全未知时小计为 null，明确的零保留为 0；没有尝试时是空和，费用为 `{usd:0, exact:true}`，由 `attempts=0` 区别于未知。`Sent` 计入尝试，`Reserved` 没有尝试。
 - 整体 `kind` 仅在 `partial_attempts=0` 且所有项都未溢出时为 `complete`，否则为 `partial`；某项未报告本身不决定 `kind`。溢出的小计饱和到该类型的最大有限值并设置溢出标记。费用合计规则见[费用估算](../llm/usage.md#费用估算)。
 
