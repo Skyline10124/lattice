@@ -167,7 +167,7 @@ default = ["lancet", "notes"]
 - 节点名由 1–32 个小写字母、数字或下划线组成，以字母开头；不得是 Starlark 关键字，也不得与 `act` 全局环境中的内置名称重名。解析函数与保留名清单在 `lattice-cxp`，`configure`、CXP 网关与节点实现共用；`lattice-act` 的测试核对解释器的全局名都在清单中。
 - 节点名是 CXP 节点在 LATTICE 中唯一的名字，也是脚本中的同名全局对象；CXP 节点经 `hello_ok` 只报告身份 `node_id`，用于冻结目录与重连核对（第 3 节）。名字只出现在套接字的文件名里，同一目录中文件名唯一，不会重名。
 - 套接字路径是 `$HOME/.lattice/nodes/<名字>.sock`，由 `lattice-cxp` 中的一个函数从 `HOME` 与节点名算出，CXP 网关与节点实现共用。路径以 `HOME` 为根，配置目录也是如此；不用 XDG 状态根，因为节点是 systemd 用户服务，后台可能由 TUI 在登录 shell 中拉起，两边的 `XDG_STATE_HOME` 不一定相同。
-- 节点启动时以权限 `0700` 创建 `nodes/` 目录（`~/.lattice` 不存在时同样创建），绑定套接字前删除同名旧文件。CXP 网关连接前核对：目录与套接字的属主都是当前用户，目录不可被同组或其他用户写入；连接后经 `SO_PEERCRED` 核对对端 UID 等于当前有效 UID，做法同 `api.sock`。任一项不符，提交按配置错误拒绝。
+- 节点启动时以权限 `0700` 创建 `nodes/` 目录（`~/.lattice` 不存在时同样创建）。同名节点同一时间只能运行一个：节点先对 `nodes/<名字>.lock` 取独占锁，取不到时报错退出；取到后删除同名的旧套接字再绑定。CXP 网关连接前核对：目录与套接字的属主都是当前用户，目录不可被同组或其他用户写入；连接后经 `SO_PEERCRED` 核对对端 UID 等于当前有效 UID，做法同 `api.sock`。任一项不符，提交按配置错误拒绝。
 
 会话设置中的 `nodes`：
 
@@ -528,6 +528,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `describe` 的形状与上限 | `lattice-cxp` | `lattice-cxp`：形状校验与大小上限（含技能索引） | CXP 网关 |
 | `act` 管道的消息 | `lattice-cxp` | `lattice-cxp`：编解码 | `act` 执行器、`lattice-act` |
 | 节点名与套接字路径 | `lattice-cxp` | `lattice-cxp`：名字的解析与保留名清单，路径函数 | `configure`、CXP 网关、CXP 节点 |
+| 同名节点的唯一性 | `nodes/<名字>.lock` 上的独占锁 | CXP 节点：启动时取锁，取不到则退出 | 无 |
 | 会话选用的节点 | 会话库中的会话设置（`nodes`） | `configure`：名字与个数的校验、默认值、替换 | `act` 执行器（开轮）、视图、TUI |
 | 新会话的默认节点 | 用户维护的 `~/.lattice/nodes.toml` | CXP 网关：解析与校验 | `configure` |
 | 本轮与 CXP 节点的连接 | 本轮的 CXP 挂载（`TurnTools` 持有） | CXP 网关：目录与套接字的核对、建立、握手、重叠检查、重连与核对 `node_id` | `act` 执行器 |
