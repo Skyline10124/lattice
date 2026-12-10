@@ -13,7 +13,7 @@
 | 修改的内容 | 读取 |
 | --- | --- |
 | 任何改动 | [宿主平台](../../docs/architecture/platform.md)、[工程规范](../../docs/development/engineering.md) |
-| provider URL 与连接地址校验 | [provider 配置](../../docs/architecture/llm/providers.md#endpoint-的来源)、[会话存储与并发](../../docs/architecture/session/concurrency.md#输入与传输限制) |
+| provider URL 与连接地址校验 | [provider 配置](../../docs/architecture/llm/providers.md#endpoint-的来源)、[端点与认证](../../docs/architecture/llm/protocols.md#端点与认证) |
 
 ## 约束
 

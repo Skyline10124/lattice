@@ -28,7 +28,9 @@ status: active
 | `oauth:chatgpt` | `Authorization: Bearer <access token>`，见 [Sign in with ChatGPT](credentials.md#sign-in-with-chatgpt) |
 | `none` | 不带认证头，用于本地服务 |
 
-请求头只有认证头、协议要求的头（`anthropic-version`）与[会话合同](../session/concurrency.md#输入与传输限制)列出的通用头；认证头与请求路径由 `protocol` 与 `auth` 决定。
+请求头只有认证头、协议要求的头（`anthropic-version`）与三个通用头：`User-Agent: lattice/<版本> (linux <内核版本>; <架构>)`、`Accept: text/event-stream, application/json`，以及取 SessionId 的 `x-client-request-id`（provider 由此可知哪些请求属于同一会话）。认证头与请求路径由 `protocol` 与 `auth` 决定。
+
+传输：建连与读空闲各 30 秒，不设单独的请求总时限，流由 Turn deadline 约束。每个 Turn 第一次请求时解析、校验并固定目标地址，Turn 内复用连接；连接或传输错误后重新解析。
 
 ### 适配器的职责
 

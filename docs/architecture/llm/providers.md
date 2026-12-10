@@ -109,4 +109,4 @@ key 会发到 endpoint，所以 endpoint 只来自内置表与用户全局的 `p
 - 环境变量与工作区 `.env` 不提供 key、endpoint 或模型。
 - 模型元数据只有[元数据的来源与合并](models.md#元数据的来源与合并)中列出的字段，不含 endpoint。
 
-地址检查与连接时的地址固定沿用[会话合同的模型 HTTP 传输](../session/concurrency.md#输入与传输限制)与 `net-guard` 的规则：localhost、127.0.0.1、::1 是 loopback，其他私有与保留地址拒绝。
+地址检查与连接时的地址固定沿用[传输规则](protocols.md#端点与认证)与 `net-guard` 的规则：localhost、127.0.0.1、::1 是 loopback，其他私有与保留地址拒绝。
