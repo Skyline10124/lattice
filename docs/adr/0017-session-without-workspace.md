@@ -47,7 +47,7 @@ status: proposed
 - Session 记录不含项目路径。`configure`、`submit`、`feed`、`context_op`、`trigger` 与 `rewind` 的请求不带工作区；Conflict 的原因由五种变为四种：`turn_id_used`、`session_exists`、`settings_changed`、`position_changed`。
 - 任何目录里的客户端都可以打开、续写与退回任何会话：`lattice tui S` 与 `lattice session` 子命令不比对路径，`session list` 与 `log` 不显示路径。
 - 前端不读取当前目录，后台不规范化工作区路径；写操作的错误优先级里没有“工作区路径不规范”与“项目绑定不符”两步。
-- 会话触达的外部上下文只由会话设置选定（`nodes`，ADR 0016 第 2 节）。
+- 会话触达的外部上下文只由会话设置选定（`node_names`，ADR 0016 第 2 节）。
 
 ### 2. agent profile 只读全局目录
 
@@ -57,11 +57,11 @@ status: proposed
 
 ### 3. 会话的工作空间是节点视图
 
-- 会话能触达什么，由会话设置的 `nodes` 选定，各节点报告自己的目录句柄、操作与技能（ADR 0016 第 3、4 节）。这份节点视图是派生的，来源只有三处，各有唯一的持有者：
+- 会话能触达什么，由会话设置的 `node_names` 选定，各节点报告自己的目录句柄、操作与技能（ADR 0016 第 3、4 节）。这份节点视图是派生的，来源只有三处，各有唯一的持有者：
 
 | 内容 | 来源 |
 | --- | --- |
-| 选用了哪些节点 | 会话设置的 `nodes` |
+| 选用了哪些节点 | 会话设置的 `node_names` |
 | 每个节点有哪些目录句柄、操作与技能 | 上一轮冻结在会话库配置表中的目录，以及节点现在报告的 `describe` |
 | 会话改动过哪些目标 | 会话树当前路径上子调用记录的 effect，随 `rewind` 移动的当前位置变化 |
 
@@ -94,7 +94,7 @@ status: proposed
 
 | 概念 | 状态持有者 | 规则执行者 | 只使用结果的组件 |
 | --- | --- | --- | --- |
-| 会话选用的节点 | 会话设置的 `nodes` | `configure`（ADR 0016 第 2 节） | `act` 执行器、节点视图 |
+| 会话选用的节点 | 会话设置的 `node_names` | `configure`（ADR 0016 第 2 节） | `act` 执行器、节点视图 |
 | agent profile 的来源 | 用户维护的全局 `agents/` | `lattice-profile`：查找、属主与权限检查 | `configure` |
 | 节点视图 | 无，由第 3 节的三处来源派生 | 视图的只读查询（后续设计） | TUI、CLI |
 
