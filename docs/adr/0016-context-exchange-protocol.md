@@ -8,7 +8,7 @@ status: proposed
 
 ### 现状
 
-以下按 lattice `main` 的 `d4ed70b0` 与 lancet `main` 的 `bf35a9e` 核对。
+以下按 lattice `main` 的 `70b552a2` 与 lancet `main` 的 `bf35a9e` 核对。
 
 | 方面 | 现状 | 出处 |
 | --- | --- | --- |
@@ -44,16 +44,16 @@ status: proposed
 
 - 2026-12-03：把 lancet-protocol 移入本仓库，演进为接入 Agent Skills 的上下文交换协议（context exchange protocol，下称 CXP）。
 - 2026-12-03：CXP 不以 MCP 为主体（“为什么要用 mcp 作为主体”）。只有 LATTICE 消费上下文；effect 是“这一次 agent 对 node 的操作 ctx”，所以 `act` 的子调用要能逐次成为会话事实。
-- 2026-12-04：CXP 节点跟随工作区，不跟随 agent profile（“nodes 是类似工作区的东西，不是跟着 profile 走的”）。
+- 2026-12-04：CXP 节点不跟随 agent profile（“nodes 是类似工作区的东西，不是跟着 profile 走的”）。
 - 2026-12-04：槽位的结局规则只保留一套（“两份规则了，当初 lattice 定结局规则是在 ReAct 范式下定的”）；会话库不另设“步”，子调用没有自己的 InvocationId。
 - 2026-12-04：`lattice-act` 的内存上限做在进程自己的分配器上，不用 rlimit，也不用 cgroup。
 - 2026-12-04：暂不合并两个仓库（“暂时不动”）。
 - 2026-12-06：CXP 不兼容 MCP，也不做 MCP 的适配，但要做到 MCP 能做到的事（“可以不兼容，甚至可以说不做 mcp 的适配，但是要做到 mcp 能做到的事情”）。能力按 CXP 自己的计划列出，尚未覆盖的几项是后续的发展方向（第 10 节）。
 - 2026-12-07：来自项目目录的技能与其他技能一样，名字与描述自动写进 `act` 的说明；克隆来的仓库因此能往模型上下文里放文字（“可以，接受”）。
 - 2026-12-07：CXP v2 删除 `execute` 的 `labels`（“删掉吧”）。
-- 2026-12-07：每个操作作用于恰好一个句柄，句柄不作普通参数，文档与线上字段不用“接收者”一词；CXP 节点在 LATTICE 中只用挂载名一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
-- 2026-12-08：会话以后直接绑定 CXP 节点、不再经工作区路径映射，记入范围之外（“加”）。
+- 2026-12-07：每个操作作用于恰好一个句柄，句柄不作普通参数，文档与线上字段不用“接收者”一词；CXP 节点在 LATTICE 中只用一个名字，`hello_ok` 去掉 `display_name`（“我认为可以”）。
 - 2026-12-08：执行器拆成两层：CXP 网关只管节点，像 `lattice-llm` 一样由 `lattice-server` 直接依赖；`act` 执行器在 `lattice-server` 中实现 `ToolExecutor`，以子进程启动 `lattice-act`，`lattice-server` 不依赖 `lattice-act`（“ok”）。
+- 2026-12-10：节点与会话解耦（“节点是节点，会话是会话”）：会话不经工作区路径、也不经 agent profile 选择节点，而在会话设置中保存节点名单；新会话的默认名单在 `~/.lattice/nodes.toml` 的 `default`（“给 default”）；节点监听 `~/.lattice/nodes/<名字>.sock`，名字只在套接字的文件名里定义一次；去掉会话的工作区绑定另立 ADR（“另立 ADR”）。
 
 决策各节的方向在 2026-12-03 至 12-06 的逐题问答中经维护者确认；上限数值、投影形状等细节由本 ADR 补充。
 
@@ -74,10 +74,10 @@ status: proposed
 | 术语 | 含义 |
 | --- | --- |
 | CXP 节点 | 经 CXP 向 LATTICE 提供操作的外部进程，例如 `lancet-node`。本仓库的“节点”已指会话树节点，所以文档中总写“CXP 节点” |
-| 挂载 | 一轮中可用的一个 CXP 节点。挂载名就是它在 `nodes.toml` 中的名字（第 2 节），也是脚本中的同名全局对象 |
+| CXP 挂载 | 一轮中使用的一个 CXP 节点：开轮时按会话设置中的节点名连接、核对并冻结（第 2、3 节）。挂载名就是节点名，也是脚本中的同名全局对象。本仓库的“挂载”已指 IM 组件的挂载，所以文档中总写“CXP 挂载” |
 | 操作 | CXP 节点在一种句柄上声明的方法；每次调用作用于该节点授予的一个句柄 |
 | 子调用 | `act` 脚本经句柄方法发出的一次操作调用，即一次 CXP `execute` |
-| CXP 网关 | LATTICE 中与 CXP 节点交互的一层（`lattice-cxp-gateway`）：解析 `nodes.toml`，每轮连接与核对节点，发出 `execute` 与 `cancel`，断线后对账 |
+| CXP 网关 | LATTICE 中与 CXP 节点交互的一层（`lattice-cxp-gateway`）：读取 `nodes.toml` 的默认名单，每轮连接与核对节点，发出 `execute` 与 `cancel`，断线后对账 |
 | `act` 执行器 | LATTICE 的生产 `ToolExecutor`（`lattice-server`）：向模型提供 `act`，启动 `lattice-act`，把子调用交协调层记录后经 CXP 网关分发 |
 
 - CXP 以 lancet-protocol v1 的模型为核心：`node_id`、`catalog_digest`、按调用身份的严格零重放、围栏、五种结局（Succeeded、Failed、Cancelled、Deadline、Indeterminate）、回执，以及 `settle_grace_ms` 内结算与对账，节点一侧的语义不变。技能经 CXP 节点接入（第 9 节），不进入协议核心。
@@ -89,7 +89,7 @@ v2 相对 lancet-protocol v1 的变化：
 | 项 | v1 | v2 |
 | --- | --- | --- |
 | 对模型的工具 | 节点在 `describe` 中给出 `act` 一个工具 | 节点给出操作声明；`act` 由 LATTICE 提供（第 4 节） |
-| `hello_ok` | 带节点配置中的 `display_name` | 去掉 `display_name`：节点在 LATTICE 中的名字是挂载名（第 2 节），身份是 `node_id` |
+| `hello_ok` | 带节点配置中的 `display_name` | 去掉 `display_name`：节点的名字是套接字的文件名（第 2 节），身份是 `node_id` |
 | `describe` | `tools`（带 `input_schema`）与环境简述 | 操作声明、记录类型、环境简述（目录句柄带真实路径）、节点私有路径与技能索引 |
 | 调用身份 | 槽位的 `invocation_id` | `call_id = { invocation_id, ordinal }`：`act` 槽位的 InvocationId 加子调用序号 |
 | `execute` | `tool` 与 `arguments` | `handle`（这次操作作用的句柄名）、`method` 与 `arguments`；`arguments` 只含普通值 |
@@ -135,7 +135,7 @@ SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄
 
 `docs` 是可省略的说明文字。lancet 取自 API 工具 WIT 声明中的文档注释；参数没有单独的说明，写在操作的说明里。LATTICE 把它渲染为存根中的文档字符串，模型据此知道方法做什么、参数怎么用。
 
-- 每个操作作用于恰好一个句柄：`handle_kind` 声明它作用的句柄种类，`execute` 的 `handle` 给出这一次作用的句柄名，脚本中写作 `<挂载>.<句柄>.<方法>(…)`（第 4 节）。参数与返回值只含普通值。
+- 每个操作作用于恰好一个句柄：`handle_kind` 声明它作用的句柄种类，`execute` 的 `handle` 给出这一次作用的句柄名，脚本中写作 `<节点名>.<句柄>.<方法>(…)`（第 4 节）。参数与返回值只含普通值。
 - 类型集合沿用 lancet 的封闭类型，去掉句柄类型；句柄种类是节点自定的字符串。
 - `catalog_digest` 覆盖操作声明、记录类型、环境简述与当前授权，不覆盖技能索引与私有路径。
 - 受理检查、调用记录账本、围栏、回执保留与对账的规则同 v1，以 `call_id` 为键。
@@ -144,74 +144,92 @@ SkillEntry = { name, description, handle, path }  # path：SKILL.md 相对句柄
 版本：
 
 - CXP 版本号为 `2`，接续 lancet-protocol v1。LATTICE 与每个 CXP 节点的每个构建只支持一个版本，`hello` 的版本列表只列这一个；不做多版本协商，也不做兼容层。
-- 没有共同版本时，节点回 `hello_unsupported` 后关闭连接，提交按配置错误拒绝，诊断写明挂载名与双方的版本。`hello` 与 `hello_unsupported` 的形状跨版本不变。v1 节点直接关闭连接，诊断写明它在握手时关闭了连接。
+- 没有共同版本时，节点回 `hello_unsupported` 后关闭连接，提交按配置错误拒绝，诊断写明节点名与双方的版本。`hello` 与 `hello_unsupported` 的形状跨版本不变。v1 节点直接关闭连接，诊断写明它在握手时关闭了连接。
 - 版本变化时，LATTICE 与全部 CXP 节点一起升级、重启。
 
-### 2. CXP 节点跟随工作区
+### 2. 会话选用 CXP 节点
 
-CXP 节点与工作区映射只在 `~/.lattice/nodes.toml` 中定义：
+CXP 节点是用户运行的进程，监听约定目录中的一个套接字。会话在会话设置中保存要用的节点名；工作区路径与 agent profile 都不参与选择。
+
+| 事项 | 位置 | 内容 |
+| --- | --- | --- |
+| 节点的套接字 | `~/.lattice/nodes/<名字>.sock` | 节点监听它；文件名去掉 `.sock` 就是节点名 |
+| 会话选用的节点 | 会话设置的 `nodes` | 节点名列表 |
+| 新会话的默认节点 | `~/.lattice/nodes.toml` 的 `default` | 可选；整个文件只有这一个键 |
 
 ```toml
-[nodes.lancet]
-socket = "/home/dev/.local/state/lancet-node/node.sock"
-
-[nodes.notes]
-socket = "/home/dev/.local/state/lancet-notes/node.sock"
-
-[[workspace]]
-path = "/home/dev/src/lattice"
-nodes = ["lancet", "notes"]
-
-[[workspace]]
-path = "/home/dev"
-nodes = ["notes"]
+# ~/.lattice/nodes.toml
+default = ["lancet", "notes"]
 ```
 
-- 节点名由 1–32 个小写字母、数字或下划线组成，以字母开头；不得是 Starlark 关键字，也不得与 `act` 全局环境中的内置名称重名。节点名就是挂载名，也是 CXP 节点在 LATTICE 中唯一的名字；CXP 节点经 `hello_ok` 只报告身份 `node_id`，用于冻结目录与重连核对（第 3 节）。
-- `socket` 是绝对路径。`[[workspace]]` 的 `path` 是绝对路径，同一路径只能出现一次；`nodes` 中的名字必须在 `[nodes]` 中定义。
-- 一轮的挂载列表：在 `path` 等于会话的 Local Workspace 根、或按路径分量是它祖先的条目中，取最长的一个。没有匹配或文件不存在时，这一轮没有挂载，目录为空，与今天的 `NoTools` 相同。
-- agent profile 不选择 CXP 节点，换 agent 不改变挂载。
-- 文件的属主与权限按全局 agents 目录的规则检查（[配置来源与后台启动](../architecture/session/acceptance.md#配置来源与后台启动)）。CXP 网关不缓存它，每次开轮按当前内容解析，与 `providers.toml` 相同；解析或校验失败时，提交按配置错误拒绝。
-- 项目目录不提供 CXP 节点：不读取项目内的节点定义。
-- IM 发起的轮次以 `im/config.toml` 中 `[telegram]` 的 `workspace` 为工作区，按同一规则得到挂载，不按发送者区分；发送者已由白名单限定。
+节点名与套接字：
+
+- 节点名由 1–32 个小写字母、数字或下划线组成，以字母开头；不得是 Starlark 关键字，也不得与 `act` 全局环境中的内置名称重名。解析函数与保留名清单在 `lattice-cxp`，`configure`、CXP 网关与节点实现共用；`lattice-act` 的测试核对解释器的全局名都在清单中。
+- 节点名是 CXP 节点在 LATTICE 中唯一的名字，也是脚本中的同名全局对象；CXP 节点经 `hello_ok` 只报告身份 `node_id`，用于冻结目录与重连核对（第 3 节）。名字只出现在套接字的文件名里，同一目录中文件名唯一，不会重名。
+- 套接字路径是 `$HOME/.lattice/nodes/<名字>.sock`，由 `lattice-cxp` 中的一个函数从 `HOME` 与节点名算出，CXP 网关与节点实现共用。路径以 `HOME` 为根，配置目录也是如此；不用 XDG 状态根，因为节点是 systemd 用户服务，后台可能由 TUI 在登录 shell 中拉起，两边的 `XDG_STATE_HOME` 不一定相同。
+- 节点启动时以权限 `0700` 创建 `nodes/` 目录（`~/.lattice` 不存在时同样创建），绑定套接字前删除同名旧文件。CXP 网关连接前核对：目录与套接字的属主都是当前用户，目录不可被同组或其他用户写入；连接后经 `SO_PEERCRED` 核对对端 UID 等于当前有效 UID，做法同 `api.sock`。任一项不符，提交按配置错误拒绝。
+
+会话设置中的 `nodes`：
+
+- `nodes` 是[会话设置](../architecture/session/settings.md)的一个字段，与 `model`、`effort` 一样经 `configure` 设置：节点名最多 16 个，不得重复，存入时按名字排序，同一集合只对应一个设置版本。
+- `configure` 只检查名字的写法与个数；节点是否存在、能否连上，开轮时检查（第 3 节），与 provider 的凭据相同。
+- 取值规则：
+
+| 请求 | `nodes` |
+| --- | --- |
+| `configure(New)` 给出 `nodes`（可为空数组） | 取请求的值，不读 `nodes.toml` |
+| `configure(New)` 未给出 | 取 `nodes.toml` 的 `default`；文件不存在或没有该键时为空 |
+| `configure(Existing)` 未给出 | 保持 |
+| `configure(Existing)` 给出 | 替换，从下一轮起生效 |
+
+- agent profile 不选择 CXP 节点，换 agent 不改变 `nodes`。
+- 入口：`lattice tui` 与 `lattice run` 增加 `--nodes a,b`，给出空值表示不用节点；IM 发起的轮次以 `im/config.toml` 中 `[telegram]` 的可选键 `nodes` 为准，写了（含空数组）就用它，没写取 `default`，不按发送者区分，发送者已由白名单限定。
+
+`nodes.toml`：
+
+- 只在 `configure(New)` 需要默认值时读取，开轮不读；改动只影响此后新建的会话。CXP 网关不缓存它，每次按当前内容解析，与 `providers.toml` 相同。
+- 只有键 `default`（节点名数组），可省略。未知键、类型错误、非法或重复的节点名、超过 16 个，按配置错误拒绝，诊断写明文件、键与行号。文件至多 64 KiB。
+- 属主与权限按全局 agents 目录的规则检查（[配置来源与后台启动](../architecture/session/acceptance.md#配置来源与后台启动)），不自动修改。
+- 节点的定义与选择只来自用户目录 `~/.lattice`（可信）与会话设置；项目目录随仓库检出、不可信，其中的文件不参与。
 
 ### 3. 开轮：连接、核对与冻结
 
-协调层的流程不变：`open_turn` 在接受事务之前给出本轮的 `TurnTools`，目录随接受事务冻结。`act` 执行器经 CXP 网关准备目录：
+协调层的流程不变：`open_turn` 在接受事务之前给出本轮的 `TurnTools`，目录随接受事务冻结。`open_turn` 的第二个参数由工作区改为接受事务所用的那份会话设置中的 `nodes`。`act` 执行器经 CXP 网关准备目录：
 
 ```text
-act 执行器.open_turn(session, workspace):
+act 执行器.open_turn(session, nodes):
     期限 := 现在 + 10 秒                               # 整个准备阶段共用
-    mounts := 网关.open(workspace, 期限)               # 拒绝原样上报
+    mounts := 网关.open(nodes, 期限)                   # 拒绝原样上报
     if mounts 为空: → 空目录
-    desc := lattice-act 渲染的 act 说明                 # 各挂载的句柄、方法与类型，加技能索引
+    desc := lattice-act 渲染的 act 说明                 # 各 CXP 挂载的句柄、方法与类型，加技能索引
                                                        # 到期仍未渲染完 → SIGKILL 该进程，拒绝
     → TurnTools { specs: [act], mounts }
 
-网关.open(workspace, 期限):                            # 每一步至多等到期限，到期 → 拒绝
-    mounts := nodes.toml 中匹配 workspace 的节点列表
-    for m in mounts:
-        连接 m.socket                                  # 失败 → 拒绝
+网关.open(nodes, 期限):                                # 每一步至多等到期限，到期 → 拒绝
+    for name in nodes:
+        核对 nodes 目录与 <name>.sock 的属主和权限      # 不符 → 拒绝
+        连接 ~/.lattice/nodes/<name>.sock              # 失败 → 拒绝
+        核对对端 UID                                    # 不符 → 拒绝
         hello                                          # 没有共同版本 → 拒绝
         describe                                       # 形状校验不通过（含技能索引超限）→ 拒绝
-    for 任意两个不同的挂载 A、B:
+    for 任意两个不同的 CXP 挂载 A、B:
         if A 的某个目录句柄路径与 B 的目录句柄路径或私有路径相同或互为祖先: → 拒绝
-    for 每个挂载的每个目录句柄:
+    for 每个 CXP 挂载的每个目录句柄:
         if 它与 LATTICE 的配置目录或状态根相同或互为祖先: → 拒绝
-    → 本轮的挂载：各自的连接、node_id、catalog_digest 与 describe 结果
-拒绝：关闭本轮已建立的连接；提交在接受前被拒，配置错误写明挂载名、路径或停在哪一步，以及原因
+    → 本轮的 CXP 挂载：各自的连接、node_id、catalog_digest 与 describe 结果
+拒绝：关闭本轮已建立的连接；提交在接受前被拒，配置错误写明节点名、路径或停在哪一步，以及原因
 ```
 
 - 路径按真实路径、以路径分量比较：`/x/a` 与 `/x/ab` 不重叠。同一 CXP 节点内的重叠由节点自己检查。
-- `act` 的 `ToolSpec`：名字为 `act`；`input_schema` 只含字符串字段 `script`；`description` 是渲染结果；`tool_identity` 是 CXP 版本与各挂载 `{ name, node_id, catalog_digest }` 的规范 JSON。目录随接受事务冻结，所以每一轮用到的节点实例与目录都记在会话库里。
-- 任一挂载不可用时整轮拒绝，不静默去掉它。
-- 每个挂载在一轮中用一条连接：开轮时建立；开轮被拒时随即关闭，开轮成功后归这一轮的 `TurnTools`，随它释放而关闭，提交在接受前因其他原因被拒时也是如此。断开后按第 5 节重连；重连时 `node_id` 必须与开轮时相同，不同时按连不上处理。
-- 准备期限：准备期间协调层一直持有会话执行锁，Turn deadline 要到接受之后才开始计时，所以准备阶段另有期限，自 `open_turn` 开始 10 秒。读取 `nodes.toml`、各挂载的连接、`hello`、`describe` 与说明渲染共用这个期限；节点接受连接后不回复时，提交到期被拒，锁随之释放。
+- `act` 的 `ToolSpec`：名字为 `act`；`input_schema` 只含字符串字段 `script`；`description` 是渲染结果；`tool_identity` 是 CXP 版本与各 CXP 挂载 `{ name, node_id, catalog_digest }` 的规范 JSON。目录随接受事务冻结，所以每一轮用到的节点实例与目录都记在会话库里。
+- 任一 CXP 挂载不可用时整轮拒绝，不静默去掉它；会话设置中的节点名没有对应的套接字，同样按连不上拒绝。
+- 每个 CXP 挂载在一轮中用一条连接：开轮时建立；开轮被拒时随即关闭，开轮成功后归这一轮的 `TurnTools`，随它释放而关闭，提交在接受前因其他原因被拒时也是如此。断开后按第 5 节重连；重连时 `node_id` 必须与开轮时相同，不同时按连不上处理。
+- 准备期限：准备期间协调层一直持有会话执行锁，Turn deadline 要到接受之后才开始计时，所以准备阶段另有期限，自 `open_turn` 开始 10 秒。各 CXP 挂载的连接、`hello`、`describe` 与说明渲染共用这个期限；节点接受连接后不回复时，提交到期被拒，锁随之释放。
 - 准备期间的取消：取消载体在准备之前已经建立（[取消与退出](../architecture/session/recovery.md#取消与退出)），准备照常进行，至多到期限为止。准备成功时，轮次接受后在第一次模型请求之前看到取消，以 Cancelled 关闭，与接受前到达的其他取消相同；准备失败时提交被拒。
 
 ### 4. `act`：模型唯一的工具
 
-有挂载的轮次，模型只看到一个工具 `act`，输入是一段 Starlark 脚本。全局环境中每个挂载是一个同名对象，句柄是它的属性，操作是句柄的方法：
+有 CXP 挂载的轮次，模型只看到一个工具 `act`，输入是一段 Starlark 脚本。全局环境中每个 CXP 挂载是一个同名对象，句柄是它的属性，操作是句柄的方法：
 
 ```python
 cfg = lancet.work.read("Cargo.toml", missing_ok = True)
@@ -220,14 +238,14 @@ notes.journal.write("lattice.md", "OldSymbol 已改名为 NewSymbol\n")
 return {"has_cfg": cfg != None}
 ```
 
-`lancet` 与 `notes` 是第 2 节示例中的两个挂载，`work` 与 `journal` 是它们各自授予的可写目录句柄。
+`lancet` 与 `notes` 是第 2 节示例中的两个 CXP 挂载，`work` 与 `journal` 是它们各自授予的可写目录句柄。
 
 - 解释器设定与全局环境沿用 lancet `act` 的规则：`starlark` 0.14，允许顶层语句，不允许 `load` 与 f-string；内置扩展 `Json`、`SetType`、`StructType`、`Map`、`Filter`、`Print`，另有 `sum`、`regex` 与文本视图 `text`；不提供 `dir`、`getattr`、`hasattr` 与 `type`。细则移入本仓库的 `act` 合同。
-- 说明：`lattice-act` 由各挂载的操作声明与解释器的内置类型渲染 `.pyi` 类型存根，类型名按挂载限定，不同挂载的同名类型互不冲突；末尾附技能索引（第 9 节）。
+- 说明：`lattice-act` 由各 CXP 挂载的操作声明与解释器的内置类型渲染 `.pyi` 类型存根，类型名按节点名限定，不同节点的同名类型互不冲突；末尾附技能索引（第 9 节）。
 - 静态检查：在执行第一条语句之前，拦下未定义的名字、句柄上不存在的方法（例如对只读目录调用写方法）、参数名错误、缺少参数、类型错误与字段名拼写错误。类型在静态检查时未知的值上的这类错误，求值到该处时失败，不发出子调用。
 - 快速失败：不提供通用的 `try / except`。子调用没有成功时，脚本在调用处中止；可容忍的情形由操作自己的窄参数表达，例如 `missing_ok`。
 - 交回载荷 `content` 为 `{"value": <return 值>, "printed": <print 缓冲>}`，紧凑 JSON 至多 65,536 字节（`MAX_TOOL_CONTENT_BYTES`），等于上限时成功。
-- 每次 `act`，`act` 执行器以子进程启动一个 `lattice-act`，经它的 stdin 与 stdout 通信，帧格式同 CXP，消息类型在 `lattice-cxp` 中。`lattice-act` 与 `lattice-daemon` 装在同一目录、来自同一构建；后台启动时核对它的构建身份，不符时有挂载的提交按配置错误拒绝。
+- 每次 `act`，`act` 执行器以子进程启动一个 `lattice-act`，经它的 stdin 与 stdout 通信，帧格式同 CXP，消息类型在 `lattice-cxp` 中。`lattice-act` 与 `lattice-daemon` 装在同一目录、来自同一构建；后台启动时核对它的构建身份，不符时有 CXP 挂载的提交按配置错误拒绝。
 
 ```text
 执行器 → lattice-act:  describe { mounts }          # 开轮时；lattice-act 回 description { text } 后退出
@@ -292,12 +310,19 @@ sequenceDiagram
 
 | 阶段 | 写入内容 | 停在这里时的结论 |
 | --- | --- | --- |
-| `Dispatched` | 序号、挂载、句柄与方法；参数规范 JSON 的预览（按 UTF-8 字符边界截到 1 KiB）与完整字节数 | 结果未知 |
+| `Dispatched` | 序号、节点名、句柄与方法；参数规范 JSON 的预览（按 UTF-8 字符边界截到 1 KiB）与完整字节数 | 结果未知 |
 | `Settled` | CXP 结局；返回数据：Succeeded 带 `content` 的字节数（`content` 交给脚本，不保存），Failed 带 `ToolError`，回执已过期时记为不可取；已知的 effect 条目及其完整性：完整、截断或不可取（第 7 节） | 记录的结局 |
 
 - CXP 网关把回执中的字段逐项转为 LATTICE 自己的类型，会话库只保存这些类型，不保存协议原文；CXP 升版不因此升会话库格式。
 - `act` 执行器先经协调层提交 `Dispatched`，再经网关发 `execute`；提交 `Settled` 之后，才把结果交回脚本。两次写入都是必要收尾，不受 Turn deadline 约束；写入失败按[事务失败](../architecture/session/concurrency.md#事务与一致性)处理，`act` 执行器随即结束 `act`，不再分发。
 - 每次 `act` 至多 256 个子调用。第 257 次不分发、不记录，脚本在该处中止，`act` 以 `script_error` 失败，消息写明超出子调用上限。
+- 子调用记录与槽位终态的一致性由会话库保证，提交与读取都按下列条件检查：
+  - 只有 `Started` 的槽位接受 `Dispatched` 与 `Settled` 的提交；`Registered` 的槽位没有记录；
+  - 序号从 0 起连续；追加新记录时，前一条已是 `Settled`；
+  - 终态不是 `Indeterminate` 时，全部记录都是 `Settled`。
+
+  提交不符时被拒绝；读取时发现不符，按存储损坏处理。
+- 写入量：会话库按 Step 整块保存，每次提交重写整个 Step（回复、各槽位与它们的记录），每个子调用提交两次。按上限估算（未实测）：参数预览至多 1 KiB，effect 条目至多 16 KiB（回执摘要的上限），单条记录约 17 KiB；失败的那条另带 `ToolError`，一次 `act` 至多一条失败。256 个子调用、每条取上限时，一次 `act` 累计重写约 1.1 GB；每条约 1 KiB 时约 67 MB；几十个子调用、每条几百字节的典型情形为 MB 级。第 13 节阶段 2 的验证加一个 256 次子调用的基线（每次提交的耗时与写入字节）；基线不可接受时，先收紧存储侧上限，例如让保存的 effect 条目与第 7 节投影的 64 KiB 对齐，记录存放在槽位内的结构不变。
 - 每次 `execute`：`remaining_ms` 为本轮 deadline 的剩余时间；`output_limit` 为 `MAX_OUTPUT_LIMIT`；`catalog_digest` 为开轮时冻结的值。
 - 网关与 `act` 执行器都不重发子调用。
 
@@ -306,7 +331,7 @@ sequenceDiagram
 ```text
 结算期限 = T + settle_grace_ms
     T：本轮 deadline、网关发出 cancel 与网关发现连接断开三者中最早的时刻
-    settle_grace_ms：该挂载在 hello_ok 中报告的值；节点按自己最坏的结算耗时报告，余量含在其中
+    settle_grace_ms：该节点在 hello_ok 中报告的值；节点按自己最坏的结算耗时报告，余量含在其中
 ```
 
 | 情形 | 动作 |
@@ -354,12 +379,14 @@ receipt → Pending                               → 期限之前重查
 执行器契约（修订 ADR 0009 第 2 节）：
 
 ```text
+ToolExecutor::open_turn(session_id, nodes) -> TurnTools      # nodes：会话设置中的节点名，取代原来的工作区参数
 TurnTools::execute(started, name, arguments, cancel, deadline, subcalls) -> ToolOutcome
 subcalls.dispatch(子调用的开始) -> 序号      # 协调层追加记录并提交后返回
 subcalls.settle(序号, 子调用的结算)          # 协调层补全记录并提交后返回
 ```
 
 - 执行器仍不直接写会话库，也不重试：两次写入都由协调层提交。提交返回之前，执行器不发出该子调用，也不把结果交回脚本。
+- `open_turn` 只接收节点名：`act` 执行器按节点名工作，测试假执行器不使用该参数。
 - 测试假执行器不产生子调用；它返回的 `Cancelled` 与 `Deadline` 同样写入终态。
 
 ### 7. 模型投影与显示
@@ -369,7 +396,7 @@ subcalls.settle(序号, 子调用的结算)          # 协调层补全记录并�
 
 ```text
 E = 按序号列出子调用，effect 确定完整且为空的除外:
-    { "call": "<挂载>.<句柄>.<方法>",
+    { "call": "<节点名>.<句柄>.<方法>",
       "effects": [ { "handle", "kind", "changes": [ { "target", "action", "residue" } ] } ],   # 已知条目，可能为空
       "incomplete": "<原因>" }                                                               # 只在不完整时出现
 ```
@@ -383,9 +410,9 @@ E = 按序号列出子调用，effect 确定完整且为空的除外:
 - 有 `incomplete` 时，实际的 effect 可能多于列出的条目。几个条件同时成立时，取表中靠前的一个。
 - 确定未执行的子调用（`rejected` 的 `CatalogMismatch` 与 `InvalidRequest`，回执查得 `NeverExecuted`）effect 完整且为空。
 - E 不含 `diff`。E 的紧凑 JSON 超过 65,536 字节时，按序保留放得下的条目，末尾加 `{"omitted": <条目数>}`。
-- ContextOp：`ReplaceToolResult` 只替换 R；E 不受任何 ContextOp 改写，只随整次调用一起移出（`OmitInvocation`，或整步的 `OmitNode` 与 `ReplaceStep`）。R 与 E 的说法不一致时以 E 为准，它来自不可变的子调用记录。
+- ContextOp：`ReplaceToolResult` 只替换 R，且只适用于结局为 Succeeded 或 Failed 的槽位；Cancelled、Deadline 与 Indeterminate 的 R 是固定文案、没有载荷，与现行的 NotExecuted 一样不可替换（`ContextError::ToolResultNotReplaceable`）。E 不受任何 ContextOp 改写，只随整次调用一起移出（`OmitInvocation`，或整步的 `OmitNode` 与 `ReplaceStep`）。R 与 E 的说法不一致时以 E 为准，它来自不可变的子调用记录。
 - provider 的错误标记仍只用于 Failed。
-- 显示：Step 条目带各槽位的子调用记录，每次记录提交后整条重推，观察者变慢时只少收中间版本（[ADR 0008 第 3 节](0008-backend-api-commands-view-queries.md#3-视图按会话推送现在是什么)、[第 5 节](0008-backend-api-commands-view-queries.md#5-大小交给连接层)）。TUI 在 `act` 的工具块下按序号逐行显示子调用，写作 `<挂载>.<句柄>.<方法> <参数预览> · <状态>`，状态规则同[工具行](../architecture/tui/transcript.md#正文与工具行)；子调用下列出已知 effect 的 `<action> <target>`，不完整时另起一行写明原因。实时观察与重新打开看到同一份条目。
+- 显示：Step 条目带各槽位的子调用记录，每次记录提交后整条重推，观察者变慢时只少收中间版本（[ADR 0008 第 3 节](0008-backend-api-commands-view-queries.md#3-视图按会话推送现在是什么)、[第 5 节](0008-backend-api-commands-view-queries.md#5-大小交给连接层)）。TUI 在 `act` 的工具块下按序号逐行显示子调用，写作 `<节点名>.<句柄>.<方法> <参数预览> · <状态>`，状态规则同[工具行](../architecture/tui/transcript.md#正文与工具行)；子调用下列出已知 effect 的 `<action> <target>`，不完整时另起一行写明原因。实时观察与重新打开看到同一份条目。
 
 ### 8. `lattice-act` 的约束
 
@@ -409,7 +436,7 @@ E = 按序号列出子调用，effect 确定完整且为空的除外:
 
 | 层 | 内容 | 怎样进入上下文 |
 | --- | --- | --- |
-| 1 | 名字与描述 | 节点在 `describe` 的 `skills` 中报告；`lattice-act` 把它们渲染进 `act` 的说明，标明来源挂载与句柄 |
+| 1 | 名字与描述 | 节点在 `describe` 的 `skills` 中报告；`lattice-act` 把它们渲染进 `act` 的说明，标明来源节点与句柄 |
 | 2 | `SKILL.md` 正文 | 模型在 `act` 中读取，例如 `lancet.skills.read("review/SKILL.md")` |
 | 3 | 附属文件与脚本 | 按需读取；脚本经执行环境的 `run` 运行，只有输出进入上下文 |
 
@@ -425,8 +452,8 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 
 | 能力 | 提供方式 |
 | --- | --- |
-| 调用节点的操作 | 模型在 `act` 脚本中经 `<挂载>.<句柄>.<方法>` 调用；签名有类型，求值前做静态检查（第 4 节） |
-| 一次编排多个节点 | 一次 `act` 可以调用多个挂载上的操作；挂载跟随工作区（第 2、3 节） |
+| 调用节点的操作 | 模型在 `act` 脚本中经 `<节点名>.<句柄>.<方法>` 调用；签名有类型，求值前做静态检查（第 4 节） |
+| 一次编排多个节点 | 一次 `act` 可以调用多个节点上的操作；节点由会话设置的 `nodes` 选定（第 2、3 节） |
 | 逐次的 effect | 子调用先记录再分发，effect 由记录派生，进入会话事实与模型上下文（第 5、7 节） |
 | 取消、截止与对账 | 每种结局都写入槽位终态；断连后经回执对账，不重放（第 5、6 节） |
 | 技能 | 节点上的文件，三层渐进披露（第 9 节） |
@@ -448,8 +475,8 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | --- | --- |
 | 父子槽位 | 不建子槽位。一次 `act` 是一个槽位；子调用是槽位内按序号排列的记录（第 5 节） |
 | receipt 持久化 | 每个子调用的结局与 effect 取自回执摘要，转为 LATTICE 的类型存入子调用记录；完整回执留在 CXP 节点，按它的保留期清理 |
-| 新工具配置节 | `~/.lattice/nodes.toml`（第 2 节）；agent profile 不增加配置 |
-| 会话库升版 | 一次：槽位结局增加 Cancelled 与 Deadline，删除 `IndeterminateCause::Cancelled`，槽位增加子调用记录。登记的转换把 `Indeterminate(Cancelled)` 转为 Cancelled，其余槽位的子调用记录为空。生产构建至今写入的库（格式 `11` 与 `12`）没有工具槽位（生产注入 `NoTools`），只有测试假工具写入过它们。版本号在实施时按当时的最新版本递增 |
+| 新工具配置节 | 会话设置的 `nodes` 保存会话选用的节点，`~/.lattice/nodes.toml` 只保存新会话的默认名单（第 2 节）；agent profile 不增加配置 |
+| 会话库升版 | 一次：槽位结局增加 Cancelled 与 Deadline，删除 `IndeterminateCause::Cancelled`，槽位增加子调用记录，会话设置增加 `nodes`。登记的转换把 `Indeterminate(Cancelled)` 转为 Cancelled，其余槽位的子调用记录为空，每个会话设置的 `nodes` 为空数组。生产构建写入过的所有格式的库都没有工具槽位（生产注入 `NoTools`），只有测试假工具写入过它们。版本号在实施时按当时的最新版本递增 |
 
 [ADR 0011 第 14 节](0011-im-gateway-inside-backend.md#14-工具)要求决定的 IM 工具规则见第 2 节。
 
@@ -457,14 +484,14 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 
 | crate | 内容 | 依赖 |
 | --- | --- | --- |
-| `lattice-cxp`（新） | CXP v2 的线格式：帧编解码，五个操作的消息，结局、回执与回执摘要的构造和截断，操作声明与类型，技能索引条目，`catalog_digest`，形状校验与上限常量，`CXP_VERSION`。另含 `act` 管道的消息类型，它们不属于 CXP，不计入版本 | 只依赖 `serde`、`serde_json` 与 `sha2`，不依赖其他 lattice crate |
+| `lattice-cxp`（新） | CXP v2 的线格式：帧编解码，五个操作的消息，结局、回执与回执摘要的构造和截断，操作声明与类型，技能索引条目，`catalog_digest`，形状校验与上限常量，节点名的解析与保留名清单，套接字路径函数，`CXP_VERSION`。另含 `act` 管道的消息类型，它们不属于 CXP，不计入版本 | 只依赖 `serde`、`serde_json` 与 `sha2`，不依赖其他 lattice crate |
 | `lattice-act`（新，二进制） | Starlark 解释器与全局环境、静态检查、说明渲染、管道读写、计数分配器与 seccomp 白名单 | `lattice-cxp`、`starlark` 与 `regex` |
-| `lattice-cxp-gateway`（新） | CXP 网关：`nodes.toml` 的解析与工作区匹配，每轮的连接、`hello` 与 `describe`，路径核对，`execute`、`cancel` 与回执对账，结果转为 LATTICE 的类型 | `lattice-cxp`、`lattice-conversation` 与 `lattice-store` |
-| `lattice-server` | `act` 执行器，取代 `NoTools` 成为生产 `ToolExecutor`：经网关取得挂载，以子进程启动 `lattice-act` 渲染说明与运行脚本，子调用的记录与分发，结局与 `SIGKILL` | 增加 `lattice-cxp-gateway` 与 `lattice-cxp`；不依赖 `lattice-act` |
+| `lattice-cxp-gateway`（新） | CXP 网关：`nodes.toml` 默认名单的解析，每轮的连接、目录与套接字的属主核对、对端 UID 核对、`hello` 与 `describe`，路径核对，`execute`、`cancel` 与回执对账，结果转为 LATTICE 的类型 | `lattice-cxp`、`lattice-conversation` 与 `lattice-store` |
+| `lattice-server` | `act` 执行器，取代 `NoTools` 成为生产 `ToolExecutor`（`open_turn` 改接节点名）：经网关取得 CXP 挂载，以子进程启动 `lattice-act` 渲染说明与运行脚本，子调用的记录与分发，结局与 `SIGKILL`；`configure` 的 `nodes`：名字与个数的校验、默认值（经网关读取 `nodes.toml`） | 增加 `lattice-cxp-gateway` 与 `lattice-cxp`；不依赖 `lattice-act` |
 | `lattice-conversation` | 结果载荷的两种新结局 Cancelled 与 Deadline，`IndeterminateCause` 删除 `Cancelled`；子调用记录的值类型，供会话库与投影共用 | 不变 |
-| `lattice-session` | 槽位保存子调用记录，停止批次与停止原因的推导，格式升版与转换 | 不变 |
+| `lattice-session` | 槽位保存子调用记录并检查其与终态的一致性，会话设置保存 `nodes`，停止批次与停止原因的推导，格式升版与转换 | 不变 |
 | `lattice-context`、`lattice-llm` | 投影：有子调用记录的槽位投影为 `{content, effects}`，两条新的固定文案；ContextOp 不改写 effects，上下文大小计入 effects | 不变 |
-| lancet | `lancet-node` 改用 `lattice-cxp`（lancet ADR 0004） | 以 git 依赖固定到 lattice 的某个提交 |
+| lancet | `lancet-node` 改用 `lattice-cxp`，监听 `~/.lattice/nodes/<name>.sock`，`[node]` 增加 `name`（lancet ADR 0004） | 以 git 依赖固定到 lattice 的某个提交 |
 
 门禁：
 
@@ -477,8 +504,8 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 
 | 阶段 | 仓库 | 内容 | 验证 |
 | --- | --- | --- | --- |
-| 1 | lattice | `lattice-cxp`：v2 类型、帧、摘要、形状快照与边界门禁；不改行为 | 单元测试：帧上限、形状校验（含技能索引上限）、摘要稳定、回执摘要截断、`MAX_OUTPUT_LIMIT` 的成功回复装得进一帧；`cargo xtask crate-boundary` |
-| 2 | lattice | 逐步合入，每一步在没有 `nodes.toml` 时都不改变行为：会话库升版、投影与 TUI；`lattice-act`；CXP 网关与 `nodes.toml`；`act` 执行器 | 测试假工具覆盖新结局与升版转换；`lattice-act` 在过滤器下运行真实脚本，覆盖内存超限的退出码与 `SIGKILL`；system harness 用本仓库测试专用的假 CXP v2 节点，覆盖开轮拒绝（版本、重叠、技能索引超限、准备超时）、子调用记录、取消、deadline、断连对账（含回执过期）与崩溃后的读出；`fast_daemon_install` 核对 unit 中的 `KillMode=mixed` |
+| 1 | lattice | `lattice-cxp`：v2 类型、帧、摘要、形状快照与边界门禁；不改行为 | 单元测试：帧上限、形状校验（含技能索引上限）、摘要稳定、回执摘要截断、`MAX_OUTPUT_LIMIT` 的成功回复装得进一帧、节点名规则与套接字路径；`cargo xtask crate-boundary` |
+| 2 | lattice | 逐步合入，每一步在会话没有选用节点时都不改变行为：会话库升版（含会话设置的 `nodes`）、投影与 TUI；`configure` 与 IPC 的 `nodes`；`lattice-act`；CXP 网关与 `nodes.toml`；`act` 执行器 | 测试假工具覆盖新结局与升版转换；`configure` 覆盖 `nodes` 的取值规则与默认名单；256 次子调用的基线（每次提交的耗时与写入字节，第 5 节）；`lattice-act` 在过滤器下运行真实脚本，覆盖内存超限的退出码与 `SIGKILL`；system harness 用本仓库测试专用的假 CXP v2 节点，覆盖开轮拒绝（版本、重叠、技能索引超限、准备超时）、子调用记录、取消、deadline、断连对账（含回执过期）与崩溃后的读出；`fast_daemon_install` 核对 unit 中的 `KillMode=mixed` |
 | 3 | lancet | v2 节点（lancet ADR 0004）。与 LATTICE 端到端通过后合入；此前 lancet `main` 保持 v1 | 真实 `lancet-node` 与 LATTICE 的端到端 `act` |
 
 ### 14. 范围之外
@@ -487,8 +514,8 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 - 审批、`seam` 的运行时拦截与跨 CXP 节点的污点追踪。
 - 逐项记录 `proc.run` 子进程对可写目录的写入（lancet 的已知缺口）。
 - 按槽位推送视图：先整条推，测出问题再优化。
-- 会话中途单独更换挂载：挂载随工作区映射变化，从下一轮起生效。
-- 会话直接绑定 CXP 节点、不再经工作区路径映射：另立 ADR，届时 `nodes.toml` 的 `[[workspace]]` 与 IM 配置的 `workspace` 一并改写。
+- 去掉会话的工作区绑定（Session 记录的项目路径、项目绑定核对、项目内的 agent profile、IPC 与 IM 配置中的 `workspace`）：另立 ADR。本 ADR 中节点的选择不依赖工作区。
+- TUI 的节点选择面板（`/nodes`）：`--nodes` 与 `configure` 已能选择节点，面板后续再加。
 - 合并两个仓库。
 - 批次中无效调用（含本轮目录之外的工具名）的反馈与继续，以及统一的模型反馈文案：#220。
 - Turn deadline 的粒度与模型输出上限的数值：#222。
@@ -498,15 +525,22 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | 概念 | 状态持有者 | 规则执行者 | 只使用结果的组件 |
 | --- | --- | --- | --- |
 | CXP 线格式 | `lattice-cxp` | `lattice-cxp`：编解码、形状校验与摘要 | `lattice-cxp-gateway`、`lattice-server`、`lattice-act`、CXP 节点 |
-| CXP 节点定义与工作区映射 | 用户维护的 `~/.lattice/nodes.toml` | CXP 网关：开轮时解析与匹配 | 无 |
-| 本轮与 CXP 节点的连接 | CXP 网关的本轮挂载 | CXP 网关：建立、重连与核对 `node_id` | `act` 执行器 |
-| 本轮的挂载与 `act` 的说明 | 会话库配置表中冻结的目录 | CXP 网关：连接与核对；`act` 执行器：给出本轮目录；`lattice-act`：渲染 | 协调层、模型请求 |
-| 脚本求值 | 每次 `act` 一个 `lattice-act` 进程 | `lattice-act`：静态检查、求值与内存上限；`act` 执行器：启动与 `SIGKILL` | 无 |
-| 子调用记录 | 会话库中 `act` 槽位内的记录 | 协调层经 `SessionStore` 提交；`act` 执行器决定序号与记录内容，经 CXP 网关分发 | 模型投影、视图、TUI |
+| `describe` 的形状与上限 | `lattice-cxp` | `lattice-cxp`：形状校验与大小上限（含技能索引） | CXP 网关 |
+| `act` 管道的消息 | `lattice-cxp` | `lattice-cxp`：编解码 | `act` 执行器、`lattice-act` |
+| 节点名与套接字路径 | `lattice-cxp` | `lattice-cxp`：名字的解析与保留名清单，路径函数 | `configure`、CXP 网关、CXP 节点 |
+| 会话选用的节点 | 会话库中的会话设置（`nodes`） | `configure`：名字与个数的校验、默认值、替换 | `act` 执行器（开轮）、视图、TUI |
+| 新会话的默认节点 | 用户维护的 `~/.lattice/nodes.toml` | CXP 网关：解析与校验 | `configure` |
+| 本轮与 CXP 节点的连接 | 本轮的 CXP 挂载（`TurnTools` 持有） | CXP 网关：目录与套接字的核对、建立、握手、重叠检查、重连与核对 `node_id` | `act` 执行器 |
+| 本轮工具目录 | 会话库配置表中冻结的目录 | `act` 执行器：组装 `act` 的 `ToolSpec` | 协调层、模型请求 |
+| `act` 说明的渲染 | 随本轮工具目录冻结 | `lattice-act` | `act` 执行器 |
+| 脚本求值 | 每次 `act` 一个 `lattice-act` 进程 | `lattice-act`：静态检查、求值与内存上限 | `act` 执行器 |
+| `lattice-act` 进程的生命周期 | `act` 执行器 | `act` 执行器：启动与 `SIGKILL` | 无 |
+| 子调用的序号与内容 | `act` 执行器（一次 `act` 内的进行中状态） | `act` 执行器 | 协调层（提交）、CXP 网关（分发） |
+| 子调用记录 | 会话库中 `act` 槽位内的记录 | `SessionStore`：阶段只前进，与终态一致 | 协调层（提交）、模型投影、视图、TUI |
 | 零重放、围栏与回执 | CXP 节点的调用记录账本 | CXP 节点 | CXP 网关（对账） |
 | `act` 的 effect | 不存储，由子调用记录派生 | 模型投影 | 模型、TUI |
 | 槽位结局 | 会话库 | `SessionStore` 的完成事务与阶段结论 | 协调层、模型投影、视图 |
-| 技能索引 | CXP 节点 | CXP 节点：发现与 frontmatter 校验；`lattice-cxp`：大小上限 | `lattice-act`（渲染）、模型 |
+| 技能索引 | CXP 节点 | CXP 节点：发现与 frontmatter 校验 | `lattice-act`（渲染）、模型 |
 | CXP 节点进程 | 用户的 systemd 用户服务 | 用户 | CXP 网关 |
 
 ## 否决的方案
@@ -519,7 +553,11 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `act` 留在 CXP 节点内（lancet v1） | 一个脚本只能编排一个节点；LATTICE 拿不到逐次的子调用与 effect |
 | `act` 在后台进程内运行（#309 的前提） | `starlark` 进入后台的依赖闭包；解释器失控会拖垮后台，取消无法强制打断，内存没有硬上限 |
 | 解释器仍用 WASM 组件 | 与进程边界重复；`wasmtime` 回到 LATTICE（ADR 0009 第 1 节已移除）；原生进程启动更快 |
-| agent profile 选择 CXP 节点 | CXP 节点像工作区一样属于项目，不跟随 profile；换 agent 会改变挂载 |
+| agent profile 选择 CXP 节点 | 节点由用户运行，与 agent 无关；换 agent 会改变 CXP 挂载 |
+| 按工作区路径映射选择节点（`nodes.toml` 的 `[[workspace]]`） | 会话的路径绑定将由另立的 ADR 去掉，映射随之重写；目录授权在节点配置与映射表中各声明一次；路径写法不规范时静默匹配不上 |
+| 按节点报告的目录反推会话用哪些节点 | 开轮要先连接并 `describe` 全部节点才知道谁覆盖会话根，不相干的节点不可用也会拖垮整轮（不静默去掉的规则）；目录不在项目里的节点永远匹配不上 |
+| 所有会话挂载全部节点 | 节点授予写与执行，应按会话需要给；每个 CXP 挂载的方法与技能索引进每个请求的 `act` 说明，每轮付 token；任一 CXP 挂载不可用整轮拒绝，一个节点停了会让所有会话提交失败 |
+| 在 `nodes.toml` 中列节点与套接字（`[nodes.<名字>] socket`） | 套接字路径在节点配置与 `nodes.toml` 中各写一遍，两处必须一致；约定目录下的文件名就是节点名，只定义一次 |
 | 会话库保存协议原文 | 每次协议变化都要登记原文到原文的转换并永久保留夹具，或让读取方解析每个历史版本 |
 | 多版本协商 | 两侧由同一用户部署、一起升级；协商与兼容代码只服务于不会出现的组合 |
 | 只为 `act` 例外地写 Deadline 终态 | 两套结局规则 |
@@ -529,11 +567,11 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `lattice-act` 忽略 SIGTERM，unit 保持默认的 `control-group` | 后台崩溃后，systemd 向整个 cgroup 发 SIGTERM，等满 `TimeoutStopSec`（排空上限加 30 秒）才发 SIGKILL；仍在求值的 `lattice-act` 会把重启推迟这么久 |
 | `lattice-act` 的内存用 `RLIMIT_AS`、`lattice.service` 的 `MemoryMax=` 或每次 `act` 一个 cgroup 叶组限制 | `RLIMIT_AS` 限的是地址空间；`MemoryMax=` 是后台与全部 `act` 共用的上限，限不住单个 `act`；叶组要复制 lancet 约 520 行 cgroup 代码，只为管住一个单进程的子进程 |
 | 用 FUSE 给出统一的文件视图，处理跨节点的别名 | 非特权的 `FUSE_PASSTHROUGH` 不可用（lancet ADR 0002 实测）；LATTICE 会进入文件 I/O 路径；别名问题依旧 |
-| 要求各 CXP 节点的句柄名全局唯一，冲突时报错或自动加前缀 | 挂载名下的命名空间更简单；别名问题仍要按真实路径核对 |
-| 句柄也可作普通参数，在 `arguments` 中按句柄名编码 | lancet 的[首批 API 工具](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/tools.md#首批-api-工具)都只作用于一个句柄，`proc.run` 以目录名字符串指定 `cwd`；为它要另定编码，静态检查还要拦跨挂载传句柄，只服务没有使用方的形状 |
-| 节点另报 `display_name`，或以节点自报的名字作挂载名、`nodes.toml` 只列套接字 | 同一节点有两个给人看的名字；以自报名字作挂载名时，每个工作区条目都要写套接字路径，重名到开轮时才发现，而问答已决定由 LATTICE 为挂载命名 |
-| 读取项目内的节点配置 | 项目目录不可信；定义节点即授予执行能力 |
-| 保留 `NoTools` | 没有挂载时 `act` 执行器给出同样的空目录 |
+| 要求各 CXP 节点的句柄名全局唯一，冲突时报错或自动加前缀 | 节点名下的命名空间更简单；别名问题仍要按真实路径核对 |
+| 句柄也可作普通参数，在 `arguments` 中按句柄名编码 | lancet 的[首批 API 工具](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/tools.md#首批-api-工具)都只作用于一个句柄，`proc.run` 以目录名字符串指定 `cwd`；为它要另定编码，静态检查还要拦跨节点传句柄，只服务没有使用方的形状 |
+| 节点另报 `display_name` 或自报名字 | 同一节点有两个给人看的名字；名字只出现在套接字的文件名里，同一目录中文件名唯一 |
+| 读取项目内的节点定义或选择 | 项目目录不可信；选用节点即授予执行能力 |
+| 保留 `NoTools` | 没有 CXP 挂载时 `act` 执行器给出同样的空目录 |
 | CXP 执行器整个放在 `lattice-server` | 后台协调服务里多出 CXP 客户端与连接管理；模型侧的同类工作由 `lattice-llm` 承担 |
 | CXP 网关启动 `lattice-act`，由网关实现 `ToolExecutor` | `act` 是 LATTICE 给模型的工具，与节点无关；网关会因此知道槽位记录与 `lattice-act` |
 | 现在合并两个仓库 | 维护者决定暂不合并 |
@@ -545,14 +583,15 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | 位置 | 变化 |
 | --- | --- |
 | `lattice-cxp`、`lattice-act`、`lattice-cxp-gateway`（新） | 见第 12 节 |
-| `lattice-server` | `act` 执行器；删除 `NoTools`；`TurnTools::execute` 增加子调用记录接口；协调层提交子调用记录，并为全部结局写终态 |
+| `lattice-server` | `act` 执行器；删除 `NoTools`；`open_turn` 改接节点名；`TurnTools::execute` 增加子调用记录接口；协调层提交子调用记录，并为全部结局写终态；`configure` 解析与校验 `nodes` |
 | `lattice-conversation` | 结果载荷增加 Cancelled 与 Deadline，`IndeterminateCause` 删除 `Cancelled`；子调用记录的值类型 |
-| `lattice-session` | 槽位保存子调用记录、`stops_batch` 与停止原因的推导、格式升版与转换 |
+| `lattice-session` | 槽位保存子调用记录并检查其与终态的一致性、会话设置保存 `nodes`、`stops_batch` 与停止原因的推导、格式升版与转换 |
 | `lattice-profile`、`lattice-store` | 全局 agents 目录的属主与权限检查从 `lattice-profile` 移入 `lattice-store`，与 CXP 网关读取 `nodes.toml` 共用一份实现 |
 | `lattice-context`、`lattice-llm` | 有子调用记录的槽位投影为 `{content, effects}`；新增两条固定文案；上下文大小计入 effects |
-| `lattice-ipc` | Step 条目中槽位的形状变化，协议版本递增 |
+| `lattice-ipc` | Step 条目中槽位的形状变化，`configure` 请求与会话设置视图增加 `nodes`，协议版本递增 |
 | `lattice-tui` | 子调用行与新结局的显示 |
-| `lattice-cli` | `daemon install` 写入的 unit 增加 `KillMode=mixed`；`install.sh` 升级时会重新执行 `lattice daemon install`，已安装的 unit 随之更新 |
+| `lattice-im` | `im/config.toml` 的 `[telegram]` 增加可选键 `nodes`：`configure(New)` 以它为准，未写时取 `nodes.toml` 的 `default` |
+| `lattice-cli` | `lattice tui` 与 `lattice run` 增加 `--nodes`；`daemon install` 写入的 unit 增加 `KillMode=mixed`；`install.sh` 升级时会重新执行 `lattice daemon install`，已安装的 unit 随之更新 |
 | `xtask` | 第 12 节的门禁 |
 | `install.sh` 与发布包 | 增加 `lattice-act`，与 `lattice`、`lattice-daemon` 装在同一目录 |
 | 测试 | 假执行器的 `Cancelled` 与 `Deadline` 改为写终态，相关场景的断言随之修改；新增测试专用的假 CXP v2 节点 |
@@ -560,34 +599,35 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 
 ### 数据与接口
 
-- 新配置文件 `~/.lattice/nodes.toml`。
-- 会话库格式版本递增一次，并登记转换（第 11 节）。
-- IPC：Step 条目中的槽位增加两种结局与子调用记录，协议版本递增。
-- 冻结目录中 `act` 的 `tool_identity` 记下每个挂载的 `node_id` 与 `catalog_digest`。
+- 新的可选配置文件 `~/.lattice/nodes.toml`（只有 `default`），新的约定目录 `~/.lattice/nodes/`（CXP 节点在其中监听套接字）。
+- 会话库格式版本递增一次（槽位与会话设置），并登记转换（第 11 节）。
+- IPC：Step 条目中的槽位增加两种结局与子调用记录，`configure` 请求与会话设置视图增加 `nodes`，协议版本递增。
+- 冻结目录中 `act` 的 `tool_identity` 记下每个 CXP 挂载的 `node_id` 与 `catalog_digest`。
 
 ### 行为
 
-- 工作区映射到 CXP 节点的会话，模型请求带 `act`；其余会话与今天相同。
-- CXP 节点不可用、版本不符、路径重叠、技能索引超限，或开轮准备超过 10 秒时，提交在接受前被拒，诊断写明挂载与原因。
+- `nodes` 非空的会话，模型请求带 `act`；其余会话与今天相同。
+- CXP 节点不可用、版本不符、路径重叠、技能索引超限，或开轮准备超过 10 秒时，提交在接受前被拒，诊断写明节点名与原因。
 - 被取消或超时的 `act` 写入 Cancelled 或 Deadline 终态，模型与 TUI 都能看到已发生的 effect；effect 不完整的子调用标明原因。
 - 到达 deadline 后，等待在途子调用结算至多再用 `settle_grace_ms`，随后的必要写入另计。
 - 停机排空期间 `act` 照常运行：`lattice.service` 的 SIGTERM 只发给后台主进程。
-- IM 发起的轮次按 IM 工作区的映射使用 CXP 节点。
+- IM 发起的轮次按 `im/config.toml` 的 `nodes`（未写时取 `nodes.toml` 的 `default`）使用 CXP 节点。
+- 会话中途用 `configure(Existing)` 改 `nodes`，从下一轮起生效；历史中已有的 `act` 调用不变。名单改空而历史中仍有 `act` 调用时，请求不带工具定义，provider 是否接受由 provider 决定；恢复办法是改回名单，或 `rewind` 到没有 `act` 调用的位置。
 
 ### 合同（随实施修订）
 
-- 新增 CXP 合同目录 `docs/architecture/cxp/`：协议（由 lancet 的协议合同迁入并改为 v2）、`act` 执行器与 `lattice-act`、CXP 网关（节点配置、开轮与对账）。
+- 新增 CXP 合同目录 `docs/architecture/cxp/`：协议（由 lancet 的协议合同迁入并改为 v2）、`act` 执行器与 `lattice-act`、CXP 网关（节点名与套接字、默认名单、开轮与对账）。
 - [Step 执行与结果保存](../architecture/session/steps.md)：结局表、子调用记录与停止原因。
-- [Turn 的接受与模型步骤](../architecture/session/acceptance.md)：配置目录增加 `nodes.toml`，工具目录的来源与开轮准备的期限，配置拒绝的原因。
-- [重开、取消与未完成状态](../architecture/session/recovery.md)：取消与 deadline 写入终态，崩溃后子调用的读出。
+- [Turn 的接受与模型步骤](../architecture/session/acceptance.md)：配置目录增加 `nodes.toml` 与 `nodes/`，工具目录的来源与开轮准备的期限，配置拒绝的原因。
+- [会话设置](../architecture/session/settings.md)与[实现模块与公开操作](../architecture/session/operations.md)：`nodes` 字段，`configure` 的请求字段与取值规则。
+- [重开、取消与未完成状态](../architecture/session/recovery.md)：取消与 deadline 写入终态，崩溃后子调用的读出；[停止后台](../architecture/session/recovery.md#停止后台)的排空期间 `act` 照常运行，`lattice.service` 的 `KillMode=mixed`。
 - [对话数据与模型投影](../architecture/session/conversation.md)：有子调用记录的槽位的投影。
 - [会话与 Turn](../architecture/session/README.md)、[私有存储与持久化](../architecture/storage.md)：槽位与格式版本。
 - [Crate 职责与依赖边界](../architecture/crates.md)：三个新 crate 与门禁；`lattice-server` 的职责增加 `act` 执行器。
 - [对话记录与工具显示](../architecture/tui/transcript.md)：子调用行与新结局。
-- [IM 网关](../architecture/im.md)：IM 发起的轮次的工具。
-- [测试工程](../development/testing.md)：测试专用的假 CXP 节点。
-- [`lattice daemon install` 场景](../development/scenarios/harness/daemon-install.md)：unit 内容增加 `KillMode=mixed`。
-- [领域术语](../reference/glossary.md)：新增 CXP、CXP 节点、CXP 网关、挂载、操作、子调用、`act` 与 `act` 执行器；修订 Tool、ToolExecutor、ToolOutcome 与调用槽位；删除 NoTools。
+- [IM 网关](../architecture/im.md)：IM 发起的轮次的工具与 `nodes` 配置键。
+- [测试工程](../development/testing.md#假工具与故障注入)：system harness 以测试专用的假 CXP 节点代替真实节点。
+- [领域术语](../reference/glossary.md)：新增 CXP、CXP 节点、CXP 网关、CXP 挂载、操作、子调用、`act` 与 `act` 执行器；修订 Tool、ToolExecutor、ToolOutcome 与调用槽位；删除 NoTools。
 
 ### 与其他 ADR 的关系
 
@@ -597,11 +637,12 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | [ADR 0008 第 3、5 节](0008-backend-api-commands-view-queries.md#3-视图按会话推送现在是什么) | 沿用：子调用的进展随 Step 整条重推 |
 | [ADR 0008 第 11 节](0008-backend-api-commands-view-queries.md#11-协议版本) | 沿用：IPC 协议版本递增 |
 | [ADR 0009 第 1 节](0009-remove-legacy-lancet-tool-executor.md#1-删除旧-lancet-与相关入口) | 沿用：LATTICE 进程不加载 WASM、不读写工作区文件；`lattice-act` 原生运行 Starlark，不做文件 I/O |
-| [ADR 0009 第 2 节](0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor) | 修订：`Cancelled` 与 `Deadline` 写入终态；执行器把子调用的分发与结算交给协调层提交；生产执行器由 `NoTools` 改为 `lattice-server` 中的 `act` 执行器，它经 CXP 网关访问节点 |
+| [ADR 0009 第 2 节](0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor) | 修订：`Cancelled` 与 `Deadline` 写入终态；执行器把子调用的分发与结算交给协调层提交；生产执行器由 `NoTools` 改为 `lattice-server` 中的 `act` 执行器，它经 CXP 网关访问节点；`open_turn` 的工作区参数改为节点名 |
 | [ADR 0009 第 7 节](0009-remove-legacy-lancet-tool-executor.md#7-新-lancet-的接回边界) | 落实：本 ADR 即接回 ADR，四件事见第 11 节 |
-| [ADR 0010 第 4 节](0010-protocol-adapters-and-configured-providers.md#4-全局配置与凭据) | 扩展：配置目录增加 `nodes.toml`；项目目录不提供 CXP 节点 |
+| [ADR 0010 第 4 节](0010-protocol-adapters-and-configured-providers.md#4-全局配置与凭据) | 扩展：配置目录增加 `nodes.toml` 与 `nodes/`；项目目录不提供 CXP 节点 |
 | [ADR 0011 第 3 节](0011-im-gateway-inside-backend.md#3-后台由-systemd-user-service-托管) | 修订：unit 增加 `KillMode=mixed`，停机时 SIGTERM 只发给后台主进程；后台退出后，systemd 以 SIGKILL 回收残留的 `lattice-act` |
-| [ADR 0011 第 14 节](0011-im-gateway-inside-backend.md#14-工具) | 落实：IM 发起的轮次按 IM 工作区的映射使用 CXP 节点，不按发送者区分 |
+| [ADR 0011 第 14 节](0011-im-gateway-inside-backend.md#14-工具) | 落实：IM 发起的轮次按 `im/config.toml` 的 `nodes` 使用 CXP 节点，不按发送者区分 |
+| [ADR 0012](0012-backend-owns-session-settings.md) | 扩展：会话设置增加 `nodes`，`configure` 请求增加 `nodes`；会话的项目绑定不变，去掉它另立 ADR |
 | [ADR 0014](0014-model-context-domain.md) | 扩展：工具结果的投影增加 `effects`；ContextOp 不能改写它 |
 | [ADR 0015 第 2 节](0015-retain-sessions-across-store-format-upgrades.md#2-每次升版登记一份转换) | 沿用：升版时登记转换 |
 | lancet ADR 0001、0002 | 部分由 lancet ADR 0004 取代：协议移入本仓库，`act` 移到 LATTICE |
