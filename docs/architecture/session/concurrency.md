@@ -24,7 +24,7 @@ status: active
 
 ## 操作锁
 
-写操作（执行一轮的 `submit` / `trigger`、`feed`、`context_op`、`configure`、`rewind` 与草稿清理）都要同时取得三样东西：该会话的 Owner 槽、一个全局 Owner 槽，以及该会话的独占执行锁。它们因此在同一会话上互斥；任一项不可得时非阻塞返回 Busy，草稿清理则跳过该会话。
+写操作（执行一轮的 `submit` / `trigger`、`feed`、`context_op`、`configure`、`rewind` 与草稿清理）都要同时取得三样东西：该会话的 Owner 槽、一个全局 Owner 槽，以及该会话的独占执行锁。它们因此在同一会话上互斥；任一项不可得时非阻塞返回 Busy，草稿清理则跳过该会话。只有 `submit` / `trigger` 的 Owner 带 TurnId，其余写操作的 Owner 不带。
 
 | 操作 | 持有范围 | 补充 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ status: active
 | `configure` | 配置解析与会话设置写事务 | — |
 | `rewind` | 移动当前位置的写事务 | — |
 | 草稿清理 | 逐个候选会话的复核与删除 | 该会话有活跃 `watch` 时也跳过 |
-| `watch` | 观察连接存活期间占一个观察者许可，不取执行锁 | 许可已满时返回 Busy；目标会话正被不带 TurnId 的 Owner（如草稿清理）占用时，先等它结束再登记与读取 |
+| `watch` | 观察连接存活期间占一个观察者许可，不取执行锁 | 许可已满时返回 Busy；目标会话正被不带 TurnId 的 Owner（即 `submit` / `trigger` 之外的写操作）占用时，先等它结束再登记与读取 |
 | `head` | 一次读事务，不占观察者许可 | 与 `watch` 一样先等不带 TurnId 的 Owner 结束，不返回 Busy |
 | `list`、`log`、`turn`、`usage`、`history`、`inspect` | 一次读事务 | 不取执行锁、不占许可、不等待，不返回 Busy |
 

@@ -96,7 +96,7 @@ Succeeded 与 Failed 是确定结果，允许继续下一调用；`Terminal` 中
 停止与收尾的写入：
 
 - 停止分发或关闭 Step 时不为槽位补写。没有返回的槽位，结果由所在阶段确定：`Registered` 为 NotExecuted，`Started` 为 `Indeterminate(NoResult)`。已返回的结果保持原值，不伪造成功输出，也不依据缺少结果推定文件未改变。
-- 执行器返回结果后，写入它属于必要收尾，不受 Turn deadline 约束。写入失败按[事务失败](concurrency.md#事务与一致性)处理，后续调用不分发。
+- 执行器返回非 `Deadline` 结果后，写入这一结果属于必要收尾，不受 Turn deadline 约束。写入失败按[事务失败](concurrency.md#事务与一致性)处理，后续调用不分发。
 
 ## 关闭 Step 与 Turn
 
@@ -141,8 +141,8 @@ Step 没有到达 `Closed` 时，它的结束方式是所在阶段的结论：`S
 
 **用量汇总。** Turn、当前路径与全会话的用量都由各次尝试汇总得出，读取时计算，不补写旧尝试：
 
-- 每次尝试保存五项可选计数（输入、缓存读、缓存写、输出与其中的推理）、用量完整性判定（`usage_kind`，见[用量与价格表的比对](../llm/usage.md#用量与价格表的比对)）与可选的费用估算 `{ usd, exact }`。开始请求时判定为 `partial`、费用未知，请求结束时与实际进度同事务写入模型网关的结果；停在 `Sent` 的尝试保持 `partial` 与未知费用。
-- 汇总带 `attempts` 与 `partial_attempts`。五项计数各有 `known`（已报告计数的小计）、`complete` 与 `overflowed`：`complete` 表示没有未报告的尝试且未溢出，与该项有没有单价无关。费用汇总有 `known`、`unknown_attempts` 与 `overflowed`。有尝试而某项全未知时小计为 null，明确的零保留为 0；没有尝试时是空和，费用为 `{usd:0, exact:true}`，由 `attempts=0` 区别于未知。`Sent` 计入尝试，`Reserved` 没有尝试。
+- 每次尝试保存五项可选计数（输入、缓存读、缓存写、输出与其中的推理）、用量完整性判定（`usage_kind`，见[用量与价格表的比对](../llm/usage.md#用量与价格表的比对)）与可选的费用估算 `{ usd, exact }`。开始请求时判定为 `partial`、费用未知，请求结束时与实际进度同事务写入请求网关的结果；停在 `Sent` 的尝试保持 `partial` 与未知费用。
+- 汇总带 `attempts` 与 `partial_attempts`。五项计数各有 `known`（已报告计数的小计）、`complete` 与 `overflowed`：`complete` 表示没有未报告的尝试且未溢出，与该项有没有单价无关。费用汇总有 `known`、`unknown_attempts` 与 `overflowed`。有尝试而某项全未知时小计为 null，明确的零保留为 0；没有尝试时各项小计为 0，费用为 `{usd:0, exact:true}`，由 `attempts=0` 区别于未知。`Sent` 计入尝试，`Reserved` 没有尝试。
 - 整体 `kind` 仅在 `partial_attempts=0` 且所有项都未溢出时为 `complete`，否则为 `partial`；某项未报告本身不决定 `kind`。溢出的小计饱和到该类型的最大有限值并设置溢出标记。费用合计规则见[费用估算](../llm/usage.md#费用估算)。
 
 关闭 Step 只写会话库。会话库事务提供本库的原子提交，已发生的工作区外部效果不在事务内回滚。

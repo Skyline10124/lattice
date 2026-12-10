@@ -82,7 +82,7 @@ Turn 没有单独保存的结局，也没有单独的结束节点：最后一个
 会话库按两条职责独立的路径读取（[ADR 0014](../../adr/0014-model-context-domain.md)）：
 
 - **原始历史**（面向人类与审计）：视图、历史分页、`log`、`usage` 与 `turn` 沿当前位置或指定节点的父链直接读取节点，不经上下文归约。
-- **有效模型上下文**（面向模型请求与 `inspect`）：沿根到指定节点的父链收集 `Input`、`ContextOp` 与已有完整回复的 `Step`，交给 `lattice-context` 归约，再投影为发往模型网关的对话，每个存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹。没有回复的 Step 不进入模型上下文，根不含内容。
+- **有效模型上下文**（面向模型请求与 `inspect`）：沿根到指定节点的父链收集 `Input`、`ContextOp` 与已有完整回复的 `Step`，交给 `lattice-context` 归约，再投影为发往请求网关的对话，每个存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹。没有回复的 Step 不进入模型上下文，根不含内容。
 
 要让模型上下文与当前视图换到其他分叉上的对话，先 `rewind` 到那里；历史分页按给定节点的父链读取，不受当前位置限制，见[观察与重连](recovery.md#观察与重连)。
 
@@ -101,7 +101,7 @@ Turn 没有单独保存的结局，也没有单独的结束节点：最后一个
 | 后台入口 serve | 接收本地连接，维护后台实例及连接资源，把请求交给 Backend |
 | 后台任务管理 Backend / Owner | Backend 管理准入、草稿清理、视图与查询，并保存本进程的执行诊断；准入时读取设置与凭据，见[执行配置冻结](acceptance.md#执行配置冻结)。Owner 监督已接管的操作，并为正在执行的 Turn 保留当前尝试的生成中文字；从准备起持有同一取消载体，直到执行核心收尾或给出明确诊断，前端退出不改变这份责任 |
 | 执行协调 TurnCoordinator | 推进一次 Turn：请求模型、组织工具调用、把每一步进度写入会话库，最后关闭 Step 与 Turn |
-| 模型驱动 ModelStepDriver | 接收对话和本次配置，经模型网关请求模型，把响应交回 TurnCoordinator |
+| 模型驱动 ModelStepDriver | 接收对话和本次配置，经请求网关请求模型，把响应交回 TurnCoordinator |
 | 工具执行 ToolExecutor | 为每轮给出工具目录，执行已登记的调用，返回执行结局与载荷 |
 | 会话库 `lattice-session` | 保存上表全部记录；每次推进是一个事务 |
 
