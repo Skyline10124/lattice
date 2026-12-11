@@ -19,7 +19,7 @@ status: active
 | 两者都有 | `off` 关闭；`low`、`medium`、`high`、`max` 写预算并开启；`minimal`、`xhigh` 无效 |
 | 两者都未启用，或协议没有这两个 feature | 按 effort 项写档位 |
 
-上述 feature 推断只适用于缺少元数据来源的档位。无法表达的手写档位使该模型的可用性变为 `invalid`：提交选了这个模型时，即使未选该档位也在接受前按不可重试的配置错误拒绝，诊断含 provider、模型、档位和原因；其他模型不受影响。准入与候选查询共用此校验，候选查询在 `ready_only = false` 与 `Target` 下将该候选标为 `invalid`，见[模型候选](models.md#模型候选)。上例的 `my-vllm` 用 `thinking_toggle = "enable-thinking"` 使 `off`/`high` 写开关。
+上述 feature 推断只适用于缺少元数据来源的档位。无法表达的手写档位使该模型的可用性变为 `invalid`：提交选了这个模型时，即使未选该档位也在接受前按不可重试的配置错误拒绝，诊断含 provider、模型、档位和原因；其他模型不受影响。准入与候选查询共用此校验，候选查询在 `ready_only = false` 与 `Target` 下将该候选标为 `invalid`，见[模型候选](models.md#模型候选)。[`providers.toml` 示例](providers.md#用户配置-providerstoml)里的 `my-vllm` 用 `thinking_toggle = "enable-thinking"` 使 `off`/`high` 写开关。
 
 | `reasoning_options` 中的项 | 增加的档位 |
 | --- | --- |

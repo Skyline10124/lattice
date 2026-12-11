@@ -72,7 +72,7 @@ status: active
 
 准入前的预检与每次发送前共用同一检查入口，在不读取图片原始字节、不发起网络请求的前提下按顺序核对：
 
-1. **请求目标与身份。** 请求的目标与解析时选定的模型一致，且携带 SessionId。
+1. **请求目标与身份。** 请求的目标（模型与推理档位）与解析时选定的一致，且携带 SessionId。
 2. **模型输入能力。** 请求消息（含历史重放与当前轮输入）包含用户 `Image` 片段，而目标模型合并后的输入模态已知且不含 `image` 时，以不可重试的配置类错误拒绝，说明里给出补救办法：改用支持图片的模型，或执行 `lattice session context-op` 移出、替换历史图片，或执行 `lattice session rewind` 退回不含图片的节点。输入模态未知时放行，由远端服务判定。
 3. **本地请求体预算。** 构造目标协议的请求体，编码后的整包 JSON UTF-8 字节数上限为 32 MiB（33,554,432 字节，含等于上限）。
 
@@ -91,7 +91,7 @@ provider call ID 在工具调用与工具结果两侧原样保留，切换协议
 
 Responses 仅在模型元数据明确 `reasoning = true` 时带 `include: ["reasoning.encrypted_content"]`，使 `store: false` 时取得可回放的加密 reasoning；`false` 或没有该标志时不发送，是否选择档位及档位为 `off` 都不改变 include 的条件。Responses 回放时省略没有最终 `encrypted_content` 的 reasoning item，以及末尾没有后续 item 的 reasoning item；其文字仍以 Reasoning 语义保存。
 
-Anthropic Messages 的 `redacted_thinking` 块的 `data` 随回放状态保存，不进入正文或 reasoning 显示增量。同完整来源时恢复原块、`data` 与顺序，跨来源时移除整个 Reasoning 片段，不产生空 Text；普通 thinking（包括空文本）的 signature 保持原编码。
+Anthropic Messages 的 `redacted_thinking` 块以空 Reasoning 片段保存，`data` 随回放状态保存，不进入正文或 reasoning 显示增量。同完整来源时恢复原块、`data` 与顺序，跨来源时移除整个 Reasoning 片段，不产生空 Text；普通 thinking（包括空文本）的 signature 保持原编码。
 
 ## features
 
@@ -105,7 +105,7 @@ feature 由协议适配器的代码定义，配置只能在已有取值中选择
 | `thinking_toggle` | `none`、`thinking-type`、`enable-thinking` | `none` | 关闭与开启推理的写法：`none` 时来自 toggle 项的 `off` 与 `high` 不可用；`thinking-type` 写 `thinking: {"type": "enabled" \| "disabled"}`；`enable-thinking` 写 `enable_thinking: true \| false` |
 | `thinking_budget` | `none`、`thinking-budget`、`reasoning-max-tokens` | `none` | 按 token 数限制推理的写法：顶层 `thinking_budget: N`，或 OpenRouter 的 `reasoning: {"max_tokens": N}` |
 | `reasoning_replay` | `none`、`reasoning-content`、`content-chunks` | `none` | 同来源回放时，助手消息中的 reasoning 怎样发回：不发；写作 `reasoning_content` 字段（内置表中需要它的厂商启用 `reasoning-content`）；写作 Mistral 的 `content` 分块（`thinking` 块在前） |
-| `cache_markers` | 布尔 | `false` | 在系统提示与最后一条消息各自已有的合法末尾内容块上加 `cache_control: {"type": "ephemeral"}`，用于阿里云的显式缓存：需要承载断点的非空文本字符串转换为文本块；没有合法末块时（例如最后一条是含图用户消息且末块为图片）省略该处断点，不插入空块，也不前移到较早的块或消息 |
+| `cache_markers` | 布尔 | `false` | 在系统提示与最后一条消息各自已有的末尾文本内容块上加 `cache_control: {"type": "ephemeral"}`，用于阿里云的显式缓存：需要承载断点的非空文本字符串转换为文本块；没有末尾文本块时（例如最后一条是含图用户消息且末块为图片）省略该处断点，不插入空块，也不前移到较早的块或消息 |
 
 推理参数各部分的组合见[档位映射](reasoning.md#档位映射)。
 
