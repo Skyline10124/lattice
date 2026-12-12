@@ -50,4 +50,4 @@ status: active
 - **`Target(ModelRef)`。** 查询指定的 `<provider>/<model>`，保留 deprecated、账号目录外和无元数据的模型（无元数据时限制、输入模态与价格为空、档位为 `[]`），返回单项候选及其 `availability`、`input` 与本地可推导的 `supported_efforts`。`chatgpt` 的 `Target` 查询只读本地元数据与缓存目录显示名，不补拉账号目录。
 - **`chatgpt` 目录补拉。** `List` 查询范围包含已登录的 `chatgpt`（`ready_only = true` 下未被跳过）且本地没有合法账号目录时，先补拉再合并，规则见[账号模型列表](credentials.md#账号模型列表)。缺目录或补拉失败给实际警告，其他 provider 照常列出；未登录时不请求账号目录、不给警告。候选显示名取账号目录，限制、输入模态、reasoning、档位和价格按同名 `openai` 元数据与 `chatgpt` 手写字段合并；无同名元数据或手写值时字段为空、档位为 `[]`。手写模型和 `openai` 列表不增加账号候选。
 - **排序与目录提示。** 候选先按内置 provider 表的顺序列出，再按新增 provider `id` 排序；同一 provider 内按模型 `id` 排序。位于结果范围内的 provider 写了 `catalog` 而元数据中没有对应条目时，候选查询为它给出警告。
-- **能力推导与单次准备。** 可用档位按模型元数据与协议 features 推导，不要求凭据就绪，也不使用或刷新 token；`chatgpt` 按同名 `openai` 元数据与手写覆盖推导。准入与每次发送前由网关单次读取注册表、凭据与元数据后统一核对，拒绝原因见[配置拒绝的原因](../session/acceptance.md#配置拒绝的原因)。
+- **能力推导与单次准备。** 可用档位按模型元数据与协议 features 推导，不要求凭据就绪，也不使用或刷新 token；`chatgpt` 按同名 `openai` 元数据与手写覆盖推导。准入与每次发送前由网关单次读取注册表、凭据与元数据后统一核对；准入的拒绝原因见[配置拒绝的原因](../session/acceptance.md#配置拒绝的原因)，发送前配置失效的结局见[模型请求与执行预算](../session/acceptance.md#模型请求与执行预算)。
