@@ -37,6 +37,11 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
     input.config = cfg.clone();
     input.settings_version = settings.version().unwrap();
     input.accepted_at = ts(10);
+    input.timezone = InputTimeZone::new(
+        IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+        TimeZoneSource::User,
+    )
+    .unwrap();
     input.inputs = vec![(
         channel("ipc"),
         TurnInput::new(vec![
@@ -98,6 +103,11 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
             channel: channel("cli"),
             input: TurnInput::text("另一条分支".into()).unwrap(),
             accepted_at: ts(110),
+            timezone: InputTimeZone::new(
+                IanaTimeZone::parse("America/New_York").unwrap(),
+                TimeZoneSource::Client,
+            )
+            .unwrap(),
             expected_position: None,
         },
     )

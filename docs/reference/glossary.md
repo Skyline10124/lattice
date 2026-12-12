@@ -46,12 +46,12 @@ _Avoid_: commit, message row, mutable slot
 _Avoid_: Git OID, branch name, TurnId
 
 **Channel**:
-输入或上下文操作的来源渠道标签（`lattice_context::Channel`，例如 `cli`、`tui`、`tui/comment`、`im/telegram:<chat_id>`），随 `Input`、`ContextOp` 与 `Step 0` 的 `turn_start.trigger_channel` 持久保存；发往模型时将存活的 `Input` 以 `<lattice-context channel="…">` 包裹，不在前端维护渠道白名单。
+输入或上下文操作的来源渠道标签（`lattice_context::Channel`，例如 `cli`、`tui`、`tui/comment`、`im/telegram:<chat_id>`），随 `Input`、`ContextOp` 与 `Step 0` 的 `turn_start.trigger_channel` 持久保存；发往模型时与[接受时间与时区](../architecture/session/conversation.md#上下文时间与时区)一起标在存活的 `Input` 的 `<lattice-context>` 标签上，不在前端维护渠道白名单。
 见[对话数据与模型投影](../architecture/session/conversation.md#回放与跨-provider-投影)与[ADR 0014](../adr/0014-model-context-domain.md)。
 _Avoid_: client enum, frontend tag, platform prefix
 
 **ContextInput**:
-单条 `Input` 节点承载的规范化用户输入，包含来源 `Channel`、接受时间与非空有序的文本和图片引用片段（`parts`），不绑定 `TurnId` 或模型设置；既可由 `submit` 同事务写入并由 `Step 0` 的 `turn_start.input_nodes` 认领，也可经 `feed` 独立写入而不触发推理。
+单条 `Input` 节点承载的规范化用户输入，随节点保存来源 `Channel`、接受时间、冻结时区及非空有序的文本和图片引用片段（`parts`），不绑定 `TurnId` 或模型设置；既可由 `submit` 同事务写入并由 `Step 0` 的 `turn_start.input_nodes` 认领，也可经 `feed` 独立写入而不触发推理。
 见[会话、Turn 与会话树](../architecture/session/README.md#会话turn-与会话树)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: pending prompt, Turn input owner, message queue entry
 

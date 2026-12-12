@@ -843,22 +843,25 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
             query_store_format(&layout).unwrap(),
             StoreFormatStatus::UpgradeAvailable(UpgradePlan {
                 from_version,
-                to_version: 13,
+                to_version: VERSION,
                 backup_path: backup(&layout, from_version),
                 old_backups: vec![],
             })
         );
         let UpgradeOutcome::Upgraded(report) = upgrade_store(&layout).unwrap() else {
-            panic!("v{from_version} 夹具应经生产转换链成功升至 v13");
+            panic!("v{from_version} 夹具应经生产转换链成功升至当前版本");
         };
-        assert_eq!((report.from_version, report.to_version), (from_version, 13));
+        assert_eq!(
+            (report.from_version, report.to_version),
+            (from_version, VERSION)
+        );
         let upgraded_raw = raw_records(&path);
         assert_eq!(
             upgraded_raw["blob_meta"].len(),
             upgraded_raw["blobs"].len(),
             "v{from_version} 升级后 blob_meta 条目数必须与 blobs 一致"
         );
-        let db = SessionStore::open(&layout).expect("升级后的 v13 库必须通过严格打开");
+        let db = SessionStore::open(&layout).expect("升级后的会话库必须通过严格打开");
         let projection = upgrade_gate::project_store(&db);
         assert_eq!(projection.blobs.len(), 2);
     }
@@ -893,7 +896,7 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
                 err,
                 UpgradeError::BeforeCommit {
                     from_version: actual_from,
-                    to_version: 13,
+                    to_version: VERSION,
                     failed_version: 13,
                     stage: UpgradeFailureStage::Transform,
                     backup_path: Some(_),
@@ -905,7 +908,54 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
         assert_eq!(
             raw_records(&path),
             before,
-            "v{from_version} -> v13 升级失败后原库记录不得改变"
+            "v{from_version} -> v{VERSION} 升级失败后原库记录不得改变"
+        );
+    }
+
+    // 3. v13 库中的 input 节点含未知 timezone 字段时，升级在 13 -> 14 Transform 阶段失败，原库记录不变。
+    {
+        let fixture = fixtures_dir.join("v13.redb");
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(&fixture, &path).unwrap();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut nodes = tx.open_table(NODES).unwrap();
+                let key = node_key(sid(1), NodeId(1));
+                let raw = nodes.get(key.as_slice()).unwrap().unwrap().value().to_vec();
+                let mut wire: Value = serde_json::from_slice(&raw[4..]).unwrap();
+                wire["timezone"] = json!({"timezone": "Asia/Shanghai", "source": "user"});
+                let mut tampered = 13_u32.to_be_bytes().to_vec();
+                tampered.extend(lattice_conversation::canonical_json(&wire).into_bytes());
+                nodes.insert(key.as_slice(), tampered.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let before = raw_records(&path);
+        let err =
+            upgrade_store(&layout).expect_err("伪造 timezone 的 v13 input 节点升级时必须被拒绝");
+        assert!(
+            matches!(
+                err,
+                UpgradeError::BeforeCommit {
+                    from_version: 13,
+                    to_version: VERSION,
+                    failed_version: 14,
+                    stage: UpgradeFailureStage::Transform,
+                    backup_path: Some(_),
+                    ..
+                }
+            ),
+            "预期在 Transform(14) 阶段拒绝伪造 timezone 的 v13 节点，实际为：{err:?}"
+        );
+        assert_eq!(
+            raw_records(&path),
+            before,
+            "v13 -> v{VERSION} 升级失败后原库记录不得改变"
         );
     }
 }

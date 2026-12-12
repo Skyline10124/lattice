@@ -1048,6 +1048,7 @@ fn input_entry(node: NodeId, text: &str) -> Box<ConversationEntry> {
     Box::new(ConversationEntry::Input {
         node,
         accepted_at: "2026-10-17T00:00:00Z".parse().unwrap(),
+        timezone: None,
         input: lattice_context::ContextInput::new(
             lattice_context::Channel::parse("cli").expect("解析测试通道名"),
             vec![lattice_conversation::MessageSemantic::Text { text: text.into() }],

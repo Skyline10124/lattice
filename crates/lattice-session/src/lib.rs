@@ -5,6 +5,7 @@
 
 pub use lattice_context::{
     Channel, ContextEdit, ContextError, ContextInput, ContextOp, EffectiveContext,
+    ProjectedTimeZone, TimeZoneSource,
 };
 pub use lattice_store::StateLayout;
 
@@ -14,9 +15,10 @@ pub mod store;
 pub use store::current_format_version as current_store_format_version;
 
 pub use model::{
-    AgentName, AgentNameError, MAX_AGENT_NAME_BYTES, MAX_MODEL_ATTEMPTS, MAX_RETRY_DELAY_MS,
-    MAX_TURN_TIMEOUT_SECS, ProjectPath, ProjectPathError, RetryPolicy, RetryPolicyError,
-    TurnTimeout, TurnTimeoutError,
+    AgentName, AgentNameError, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone,
+    IanaTimeZoneError, InputTimeZone, InputTimeZoneError, MAX_AGENT_NAME_BYTES, MAX_MODEL_ATTEMPTS,
+    MAX_RETRY_DELAY_MS, MAX_TIMEZONE_BYTES, MAX_TURN_TIMEOUT_SECS, ProjectPath, ProjectPathError,
+    RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError, project_input_time,
 };
 
 /// Shared typed transcript helpers for tests.

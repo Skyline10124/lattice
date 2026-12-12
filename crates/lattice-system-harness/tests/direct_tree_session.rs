@@ -21,7 +21,10 @@ fn first_prompt_is_the_only_session_creation_and_request() {
         .unwrap();
     world.init_git_project().unwrap();
     world.budget(&spec);
+    // 后台以 UTC 启动，随后前端 CLI 改用非整点时区 Asia/Kathmandu (+05:45)，核验 client 优先于 host。
+    world.set_env("TZ", "UTC");
     world.start_daemon().expect("显式启动后台");
+    world.set_env("TZ", "Asia/Kathmandu");
     let mut provider = FakeLlmServer::start(SseScript::plain("answer")).unwrap();
     world
         .wire_provider(fixture, &provider, FAKE_API_KEY)
@@ -72,13 +75,20 @@ fn first_prompt_is_the_only_session_creation_and_request() {
         assert_eq!(detail["steps"].as_array().unwrap().len(), 1);
         let captures = provider.captured_requests();
         assert_eq!(captures.len(), 1, "不应产生额外的引导请求");
+        let expected_open = support::context_open_at(
+            "cli",
+            &detail["accepted_at"],
+            5 * 60 + 45,
+            "Asia/Kathmandu",
+            "client",
+        );
         assert_eq!(
             captures[0].raw["messages"]
                 .as_array()
                 .unwrap()
                 .last()
                 .unwrap()["content"],
-            "<lattice-context channel=\"cli\">\nfirst real input\n</lattice-context>"
+            format!("{expected_open}\nfirst real input\n</lattice-context>")
         );
         evidence.record_captures(captures);
         provider.shutdown(spec.step_timeout()).unwrap();
@@ -503,25 +513,66 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
         );
         let tool_value = &step_entry["reply"]["results"][0]["payload"]["payload"]["value"];
         assert_eq!(tool_value, &json!({"appended":true}));
-        let first_text =
-            fork_history["entries"][0]["input"]["message"]["parts"][0]["semantic"]["text"]["text"]
+        let first_entry = &fork_history["entries"][0];
+        let first_text = first_entry["input"]["message"]["parts"][0]["semantic"]["text"]["text"]
+            .as_str()
+            .unwrap();
+        let mut fork_view = support::Watcher::open(&world, spec.step_timeout(), sid);
+        let fork_entries = &fork_view.initial().entries;
+        let fork_input_entry = fork_entries
+            .values()
+            .rfind(|e| e.is_input())
+            .expect("分叉视图应含最新输入");
+        let first_open = {
+            let tz = &first_entry["timezone"];
+            assert_eq!(tz["source"], "client");
+            let raw_msgs = captures[2].raw["messages"].as_array().unwrap();
+            let line = raw_msgs[1]["content"]
                 .as_str()
+                .unwrap()
+                .lines()
+                .next()
                 .unwrap();
+            assert_eq!(
+                support::context_body(raw_msgs[1]["content"].as_str().unwrap(), "cli"),
+                first_text
+            );
+            line.to_owned()
+        };
+        let fork_open = {
+            assert_eq!(fork_input_entry.raw["timezone"]["source"], "client");
+            let raw_msgs = captures[2].raw["messages"].as_array().unwrap();
+            let line = raw_msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            assert_eq!(
+                support::context_body(raw_msgs[4]["content"].as_str().unwrap(), "cli"),
+                "fork"
+            );
+            line.to_owned()
+        };
         let expected = json!([
             {"role":"system","content":"Beta isolated prompt."},
-            {"role":"user","content":format!("<lattice-context channel=\"cli\">\n{first_text}\n</lattice-context>")},
+            {"role":"user","content":format!("{first_open}\n{first_text}\n</lattice-context>")},
             {"role":"assistant","content":null,"tool_calls":[{"id":"create","type":"function","function":{
                 "name":"write_marker","arguments":serde_json::to_string(&call["arguments"]).unwrap()}}]},
             {"role":"tool","tool_call_id":"create","content":serde_json::to_string(tool_value).unwrap()},
-            {"role":"user","content":"<lattice-context channel=\"cli\">\nfork\n</lattice-context>"},
+            {"role":"user","content":format!("{fork_open}\nfork\n</lattice-context>")},
         ]);
         assert_eq!(captures[2].raw["messages"], expected);
+        let root_msgs = captures[4].raw["messages"].as_array().unwrap();
+        assert_eq!(root_msgs.len(), 2);
         assert_eq!(
-            captures[4].raw["messages"],
-            json!([
-                {"role":"system","content":"Beta isolated prompt."},
-                {"role":"user","content":"<lattice-context channel=\"cli\">\nroot input\n</lattice-context>"}
-            ])
+            root_msgs[0],
+            json!({"role":"system","content":"Beta isolated prompt."})
+        );
+        assert_eq!(root_msgs[1]["role"], "user");
+        assert_eq!(
+            support::context_body(root_msgs[1]["content"].as_str().unwrap(), "cli"),
+            "root input"
         );
         for request in &captures {
             let tools = request.raw["tools"].as_array().unwrap();
@@ -693,7 +744,7 @@ fn legacy_stores_are_refused_before_any_new_database_or_request() {
             assert_eq!(error["kind"], "store_unavailable", "{error}");
             assert_eq!(error["store"]["type"], "unsupported_version", "{error}");
             assert_eq!(error["store"]["found"], 10, "{error}");
-            assert_eq!(error["store"]["supported"], 13, "{error}");
+            assert_eq!(error["store"]["supported"], 14, "{error}");
             assert_eq!(
                 error["store"]["path"],
                 serde_json::json!(canonical_db),
@@ -737,6 +788,7 @@ fn ipc_context_feed_op_inspect_trigger_and_expected_position_end_to_end() {
     const STALE_SUBMIT_TURN: &str = "44444444-4444-4444-8444-000000000003";
 
     let (world, spec) = support::direct_world("ipc-context-ops", "reader", "");
+    world.set_env("TZ", "Invalid/NoSuchZone");
     let budget = world.budget(&spec);
     let wait = || budget.cap_timeout(spec.step_timeout());
     let mut evidence = support::evidence(&world, &spec);
@@ -934,9 +986,18 @@ fn ipc_context_feed_op_inspect_trigger_and_expected_position_end_to_end() {
             "省略节点 1 后模型只应看到 system 与被替换后的节点 2：{messages:?}"
         );
         assert_eq!(messages[1]["role"], "user");
+        let node2_raw = &watcher.view.entries[&2].raw;
+        assert_eq!(
+            node2_raw["timezone"],
+            json!({"timezone": "UTC", "source": "fallback"}),
+            "无客户端时区且宿主机时区无效时必须回退为 UTC fallback"
+        );
+        let expected_open2 =
+            support::context_open_at("im", &node2_raw["accepted_at"], 0, "UTC", "fallback");
         assert_eq!(
             messages[1]["content"],
-            "<lattice-context channel=\"im\">\nrewritten prompt\n</lattice-context>"
+            format!("{expected_open2}\nrewritten prompt\n</lattice-context>"),
+            "ReplaceInput 必须保留节点 2 原始接受时间与冻结时区"
         );
         evidence.record_captures(captures);
         server.shutdown(wait()).unwrap();

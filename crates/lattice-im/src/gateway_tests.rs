@@ -4072,6 +4072,42 @@ fn private_document_update(
     raw.into_domain()
 }
 
+fn context_open_tag(value: &serde_json::Value, channel: &str) -> String {
+    let raw = match value {
+        serde_json::Value::String(text) => text.split('\n').next().unwrap_or_default(),
+        serde_json::Value::Array(parts) => parts
+            .first()
+            .and_then(|p| p["text"].as_str())
+            .and_then(|t| t.split('\n').next())
+            .unwrap_or_default(),
+        _ => panic!("用户消息 content 必须为字符串或片段数组: {value}"),
+    };
+    let prefix = format!("<lattice-context channel=\"{channel}\" accepted_at=\"");
+    let rest = raw
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("开标签缺少渠道或接受时间前缀 `{prefix}`，实际: {raw}"));
+    let (at, rest) = rest
+        .split_once("\" timezone=\"")
+        .unwrap_or_else(|| panic!("开标签缺少 timezone 属性，实际: {raw}"));
+    chrono::DateTime::parse_from_rfc3339(at)
+        .unwrap_or_else(|err| panic!("accepted_at 不是合法 RFC 3339 时间 `{at}`: {err}"));
+    let (tz, rest) = rest
+        .split_once("\" timezone_source=\"")
+        .unwrap_or_else(|| panic!("开标签缺少 timezone_source 属性，实际: {raw}"));
+    assert!(
+        lattice_ipc::IanaTimeZone::parse(tz).is_ok(),
+        "开标签 timezone 不是规范 IANA 时区名: {tz}"
+    );
+    let src = rest
+        .strip_suffix("\">")
+        .unwrap_or_else(|| panic!("开标签未正常闭合，实际: {raw}"));
+    assert!(
+        matches!(src, "user" | "client" | "host" | "fallback"),
+        "未知 timezone_source: {src}"
+    );
+    raw.to_owned()
+}
+
 // 场景 13：授权私聊单张压缩 photo（无说明、带说明、说明为 /new 不触发会话重置）
 // 与未压缩 PNG/WebP/GIF document 端到端提交，核对假模型收到的图片字节、MIME、[Image] / [Image, Text] 顺序与会话库 BLOBS 历史重放持久化。
 #[tokio::test]
@@ -4113,12 +4149,13 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
     let user_msg1 = req1["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(user_msg1["role"], "user");
+    let mut captured_opens = vec![context_open_tag(&user_msg1["content"], "im/telegram:7001")];
     assert_eq!(
         user_msg1["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": &captured_opens[0]
             },
             {
                 "type": "image_url",
@@ -4169,12 +4206,14 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         "多轮会话第 2 轮请求必须从会话库 BLOBS 重放第 1 轮已持久化的图片"
     );
     let user_msg2 = msgs_arr2.last().unwrap();
+    let open2 = context_open_tag(&user_msg2["content"], "im/telegram:7001");
+    captured_opens.push(open2.clone());
     assert_eq!(
         user_msg2["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": open2
             },
             {
                 "type": "image_url",
@@ -4209,12 +4248,14 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         msgs_arr3.iter().any(|m| m["content"] == "第2轮图文回复"),
         "图片 caption 为 /new 时不得重置会话，仍须携带既有会话历史"
     );
+    let open3 = context_open_tag(&msgs_arr3.last().unwrap()["content"], "im/telegram:7001");
+    captured_opens.push(open3.clone());
     assert_eq!(
         msgs_arr3.last().unwrap()["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": open3
             },
             {
                 "type": "image_url",
@@ -4275,12 +4316,14 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         let req_json: serde_json::Value =
             serde_json::from_str(&read_http_request(&mut sock).await).unwrap();
         let last_user = req_json["messages"].as_array().unwrap().last().unwrap();
+        let open_doc = context_open_tag(&last_user["content"], "im/telegram:7001");
+        captured_opens.push(open_doc.clone());
         assert_eq!(
             last_user["content"],
             serde_json::json!([
                 {
                     "type": "text",
-                    "text": "<lattice-context channel=\"im/telegram:7001\">"
+                    "text": open_doc
                 },
                 {
                     "type": "image_url",
@@ -4330,12 +4373,14 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     let last_user7 = msgs_arr7.last().unwrap();
     assert_eq!(last_user7["role"], "user");
+    let open7 = context_open_tag(&last_user7["content"], "im/telegram:7001");
+    captured_opens.push(open7.clone());
+    let expected_text7 = format!("{open7}\n总结以上全部图片\n</lattice-context>");
     assert!(
-        last_user7["content"]
-            == "<lattice-context channel=\"im/telegram:7001\">\n总结以上全部图片\n</lattice-context>"
+        last_user7["content"] == expected_text7
             || last_user7["content"]
-                == serde_json::json!([{"type": "text", "text": "<lattice-context channel=\"im/telegram:7001\">\n总结以上全部图片\n</lattice-context>"}]),
-        "第 7 轮末尾用户消息正文必须为包裹 channel 后的“总结以上全部图片”，实际: {}",
+                == serde_json::json!([{"type": "text", "text": expected_text7}]),
+        "第 7 轮末尾用户消息正文必须为包裹 channel 与时间后的“总结以上全部图片”，实际: {}",
         last_user7["content"]
     );
     write_sse_complete(&mut s7, None, "第7轮总结回复", None).await;
@@ -4361,12 +4406,29 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
 
     let client = LocalClient::new(harness.layout.clone());
     let mut observed = client.observe(bound_sid);
-    let user_messages = bounded(async {
+    let (user_messages, persisted_opens) = bounded(async {
         let mut msgs = Vec::new();
+        let mut opens = Vec::new();
         while msgs.len() < 7 {
             match observed.next().await {
                 Some(LocalUpdate::Entry { entry }) => {
-                    if let ConversationEntry::Input { input, .. } = *entry {
+                    if let ConversationEntry::Input {
+                        accepted_at,
+                        timezone,
+                        input,
+                        ..
+                    } = *entry
+                    {
+                        let tz = timezone.expect("新写入的输入条目必须携带冻结时区");
+                        let (at_str, proj) =
+                            lattice_ipc::project_input_time(accepted_at, Some(&tz));
+                        let proj = proj.unwrap();
+                        opens.push(format!(
+                            "<lattice-context channel=\"{}\" accepted_at=\"{at_str}\" timezone=\"{}\" timezone_source=\"{}\">",
+                            input.channel(),
+                            proj.name,
+                            proj.source,
+                        ));
                         msgs.push(input.message().clone());
                     }
                 }
@@ -4374,10 +4436,14 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
                 None => panic!("会话观察流在收齐 7 条用户消息前意外结束"),
             }
         }
-        msgs
+        (msgs, opens)
     })
     .await;
     drop(observed);
+    assert_eq!(
+        captured_opens, persisted_opens,
+        "模型实际收到的每轮 <lattice-context> 时间与时区必须与会话库持久记录逐条完全一致"
+    );
     assert_eq!(
         user_messages.len(),
         7,
@@ -4490,12 +4556,13 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
     let (mut s1, _) = bounded(harness.listener.accept()).await.unwrap();
     let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
     let user_msg1 = req1["messages"].as_array().unwrap().last().unwrap();
+    let stk_open1 = context_open_tag(&user_msg1["content"], "im/telegram:7001");
     assert_eq!(
         user_msg1["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": stk_open1
             },
             {
                 "type": "image_url",
@@ -4544,12 +4611,13 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
     let (mut s2, _) = bounded(harness.listener.accept()).await.unwrap();
     let req2: serde_json::Value = serde_json::from_str(&read_http_request(&mut s2).await).unwrap();
     let user_msg2 = req2["messages"].as_array().unwrap().last().unwrap();
+    let stk_open2 = context_open_tag(&user_msg2["content"], "im/telegram:7001");
     assert_eq!(
         user_msg2["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": stk_open2
             },
             {
                 "type": "image_url",
@@ -4592,12 +4660,13 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
     let (mut s3, _) = bounded(harness.listener.accept()).await.unwrap();
     let req3: serde_json::Value = serde_json::from_str(&read_http_request(&mut s3).await).unwrap();
     let user_msg3 = req3["messages"].as_array().unwrap().last().unwrap();
+    let stk_open3 = context_open_tag(&user_msg3["content"], "im/telegram:7001");
     assert_eq!(
         user_msg3["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": stk_open3
             },
             {
                 "type": "image_url",
@@ -5532,12 +5601,13 @@ async fn merges_out_of_order_album_batches_after_600ms_and_acks_atomically_after
     let req_json: serde_json::Value =
         serde_json::from_str(&read_http_request(&mut sock).await).unwrap();
     let last_user = req_json["messages"].as_array().unwrap().last().unwrap();
+    let album_open = context_open_tag(&last_user["content"], "im/telegram:7001");
     assert_eq!(
         last_user["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": album_open
             },
             {
                 "type": "image_url",
@@ -7927,12 +7997,16 @@ async fn replays_im_persisted_blobs_when_local_client_continues_same_session() {
     let (mut sock1, _) = bounded(harness.listener.accept()).await.unwrap();
     let req1: serde_json::Value =
         serde_json::from_str(&read_http_request(&mut sock1).await).unwrap();
+    let cross_open1 = context_open_tag(
+        &req1["messages"].as_array().unwrap().last().unwrap()["content"],
+        "im/telegram:7001",
+    );
     assert_eq!(
         req1["messages"].as_array().unwrap().last().unwrap()["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": cross_open1
             },
             {
                 "type": "image_url",
@@ -7998,11 +8072,13 @@ async fn replays_im_persisted_blobs_when_local_client_continues_same_session() {
         );
         let last_user = msgs_arr.last().unwrap();
         assert_eq!(last_user["role"], "user");
+        let cross_open2 = context_open_tag(&last_user["content"], "cli");
+        let expected_cli =
+            format!("{cross_open2}\n终端 CLI 纯文本续发：请结合上一轮图片回答\n</lattice-context>");
         assert!(
-            last_user["content"]
-                == "<lattice-context channel=\"cli\">\n终端 CLI 纯文本续发：请结合上一轮图片回答\n</lattice-context>"
+            last_user["content"] == expected_cli
                 || last_user["content"]
-                    == serde_json::json!([{"type": "text", "text": "<lattice-context channel=\"cli\">\n终端 CLI 纯文本续发：请结合上一轮图片回答\n</lattice-context>"}]),
+                    == serde_json::json!([{"type": "text", "text": expected_cli}]),
             "末尾用户消息应为 LocalClient 提交的纯文本续发内容，实际: {}",
             last_user["content"]
         );

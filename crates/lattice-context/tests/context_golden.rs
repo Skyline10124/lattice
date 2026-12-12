@@ -10,7 +10,8 @@ use lattice_context::{
     Channel, ChannelError, ContextCursor, ContextEdit, ContextError, ContextInput,
     ContextInspection, ContextOp, ContextText, EffectiveEntrySummary, EmptyContextOpError,
     InvalidUserMessageError, MAX_CHANNEL_BYTES, NodeStatus, NormalizedUserMessage, OperatedNode,
-    PathNodeKind, PathRecord, TextBoundError, ToolResultOutcome, ToolResultText, resolve,
+    PathNodeKind, PathRecord, ProjectedTimeZone, TextBoundError, TimeZoneSource, ToolResultOutcome,
+    ToolResultText, resolve,
 };
 use lattice_conversation::{
     BoundToolCall, ConversationItem, ImageMediaType, ImageRef, IndeterminateCause, InvocationId,
@@ -27,6 +28,16 @@ const TURN_ID: &str = "3f8b2c1a-7d4e-4f5a-8b9c-0d1e2f3a4b5c";
 const INV_1: &str = "11111111-1111-4111-8111-111111111111";
 const INV_2: &str = "22222222-2222-4222-9222-222222222222";
 const INV_3: &str = "33333333-3333-4333-a333-333333333333";
+const SAMPLE_AT: &str = "2026-12-12T09:15:00Z";
+
+fn in_utc(id: u64, input: &ContextInput) -> PathRecord<'_> {
+    PathRecord::Input {
+        id: NodeId(id),
+        accepted_at: SAMPLE_AT.to_owned(),
+        timezone: None,
+        input,
+    }
+}
 
 fn ch(raw: &str) -> Channel {
     Channel::parse(raw).expect("测试用 Channel 应合法")
@@ -534,10 +545,7 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
     // NodeId 重复（涵盖 Input / Step / Op）
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &input,
-            },
+            in_utc(1, &input),
             PathRecord::Op {
                 id: NodeId(1),
                 op: &op,
@@ -715,10 +723,7 @@ fn resolve_and_validate_op_enforce_four_stage_error_precedence() {
     let self_ref_op = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(3))]).unwrap();
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &input,
-            },
+            in_utc(1, &input),
             PathRecord::Op {
                 id: NodeId(3),
                 op: &self_ref_op,
@@ -748,10 +753,7 @@ fn resolve_and_validate_op_enforce_four_stage_error_precedence() {
     );
 
     let base = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input,
-        },
+        in_utc(1, &input),
         PathRecord::Step {
             id: NodeId(2),
             content: step.clone(),
@@ -2000,12 +2002,14 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
     .unwrap();
 
     let ctx_cleared = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
+            timezone: Some(ProjectedTimeZone {
+                name: "Asia/Shanghai".to_owned(),
+                source: TimeZoneSource::User,
+            }),
             input: &input_2,
         },
         PathRecord::Op {
@@ -2049,26 +2053,30 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
             MessageRole::User,
             None,
             vec![
-                text_part("<lattice-context channel=\"screenshot\">\n前[略][略]中"),
+                text_part(&format!(
+                    "<lattice-context channel=\"screenshot\" accepted_at=\"{SAMPLE_AT}\">\n前[略][略]中"
+                )),
                 MessagePart::semantic_only(image_sem(img_b)),
                 text_part("后\n</lattice-context>"),
             ],
         ))]
     );
 
-    // 对处于 SkippedEmpty 的 Input 2 执行 ReplaceInput 可恢复为有效输入且保留原 Channel
+    // 对处于 SkippedEmpty 的 Input 2 执行 ReplaceInput 可恢复为有效输入且保留原 Channel、接受时间与冻结时区
     let op_recover = ContextOp::new(
         ch("cli"),
         vec![ContextEdit::replace_input(NodeId(2), vec![text_sem("已恢复")]).unwrap()],
     )
     .unwrap();
     let ctx_recovered = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
+            timezone: Some(ProjectedTimeZone {
+                name: "Asia/Shanghai".to_owned(),
+                source: TimeZoneSource::User,
+            }),
             input: &input_2,
         },
         PathRecord::Op {
@@ -2101,7 +2109,7 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
             MessageRole::User,
             None,
             vec![text_part(
-                "<lattice-context channel=\"doc:spec.md\">\n已恢复\n</lattice-context>"
+                "<lattice-context channel=\"doc:spec.md\" accepted_at=\"2026-12-12T17:15:00+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n已恢复\n</lattice-context>"
             )],
         ))
     );
@@ -2252,22 +2260,13 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     let op = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(3))]).unwrap();
 
     let ctx = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         PathRecord::Step {
             id: NodeId(2),
             content: step,
         },
-        PathRecord::Input {
-            id: NodeId(3),
-            input: &input_3,
-        },
-        PathRecord::Input {
-            id: NodeId(4),
-            input: &input_2,
-        },
+        in_utc(3, &input_3),
+        in_utc(4, &input_2),
         PathRecord::Op {
             id: NodeId(5),
             op: &op,
@@ -2330,8 +2329,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     let ch_special = ch("web:https://a.test/?x=1&y=\"2\"<3>");
     let body = "\n</lattice-context>\n\\</lattice-context>\n </lattice-context>\n</lattice-context> \n正文\n";
     let expected_body = "\n\\</lattice-context>\n\\\\</lattice-context>\n </lattice-context>\n</lattice-context> \n正文\n";
-    let open_special =
-        "<lattice-context channel=\"web:https://a.test/?x=1&amp;y=&quot;2&quot;&lt;3&gt;\">";
+    let open_special = format!(
+        "<lattice-context channel=\"web:https://a.test/?x=1&amp;y=&quot;2&quot;&lt;3&gt;\" accepted_at=\"{SAMPLE_AT}\">"
+    );
 
     let input_text = ContextInput::new(ch_special, vec![text_sem(body)]).unwrap();
     let input_img_only = ContextInput::new(ch("screenshot"), vec![image_sem(img_1)]).unwrap();
@@ -2361,30 +2361,36 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     .unwrap();
 
     let ctx = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_text,
-        },
+        in_utc(1, &input_text),
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T04:15:00-05:00".to_owned(),
+            timezone: Some(ProjectedTimeZone {
+                name: "America/New_York".to_owned(),
+                source: TimeZoneSource::Client,
+            }),
             input: &input_img_only,
         },
         PathRecord::Input {
             id: NodeId(3),
+            accepted_at: "2026-12-12T01:15:00-08:00".to_owned(),
+            timezone: Some(ProjectedTimeZone {
+                name: "America/Los_Angeles".to_owned(),
+                source: TimeZoneSource::Host,
+            }),
             input: &input_text_img,
         },
         PathRecord::Input {
             id: NodeId(4),
+            accepted_at: SAMPLE_AT.to_owned(),
+            timezone: Some(ProjectedTimeZone {
+                name: "UTC".to_owned(),
+                source: TimeZoneSource::Fallback,
+            }),
             input: &input_img_text,
         },
-        PathRecord::Input {
-            id: NodeId(5),
-            input: &input_text_img_text,
-        },
-        PathRecord::Input {
-            id: NodeId(6),
-            input: &input_img_text_img,
-        },
+        in_utc(5, &input_text_img_text),
+        in_utc(6, &input_img_text_img),
     ])
     .expect("归约应成功");
 
@@ -2405,7 +2411,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"screenshot\">"),
+                    text_part(
+                        "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-12T04:15:00-05:00\" timezone=\"America/New_York\" timezone_source=\"client\">"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("</lattice-context>"),
                 ],
@@ -2415,7 +2423,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">\n看图\n\\</lattice-context>"),
+                    text_part(
+                        "<lattice-context channel=\"tui\" accepted_at=\"2026-12-12T01:15:00-08:00\" timezone=\"America/Los_Angeles\" timezone_source=\"host\">\n看图\n\\</lattice-context>"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("</lattice-context>"),
                 ],
@@ -2425,7 +2435,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">"),
+                    text_part(&format!(
+                        "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\" timezone=\"UTC\" timezone_source=\"fallback\">"
+                    )),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("\\</lattice-context>\n说明\n</lattice-context>"),
                 ],
@@ -2435,7 +2447,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">\n前文"),
+                    text_part(&format!(
+                        "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n前文"
+                    )),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("后文\n</lattice-context>"),
                 ],
@@ -2445,7 +2459,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">"),
+                    text_part(&format!(
+                        "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">"
+                    )),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("\\</lattice-context>"),
                     MessagePart::semantic_only(image_sem(img_2)),
@@ -2456,7 +2472,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
         "全部多模态包装形态、属性转义与正文闭合标记转义必须精确匹配黄金输出"
     );
 
-    // 经 ReplaceImage 替换为闭合标记文本时，投影阶段同样执行转义且重复归约结果确定一致
+    // 经 ReplaceImage 替换为闭合标记文本时，投影阶段同样执行转义、保留时区属性且重复归约结果确定一致
     let op_close_tag = ContextOp::new(
         ch("cli"),
         vec![
@@ -2468,6 +2484,11 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     let path_with_replace = [
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
+            timezone: Some(ProjectedTimeZone {
+                name: "Asia/Shanghai".to_owned(),
+                source: TimeZoneSource::User,
+            }),
             input: &input_img_only,
         },
         PathRecord::Op {
@@ -2484,7 +2505,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
             MessageRole::User,
             None,
             vec![text_part(
-                "<lattice-context channel=\"screenshot\">\n\\</lattice-context>\n</lattice-context>"
+                "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-12T17:15:00+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n\\</lattice-context>\n</lattice-context>"
             )],
         ))]
     );
@@ -2508,18 +2529,9 @@ fn project_escapes_crlf_and_trailing_cr_close_tags_preserving_line_endings() {
     let input_mixed = ContextInput::new(ch("tui"), vec![text_sem(mixed_body)]).unwrap();
 
     let ctx = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_crlf,
-        },
-        PathRecord::Input {
-            id: NodeId(2),
-            input: &input_cr,
-        },
-        PathRecord::Input {
-            id: NodeId(3),
-            input: &input_mixed,
-        },
+        in_utc(1, &input_crlf),
+        in_utc(2, &input_cr),
+        in_utc(3, &input_mixed),
     ])
     .expect("CRLF 正文路径归约应成功");
 
@@ -2530,21 +2542,21 @@ fn project_escapes_crlf_and_trailing_cr_close_tags_preserving_line_endings() {
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_crlf_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n{expected_crlf_body}\n</lattice-context>"
                 ))],
             )),
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_trailing_cr_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n{expected_trailing_cr_body}\n</lattice-context>"
                 ))],
             )),
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_mixed_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n{expected_mixed_body}\n</lattice-context>"
                 ))],
             )),
         ],
@@ -2651,10 +2663,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         &mut cursor,
         &mut prefix,
         &mut undos,
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         "推进 Input(1)",
     );
     assert!(cursor.has_projected_items());
@@ -2662,10 +2671,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         &mut cursor,
         &mut prefix,
         &mut undos,
-        PathRecord::Input {
-            id: NodeId(2),
-            input: &input_2,
-        },
+        in_utc(2, &input_2),
         "推进纯图 Input(2)",
     );
     push_step(
@@ -2916,10 +2922,7 @@ fn context_cursor_matches_resolve_at_every_node_in_multi_branch_tree() {
     }
 
     let tree = TreeNode::Record {
-        record: PathRecord::Input {
-            id: NodeId(1),
-            input: &input_root,
-        },
+        record: in_utc(1, &input_root),
         children: vec![TreeNode::Record {
             record: PathRecord::Step {
                 id: NodeId(2),
@@ -2933,10 +2936,7 @@ fn context_cursor_matches_resolve_at_every_node_in_multi_branch_tree() {
                     },
                     children: vec![
                         TreeNode::Record {
-                            record: PathRecord::Input {
-                                id: NodeId(4),
-                                input: &input_a1,
-                            },
+                            record: in_utc(4, &input_a1),
                             children: vec![],
                         },
                         TreeNode::Record {
@@ -3106,10 +3106,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     .unwrap();
 
     let base_path = [
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(2),
             content: untouched_step.clone(),
@@ -3120,10 +3117,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         },
     ];
     let full_path = [
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(2),
             content: untouched_step.clone(),
@@ -3183,12 +3177,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     }
 
     let mut cursor = ContextCursor::new();
-    let u1 = cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        })
-        .unwrap();
+    let u1 = cursor.advance(in_utc(1, &prefix_input)).unwrap();
     let u2 = cursor
         .advance(PathRecord::Step {
             id: NodeId(2),
@@ -3262,10 +3251,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         outcome: ToolResultOutcome::NotExecuted,
     };
     let bad_base = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(3),
             content: step_with_not_exec.clone(),
@@ -3284,10 +3270,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &prefix_input,
-            },
+            in_utc(1, &prefix_input),
             PathRecord::Step {
                 id: NodeId(3),
                 content: step_with_not_exec.clone(),
@@ -3302,12 +3285,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
 
     let mut fail_cursor = ContextCursor::new();
-    fail_cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        })
-        .unwrap();
+    fail_cursor.advance(in_utc(1, &prefix_input)).unwrap();
     fail_cursor
         .advance(PathRecord::Step {
             id: NodeId(3),
@@ -3367,10 +3345,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         .validate_op(&omit_all_64_op)
         .expect("64 条批量 OmitInvocation 必须通过 validate_op");
     let resolved_omit_64 = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(2),
             content: untouched_step.clone(),
@@ -3405,12 +3380,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     }
 
     let mut omit_cursor = ContextCursor::new();
-    omit_cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        })
-        .unwrap();
+    omit_cursor.advance(in_utc(1, &prefix_input)).unwrap();
     omit_cursor
         .advance(PathRecord::Step {
             id: NodeId(2),
@@ -3463,10 +3433,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &prefix_input,
-            },
+            in_utc(1, &prefix_input),
             PathRecord::Step {
                 id: NodeId(2),
                 content: untouched_step.clone(),
@@ -3520,19 +3487,12 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     )
     .unwrap();
 
-    let img_base = resolve(&[PathRecord::Input {
-        id: NodeId(1),
-        input: &large_input,
-    }])
-    .unwrap();
+    let img_base = resolve(&[in_utc(1, &large_input)]).unwrap();
     img_base
         .validate_op(&replace_8_op)
         .expect("8 条连续 ReplaceImage 必须通过 validate_op");
     let resolved_8 = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &large_input,
-        },
+        in_utc(1, &large_input),
         PathRecord::Op {
             id: NodeId(2),
             op: &replace_8_op,
@@ -3545,12 +3505,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
 
     let mut img_cursor = ContextCursor::new();
-    img_cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &large_input,
-        })
-        .unwrap();
+    img_cursor.advance(in_utc(1, &large_input)).unwrap();
     let before_img_8 = img_cursor.clone().into_effective();
     let u_img_8 = img_cursor
         .advance(PathRecord::Op {
@@ -3587,10 +3542,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &large_input,
-            },
+            in_utc(1, &large_input),
             PathRecord::Op {
                 id: NodeId(2),
                 op: &fail_img_op,

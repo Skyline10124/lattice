@@ -17,7 +17,7 @@ pub(super) const TURN_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new
 pub(super) const INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("invocation_index");
 pub(super) const BLOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("blobs");
 pub(super) const BLOB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("blob_meta");
-pub(super) const VERSION: u32 = 13;
+pub(super) const VERSION: u32 = 14;
 /// redb 页缓存上限（32 MiB），防止图片大页在打开或运行期长期占满默认 1 GiB 读缓存。
 pub(super) const CACHE_BYTES: usize = 32 * 1024 * 1024;
 

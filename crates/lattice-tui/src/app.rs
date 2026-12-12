@@ -1274,6 +1274,7 @@ impl App {
             workspace: self.project_root.clone(),
             trigger_channel: tui_channel,
             inputs,
+            timezone: lattice_local::CallerTimeZone::detect_client(),
             expected_settings: Some(expected_settings),
             expected_position: Some(expected_position),
         };
@@ -1338,6 +1339,7 @@ impl App {
             workspace: plan.workspace.clone(),
             trigger_channel: plan.trigger_channel.clone(),
             inputs,
+            timezone: plan.timezone.clone(),
             expected_settings: plan.expected_settings,
             expected_position: plan.expected_position,
         })

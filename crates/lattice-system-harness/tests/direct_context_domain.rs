@@ -57,6 +57,8 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
     let driver = driver();
     let (world, spec) = direct_world("context-domain-core", "ctx", "");
     world.budget(&spec);
+    // 后台宿主机运行在 Asia/Shanghai，用于验证客户端无法检测时区时回退到 host。
+    world.set_env("TZ", "Asia/Shanghai");
     world.start_daemon().expect("显式启动后台");
     let mut server = wire_fake_llm(
         &world,
@@ -74,7 +76,8 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
     let mut evidence = evidence(&world, &spec);
     let send = SessionSendDriver::new(&driver, &world, &spec, "ctx");
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // 1. 首轮带自定义通道与图片发送。
+        // 1. 首轮带自定义通道与图片发送（客户端环境为 Asia/Kathmandu，记为 client）。
+        world.set_env("TZ", "Asia/Kathmandu");
         let first_cmd = send
             .run_command(&[
                 "--json",
@@ -98,7 +101,8 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         .unwrap();
         let sid = first.accepted_session_id().unwrap().to_owned();
 
-        // 2. 通过 session feed 追加两条多渠道输入（图文与纯文本），均不触发模型请求。
+        // 2. 通过 session feed 追加两条多渠道输入（客户端时区无效时由后台回退为宿主机 Asia/Shanghai host），均不触发模型请求。
+        world.set_env("TZ", "Invalid/NoSuchZone");
         let feed_note_cmd = send
             .run_command(&[
                 "--json",
@@ -270,19 +274,37 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
 
         let captures = server.captured_requests();
         require(captures.len() == 2, "此时应有 2 次模型请求").unwrap();
+        let mut watcher = support::Watcher::open(&world, spec.step_timeout(), &sid);
+        let view_entries = &watcher.initial().entries;
+        let seed_open = support::context_open_at(
+            "cli/seed",
+            &view_entries[&1].raw["accepted_at"],
+            5 * 60 + 45,
+            "Asia/Kathmandu",
+            "client",
+        );
+        let note_open = support::context_open_at(
+            "cli/note",
+            &view_entries[&note_node].raw["accepted_at"],
+            8 * 60,
+            "Asia/Shanghai",
+            "host",
+        );
         let second_raw = captures[1].raw.to_string();
+        let escaped_seed = seed_open.replace('"', "\\\"");
+        let escaped_note = note_open.replace('"', "\\\"");
         require(
-            second_raw.contains("<lattice-context channel=\\\"cli/seed\\\">")
+            second_raw.contains(&escaped_seed)
                 && second_raw.contains("首轮种子消息")
                 && second_raw.contains("改写后的首轮回复")
                 && !second_raw.contains("首轮助手回复")
-                && second_raw.contains("<lattice-context channel=\\\"cli/note\\\">")
+                && second_raw.contains(&escaped_note)
                 && second_raw.contains("改写后的笔记内容")
                 && !second_raw.contains("待改写笔记")
                 && !second_raw.contains("将被移出的草稿")
                 && second_raw.contains(PNG_B64)
                 && !second_raw.contains(JPEG_B64),
-            format!("trigger 发往模型的请求体未准确体现多渠道归约结果：{second_raw}"),
+            format!("trigger 发往模型的请求体未准确体现多渠道与时区归约结果：{second_raw}"),
         )
         .unwrap();
 

@@ -40,12 +40,12 @@ fn accepted(command: CommandOutcome) -> Result<SendExecution, AssertError> {
     Ok(execution)
 }
 
-/// 经 `watch` 视图读取本轮用户输入条目的片段（含结构化图片引用）。
-fn user_message_parts(
+/// 经 `watch` 视图读取本轮用户输入条目的完整 JSON（含接受时间、冻结时区与图片引用）。
+fn first_user_entry(
     world: &ScenarioWorld,
     spec: &ScenarioSpec,
     sid: &str,
-) -> Result<Vec<Value>, AssertError> {
+) -> Result<Value, AssertError> {
     let mut watcher = support::Watcher::open(world, spec.step_timeout(), sid);
     let view = watcher.initial();
     let entry = view
@@ -55,12 +55,7 @@ fn user_message_parts(
         .ok_or_else(|| AssertError::StdoutMissing {
             expected: "会话视图中缺少本轮用户输入条目".into(),
         })?;
-    entry.raw["input"]["message"]["parts"]
-        .as_array()
-        .cloned()
-        .ok_or_else(|| AssertError::StdoutMissing {
-            expected: "用户输入条目的片段列表必须为数组".into(),
-        })
+    Ok(entry.raw.clone())
 }
 
 fn assert_image_part(part: &Value, media_type: &str, byte_length: u64) -> Result<(), AssertError> {
@@ -78,8 +73,8 @@ fn assert_image_part(part: &Value, media_type: &str, byte_length: u64) -> Result
 }
 
 /// 五种协议里，本轮“文本 + PNG + JPEG”用户输入经模型上下文投影后的内容块（见 `docs/architecture/llm/protocols.md`）。
-fn expected_user_blocks(protocol: ProviderProtocol, text: &str) -> [Value; 4] {
-    let open = format!("<lattice-context channel=\"cli\">\n{text}");
+fn expected_user_blocks(protocol: ProviderProtocol, open_tag: &str, text: &str) -> [Value; 4] {
+    let open = format!("{open_tag}\n{text}");
     let close = "</lattice-context>";
     match protocol {
         ProviderProtocol::ChatCompletions => [
@@ -171,6 +166,7 @@ fn user_images_replay_after_daemon_restart() {
             .write_agent_profile(&agent, &fixture.model_ref().expect("生成模型引用失败"))
             .expect("写入 agent.toml 失败");
         world.init_git_project().expect("初始化 Git 项目失败");
+        world.set_env("TZ", "UTC");
         world.budget(&spec);
         world.start_daemon().expect("显式启动后台");
         let mut server = FakeLlmServer::start(sequence(vec![
@@ -212,7 +208,10 @@ fn user_images_replay_after_daemon_restart() {
             )
             .unwrap();
             let sid = first.accepted_session_id().unwrap().to_owned();
-            let parts = user_message_parts(&world, &spec, &sid).unwrap();
+            let entry = first_user_entry(&world, &spec, &sid).unwrap();
+            let parts = entry["input"]["message"]["parts"]
+                .as_array()
+                .expect("用户输入片段列表必须为数组");
             require(
                 parts.len() == 3 && parts[0]["semantic"]["text"]["text"] == "请比较这两张图",
                 format!("首轮用户消息应为文本加两张图片：{parts:?}"),
@@ -220,6 +219,8 @@ fn user_images_replay_after_daemon_restart() {
             .unwrap();
             assert_image_part(&parts[1], "png", 8).unwrap();
             assert_image_part(&parts[2], "jpeg", 4).unwrap();
+            let first_open =
+                support::context_open_at("cli", &entry["accepted_at"], 0, "UTC", "client");
 
             // 删掉图片文件再重启后台：续接只能从会话库重放图片。
             std::fs::remove_file(&shot).expect("删除 PNG 测试文件失败");
@@ -244,7 +245,7 @@ fn user_images_replay_after_daemon_restart() {
                 format!("{label} 第一次请求应只含首轮用户消息"),
             )
             .unwrap();
-            let expected = expected_user_blocks(protocol, "请比较这两张图");
+            let expected = expected_user_blocks(protocol, &first_open, "请比较这两张图");
             require(
                 *content_blocks(protocol, &first_request[0]) == json!(expected),
                 format!(

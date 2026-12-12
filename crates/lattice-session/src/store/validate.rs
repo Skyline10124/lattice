@@ -685,9 +685,17 @@ pub(super) fn records(r: &Records) -> Result<()> {
                     }
                     let record = match node {
                         Node::Root => None,
-                        Node::Input { input, .. } => {
-                            Some(lattice_context::PathRecord::Input { id: n, input })
-                        }
+                        Node::Input {
+                            accepted_at,
+                            timezone,
+                            input,
+                            ..
+                        } => Some(read::input_record(
+                            n,
+                            *accepted_at,
+                            timezone.as_ref(),
+                            input,
+                        )),
                         Node::ContextOp { op, .. } => {
                             Some(lattice_context::PathRecord::Op { id: n, op })
                         }

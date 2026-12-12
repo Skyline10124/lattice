@@ -126,6 +126,7 @@ fn build_image_store(state_root: &Path, image_count: usize) -> u64 {
                     channel: channel.clone(),
                     input: TurnInput::new(parts).expect("构造含图投喂输入失败"),
                     accepted_at: now + chrono::Duration::seconds(batch as i64 + 1),
+                    timezone: lattice_session::InputTimeZone::utc_fallback(),
                     expected_position: None,
                 },
             )
