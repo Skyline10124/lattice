@@ -282,7 +282,8 @@ fn interleaved_text_and_reasoning_keep_arrival_order_and_ignore_done_snapshots()
             reason: crate::ReplyStop::Stream(crate::StreamStop::Provider(crate::ProviderFailure {
                 message: "malformed Responses wire: completed replay metadata changed".into(),
                 retryable: false,
-            }))
+            })),
+            partial_text: Some("beforeafter".into())
         }
     );
 }
@@ -477,6 +478,7 @@ fn failures_keep_usage_and_unknown_incomplete_reasons_still_fail() {
             let (_, outcome, report) = collect(events);
             let ReplyOutcome::Interrupted {
                 reason: crate::ReplyStop::Stream(crate::StreamStop::Provider(failure)),
+                ..
             } = outcome
             else {
                 panic!("expected provider failure")
@@ -502,7 +504,7 @@ fn failures_keep_usage_and_unknown_incomplete_reasons_still_fail() {
             json!({"type":"error","code":code,"message":"server_error retry me"}),
         ]);
         assert!(
-            matches!(outcome,ReplyOutcome::Interrupted {reason:crate::ReplyStop::Stream(crate::StreamStop::Provider(failure))} if failure.retryable==retryable)
+            matches!(outcome,ReplyOutcome::Interrupted {reason:crate::ReplyStop::Stream(crate::StreamStop::Provider(failure)), .. } if failure.retryable==retryable)
         );
     }
 }
@@ -863,11 +865,19 @@ fn unknown_content_and_invalid_sequences_fail_without_exposing_payload() {
         invalid("function metadata changed"),
     ));
     for (events, expected) in cases {
-        let (_, outcome, _) = collect(events);
+        let (live, outcome, _) = collect(events);
+        let text: String = live
+            .iter()
+            .filter_map(|event| match event {
+                LlmEvent::Delta(crate::LiveDelta::Text(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
             outcome,
             ReplyOutcome::Interrupted {
-                reason: ReplyStop::Stream(expected)
+                reason: ReplyStop::Stream(expected),
+                partial_text: (!text.is_empty()).then_some(text)
             }
         );
         assert!(!format!("{outcome:?}").contains("private-payload"));
@@ -934,7 +944,7 @@ async fn item_argument_and_done_markers_require_response_completed() {
         if complete {
             assert!(matches!(outcome, ReplyOutcome::Complete { .. }));
         } else {
-            assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::UnexpectedEof) }));
+            assert!(matches!(outcome, ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::UnexpectedEof) , .. }));
             assert_eq!(report.finish_reason, None);
         }
     }

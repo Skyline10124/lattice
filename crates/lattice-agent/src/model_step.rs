@@ -119,6 +119,7 @@ pub enum ModelStepAttempt {
     },
     Stopped {
         cause: ModelStopCause,
+        partial_text: Option<String>,
         usage: Option<lattice_conversation::TokenUsage>,
         usage_kind: lattice_conversation::UsageCompleteness,
         cost: Option<lattice_conversation::CostEstimate>,
@@ -226,6 +227,7 @@ impl ModelStepDriver {
             return Ok(stopped(
                 ReplyStop::Stream(reason),
                 None,
+                None,
                 lattice_conversation::UsageCompleteness::Partial,
                 None,
             ));
@@ -244,7 +246,7 @@ impl ModelStepDriver {
                     };
                 }
                 _ = tokio::time::sleep(CONTROL_POLL_INTERVAL), if request.deadline.is_some() || request.cancel.is_some() => {
-                    if let Some(reason) = control.stop() { return Ok(stopped(ReplyStop::Stream(reason), None, lattice_conversation::UsageCompleteness::Partial, None)); }
+                    if let Some(reason) = control.stop() { return Ok(stopped(ReplyStop::Stream(reason), None, None, lattice_conversation::UsageCompleteness::Partial, None)); }
                 }
             }
         };
@@ -295,8 +297,10 @@ impl ModelStepDriver {
                         },
                         ReplyOutcome::Rejected {
                             rejection: AttemptRejection::InvalidToolCall { validation },
+                            partial_text,
                         } => ModelStepAttempt::Stopped {
                             cause: ModelStopCause::InvalidBatch,
+                            partial_text,
                             usage: report.usage,
                             usage_kind: report.usage_kind,
                             cost: report.cost,
@@ -305,15 +309,23 @@ impl ModelStepDriver {
                                 invalid_batch: Some(validation),
                             },
                         },
-                        ReplyOutcome::Interrupted { reason } => {
-                            stopped(reason, report.usage, report.usage_kind, report.cost)
-                        }
+                        ReplyOutcome::Interrupted {
+                            reason,
+                            partial_text,
+                        } => stopped(
+                            reason,
+                            partial_text,
+                            report.usage,
+                            report.usage_kind,
+                            report.cost,
+                        ),
                     });
                 }
             }
         }
         Ok(stopped(
             ReplyStop::Stream(StreamStop::UnexpectedEof),
+            None,
             None,
             lattice_conversation::UsageCompleteness::Partial,
             None,
@@ -323,6 +335,7 @@ impl ModelStepDriver {
 
 fn stopped(
     reason: ReplyStop,
+    partial_text: Option<String>,
     usage: Option<lattice_conversation::TokenUsage>,
     usage_kind: lattice_conversation::UsageCompleteness,
     cost: Option<lattice_conversation::CostEstimate>,
@@ -348,6 +361,7 @@ fn stopped(
     };
     ModelStepAttempt::Stopped {
         cause,
+        partial_text,
         usage,
         usage_kind,
         cost,
@@ -777,12 +791,19 @@ mod tests {
                 );
             }
             assert!(
-                matches!(&result, ModelStepAttempt::Stopped { cause, .. } if cause == &expected_cause),
+                matches!(&result, ModelStepAttempt::Stopped { cause, partial_text: None, .. } if cause == &expected_cause),
                 "{name}: expected {expected_cause:?}"
             );
             if check_usage_none {
                 assert!(
-                    matches!(result, ModelStepAttempt::Stopped { usage: None, .. }),
+                    matches!(
+                        result,
+                        ModelStepAttempt::Stopped {
+                            usage: None,
+                            partial_text: None,
+                            ..
+                        }
+                    ),
                     "{name}: usage must be unknown"
                 );
             }

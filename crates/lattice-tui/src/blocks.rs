@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::app::{Block, Status};
-use lattice_local::{ModelAttemptKey, NodeId, TurnId};
+use lattice_local::{NodeId, TurnId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlockId {
@@ -18,10 +18,9 @@ pub(crate) struct IdentifiedBlock {
 }
 
 /// 一段内块的位置槽位。替换一段时同一槽位继承原来的身份，浏览光标与 Dock 因此留在原块上：
-/// 调用按 InvocationId，重试提示按尝试，结局按 TurnId，其余按同类块在段内的序号。
+/// 调用按 InvocationId，结局按 TurnId，其余按同类块在段内的序号。
 #[derive(PartialEq, Eq, Hash)]
 enum Slot {
-    Retry(ModelAttemptKey),
     Closing(TurnId),
     Tool(String),
     Kind(u8, usize),
@@ -29,9 +28,6 @@ enum Slot {
 
 fn slot_of(block: &Block, counts: &mut [usize; 4]) -> Slot {
     let kind = match block {
-        Block::Status(Status {
-            retry: Some(key), ..
-        }) => return Slot::Retry(*key),
         Block::Status(Status {
             closing: Some((turn, _)),
             ..
@@ -96,7 +92,7 @@ impl BlockList {
             .skip(start.saturating_add(1))
             .find(|(_, entry)| match &entry.block {
                 Block::Input { .. } | Block::ContextOp { .. } | Block::Step { .. } => true,
-                Block::Status(status) => status.retry.is_none() && status.closing.is_none(),
+                Block::Status(status) => status.closing.is_none(),
                 _ => false,
             })
             .map_or(self.entries.len(), |(index, _)| index);

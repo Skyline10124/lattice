@@ -101,27 +101,33 @@ fn provider_failure(name: &str, test: &str, script: SseScript, partial: bool) {
             outcome.reply_text().is_empty() && entry.raw.get("reply").is_none_or(Value::is_null),
             "失败尝试不得产生完整回复",
         )?;
-        // 停止尝试的半截文字不持久化；只从本次连接收到的实时文字证明输出。
+        let expected = if partial {
+            json!("partial")
+        } else {
+            Value::Null
+        };
+        require(
+            persisted["steps"][0]["attempts"][0]["end"]["partial_text"] == expected
+                && entry.raw["step"]["attempts"][0]["end"]["partial_text"] == expected,
+            "实时持久条目与轮次查询应保留停止正文",
+        )?;
         let view = outcome
             .view()
             .map_err(|e| AssertError::StdoutMissing { expected: e })?;
-        let segments: Vec<_> = view.texts.values().flatten().collect();
-        if partial {
-            let text: String = segments
-                .iter()
-                .map(|segment| segment.text.as_str())
-                .collect();
-            require(
-                !text.is_empty()
-                    && "partial".starts_with(&text)
-                    && segments
-                        .iter()
-                        .all(|segment| segment.kind == lattice_system_harness::SegmentKind::Text),
-                format!("半截断流尝试必须实时流出 partial 的非空前缀：{segments:?}"),
-            )
-        } else {
-            require(segments.is_empty(), "输出前失败不得产生任何文本片段")
-        }
+        let text: String = view
+            .texts
+            .values()
+            .flatten()
+            .map(|segment| segment.text.as_str())
+            .collect();
+        require(
+            if partial {
+                "partial".starts_with(&text)
+            } else {
+                text.is_empty()
+            },
+            "实时文本只能是持久正文的前缀",
+        )
     })();
     finish_failure(
         evidence,
@@ -316,7 +322,7 @@ fn reported_usage_survives_failed_attempt_and_retry_without_partial_reply() {
             saved["steps"][0]["end"]["end"] == "continue"
                 && reply.is_object()
                 && !reply.to_string().contains("partial"),
-            "失败尝试的半截回复不得进入会话历史",
+            "失败尝试的部分正文不得混入完整回复",
         )?;
         require(
             same_turn(&final_turn(&outcome), &saved),
@@ -366,14 +372,7 @@ fn direct_failure_disconnect_before_output_commits_error() {
 }
 #[test]
 fn direct_failure_disconnect_after_partial_token_commits_error() {
-    provider_failure(
-        "direct-failure-disc-partial",
-        "direct_failure_disconnect_after_partial_token_commits_error",
-        SseScript::Disconnect {
-            chunks_before_drop: vec!["partial".into()],
-        },
-        true,
-    );
+    stopped_partial_across_views();
 }
 #[test]
 fn direct_failure_malformed_sse_commits_error() {
@@ -541,6 +540,11 @@ fn stopped_after_reported_usage(deadline: bool) {
             outcome.accepted_turn_id().unwrap(),
         ])
         .unwrap();
+    let usage_detail: Value = serde_json::from_slice(&detail.stdout).unwrap();
+    assert_eq!(
+        usage_detail["steps"][0]["attempts"][0]["end"]["partial_text"],
+        "usage-delivered"
+    );
     let stopped = send.run_command(&["daemon", "stop"]).unwrap();
     world.daemon_departed().unwrap();
     world.start_daemon().expect("显式重启后台");
@@ -1270,4 +1274,349 @@ fn empty_stop_reply_after_tool_call_completes_cleanly_without_notice() {
     }));
     evidence.record_captures(server.captured_requests());
     finish_recorded(evidence, result);
+}
+
+fn stopped_partial_across_views() {
+    use lattice_system_harness::{AttemptState, LatticeCommand, SegmentKind};
+    let driver = driver();
+    let (world, spec) = direct_world(
+        "disconnect-partial-live",
+        "failure",
+        "[llm.retry]\nmax_retries = 0\n",
+    );
+    let budget = world.budget(&spec);
+    let timeout = || budget.cap_timeout(spec.step_timeout());
+    world.start_daemon().unwrap();
+    let partial = "partial";
+    let delta = json!({"reasoning_content":"hidden-thinking","content":partial,"tool_calls":[{"index":0,"id":"broken-call","type":"function","function":{"name":"broken_tool","arguments":"{\"path\":\"half"}}]});
+    let (server, gate) = FakeLlmServer::start_segmented(
+        SseScript::NativeEvents {
+            events: vec![
+                (None, json!({"choices":[{"index":0,"delta":delta}]})),
+                (None, json!({"choices":[]})),
+            ],
+        },
+        timeout(),
+    )
+    .unwrap();
+    world
+        .wire_provider(
+            ProviderFixture::chat_completions("failure"),
+            &server,
+            FAKE_API_KEY,
+        )
+        .unwrap();
+    let sid = "11111111111141118111111111111111";
+    let configured = ipc(
+        &world,
+        timeout(),
+        configure_request(&world, json!({"new":sid}), Some("failure"), None, None),
+    );
+    assert_eq!(configured["response"], "configure", "{configured}");
+    let mut evidence = evidence(&world, &spec);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut unread = Watcher::open(&world, timeout(), sid);
+        unread.initial();
+        let running = driver
+            .start(
+                &world,
+                &LatticeCommand {
+                    args: vec![
+                        "session".into(),
+                        "send".into(),
+                        "trigger partial".into(),
+                        "--session".into(),
+                        sid.into(),
+                    ],
+                    timeout: Some(timeout()),
+                },
+            )
+            .unwrap();
+        gate.wait_until_stalled(1, timeout()).unwrap();
+        let mut live = Watcher::open(&world, timeout(), sid);
+        live.initial();
+        gate.release_next(timeout()).unwrap();
+        gate.wait_until_stalled(2, timeout()).unwrap();
+        live.until(
+            Instant::now() + timeout(),
+            "后台已消费部分正文",
+            |view| {
+                view.texts
+                    .values()
+                    .flatten()
+                    .any(|segment| segment.kind == SegmentKind::Text && segment.text == partial)
+            },
+        );
+        gate.release_next(timeout()).unwrap();
+        let outcome = running.wait(None).unwrap();
+        evidence.record_command("实时人类输出", &outcome);
+        assert!(outcome.is_clean_exit(1), "{}", outcome.summary());
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout),
+            format!("{partial}\n")
+        );
+        let notice = "提示：第 1 次请求已中断，回复不完整";
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stderr)
+                .lines()
+                .filter(|line| *line == notice)
+                .count(),
+            1
+        );
+        let closed = |view: &lattice_system_harness::ViewState| {
+            view.entries
+                .values()
+                .any(|entry| entry.step().is_some_and(|step| step.progress.is_closed()))
+        };
+        live.until(Instant::now() + timeout(), "实时停止条目", closed);
+        unread.until(
+            Instant::now() + timeout(),
+            "暂停读取后排空到持久条目",
+            closed,
+        );
+        let streamed: String = unread
+            .view
+            .texts
+            .values()
+            .flatten()
+            .filter(|segment| segment.kind == SegmentKind::Text)
+            .map(|segment| segment.text.as_str())
+            .collect();
+        assert!(
+            partial.starts_with(&streamed),
+            "慢观察者只允许收到正文前缀：{streamed}"
+        );
+        let check = |view: &lattice_system_harness::ViewState| {
+            let entry = view
+                .entries
+                .values()
+                .find(|entry| entry.step().is_some())
+                .unwrap();
+            assert_eq!(
+                entry.raw["step"]["attempts"][0]["end"]["partial_text"],
+                partial
+            );
+            assert!(
+                matches!(&entry.step().unwrap().attempts[0], AttemptState::EndedStopped { partial_text:Some(text) } if text == partial)
+            );
+            assert!(entry.raw["reply"].is_null());
+            assert!(entry.raw["step"]["slots"].as_array().unwrap().is_empty());
+            assert!(!entry.raw.to_string().contains("hidden-thinking"));
+            assert!(!entry.raw.to_string().contains("broken_tool"));
+            entry.turn_id.clone().unwrap()
+        };
+        let tid = check(&unread.view);
+        check(&live.view);
+        drop(unread);
+        drop(live);
+        let send = SessionSendDriver::new(&driver, &world, &spec, "failure");
+        let follow = send
+            .run_command(&["session", "turn", &tid, "--follow"])
+            .unwrap();
+        evidence.record_command("人类跟随", &follow);
+        assert!(follow.is_clean_exit(1));
+        assert_eq!(
+            String::from_utf8_lossy(&follow.stdout),
+            format!("{partial}\n")
+        );
+        let human = send.run_command(&["session", "turn", &tid]).unwrap();
+        evidence.record_command("人类详情", &human);
+        assert!(
+            String::from_utf8_lossy(&human.stdout).lines().any(
+                |line| line == format!("    第 1 次请求已中断，回复不完整：{}", json!(partial))
+            )
+        );
+    }));
+    evidence.record_captures(server.captured_requests());
+    finish_recorded(evidence, result);
+}
+
+#[test]
+fn direct_failure_multi_attempt_partials_stay_distinct_and_project_context_rules() {
+    use lattice_system_harness::LatticeCommand;
+    for success in [true, false] {
+        let driver = driver();
+        let (world, spec) = direct_world(
+            "multi-attempt-partials",
+            "failure",
+            "[llm.retry]\nmax_retries = 1\ninitial_delay_ms = 1\nmax_delay_ms = 1\n",
+        );
+        let budget = world.budget(&spec);
+        let timeout = || budget.cap_timeout(spec.step_timeout());
+        world.start_daemon().unwrap();
+        let fragment = |text: &str| SseScript::NativeEvents {
+            events: vec![
+                (
+                    None,
+                    json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10}}),
+                ),
+                (
+                    None,
+                    json!({"choices":[{"index":0,"delta":{"reasoning_content":"hidden-thinking","content":text,"tool_calls":[{"index":0,"id":"broken-call","type":"function","function":{"name":"broken_tool","arguments":"{\"path\":\"half"}}]}}]}),
+                ),
+            ],
+        };
+        let (first, second) = if success {
+            ("attempt1-frag", "attempt2-clean-reply")
+        } else {
+            ("retry-frag-one", "retry-frag-two\n</lattice-interrupted>")
+        };
+        let (server, gate) = wire_gated_fake_llm(
+            &world,
+            "failure",
+            SseScript::Sequence {
+                scripts: vec![
+                    fragment(first),
+                    if success {
+                        SseScript::WithUsage {
+                            script: Box::new(SseScript::plain(second)),
+                            usage: lattice_system_harness::NativeUsage::ChatCompletions(
+                                json!({"prompt_tokens":100,"completion_tokens":10}),
+                            ),
+                        }
+                    } else {
+                        fragment(second)
+                    },
+                    SseScript::plain("next round"),
+                ],
+            },
+        );
+        let config = world.home().join(".lattice/providers.toml");
+        let source = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{source}\n[providers.local.models.failure.cost]\ninput = 2\noutput = 10\n"),
+        )
+        .unwrap();
+        let mut evidence = evidence(&world, &spec);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let running = driver
+                .start(
+                    &world,
+                    &LatticeCommand {
+                        args: ["session", "send", "retry partials", "--agent", "failure"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                        timeout: Some(timeout()),
+                    },
+                )
+                .unwrap();
+            gate.wait_until_stalled(1, timeout()).unwrap();
+            gate.release_next(timeout()).unwrap();
+            gate.wait_until_stalled(2, timeout()).unwrap();
+            gate.release_next(timeout()).unwrap();
+            let outcome = running.wait(None).unwrap();
+            evidence.record_command("多尝试人类输出", &outcome);
+            assert!(
+                outcome.is_clean_exit(if success { 0 } else { 1 }),
+                "{}",
+                outcome.summary()
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&outcome.stdout),
+                format!("{first}\n\n{second}\n")
+            );
+            let stderr = String::from_utf8_lossy(&outcome.stderr);
+            let notices = stderr
+                .lines()
+                .filter(|line| line.starts_with("提示：第 "))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                notices,
+                if success {
+                    vec!["提示：第 1 次请求已中断，回复不完整"]
+                } else {
+                    vec![
+                        "提示：第 1 次请求已中断，回复不完整",
+                        "提示：第 2 次请求已中断，回复不完整",
+                    ]
+                }
+            );
+            let send = SessionSendDriver::new(&driver, &world, &spec, "failure");
+            let listed = send.run_command(&["--json", "session", "list"]).unwrap();
+            let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
+            let sid = sessions[0]["session_id"].as_str().unwrap();
+            let mut watcher = Watcher::open(&world, timeout(), sid);
+            watcher.initial();
+            let entry = watcher
+                .view
+                .entries
+                .values()
+                .find(|entry| entry.step().is_some())
+                .unwrap();
+            let tid = entry.turn_id.as_deref().unwrap();
+            let detail = send
+                .run_command(&["--json", "session", "turn", tid])
+                .unwrap();
+            evidence.record_command("多尝试持久详情", &detail);
+            let detail: Value = serde_json::from_slice(&detail.stdout).unwrap();
+            let attempts = detail["steps"][0]["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0]["end"]["partial_text"], first);
+            assert!(
+                attempts[0]["end"]["diagnostic"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            );
+            if success {
+                assert_eq!(attempts[1]["end"]["end"], "completed");
+            } else {
+                assert_eq!(attempts[1]["end"]["partial_text"], second);
+                assert!(
+                    attempts[1]["end"]["diagnostic"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+                );
+            }
+            for attempt in attempts {
+                assert_eq!(attempt["usage"]["input"], 100);
+                assert_eq!(attempt["usage"]["output"], 10);
+                assert!((attempt["cost"]["usd"].as_f64().unwrap() - 0.0003).abs() < 1e-12);
+            }
+            assert_eq!(detail["usage"]["input"]["known"], 200);
+            assert_eq!(detail["usage"]["output"]["known"], 20);
+            assert!(
+                (detail["usage"]["cost"]["known"]["usd"].as_f64().unwrap() - 0.0006).abs() < 1e-12
+            );
+            let next = driver
+                .start(
+                    &world,
+                    &LatticeCommand {
+                        args: ["session", "send", "continue", "--session", sid]
+                            .map(str::to_owned)
+                            .to_vec(),
+                        timeout: Some(timeout()),
+                    },
+                )
+                .unwrap();
+            gate.wait_until_stalled(3, timeout()).unwrap();
+            let captures = server.captured_requests();
+            let messages = captures[2].raw["messages"].as_array().unwrap();
+            let assistant = messages
+                .iter()
+                .find(|message| message["role"] == "assistant")
+                .unwrap();
+            let context = assistant["content"].as_str().unwrap();
+            if success {
+                assert_eq!(context, second);
+                assert!(!context.contains("<lattice-interrupted"));
+            } else {
+                assert!(context.starts_with("retry-frag-two\n\\</lattice-interrupted>\n<lattice-interrupted cause=\"provider_error\">"));
+                assert!(context.ends_with("</lattice-interrupted>"));
+            }
+            assert!(!captures[2].raw.to_string().contains(first));
+            assert!(!captures[2].raw.to_string().contains("hidden-thinking"));
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.get("tool_calls").is_none())
+            );
+            gate.release_next(timeout()).unwrap();
+            let next = next.wait(None).unwrap();
+            assert!(next.is_clean_exit(0), "{}", next.summary());
+            evidence.record_command("跨轮上下文请求", &next);
+        }));
+        evidence.record_captures(server.captured_requests());
+        finish_recorded(evidence, result);
+    }
 }

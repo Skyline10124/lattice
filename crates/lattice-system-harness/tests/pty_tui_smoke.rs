@@ -393,9 +393,11 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
             text.contains("saved usage answer") && text.contains("完成")
         })
         .unwrap();
-        wait_pty_frame(&mut tui, step(), |frame| {
+        let completed = wait_pty_frame(&mut tui, step(), |frame| {
             tool_line(frame, "record_usage", 16).is_some() && frame.contains("saved usage answer")
         });
+        assert!(!completed.contains("retry usage") && !completed.contains("retry once"));
+        assert!(!completed.contains("回复不完整") && !completed.contains("WARN"));
         let initial = wait_for_usage(&mut tui, Some([600.0, 60.0, 50.0, 0.09, 330.0]), step());
         let list = query(&session, &mut evidence, &["--json", "session", "list"]);
         assert_eq!(list.as_array().unwrap().len(), 1);
@@ -428,7 +430,7 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
             "record_usage"
         );
         let middle = detail["steps"][0]["node"].as_u64().unwrap().to_string();
-        // 直接输入 `/quit` 会先关闭重试的 `Warn` 再照常输入，然后正常退出；后台也停止，重开只能读取已保存计量。
+        // 重启后台后，重开只能读取已保存计量。
         tui.send_line("/quit").unwrap();
         tui.wait_for_exit(step()).unwrap();
         evidence.record_pty(tui.output());
@@ -1109,15 +1111,13 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         });
         gate.release_next(step()).unwrap();
         gate.wait_until_stalled(2, step()).unwrap();
-        wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("WARN") && !text.contains("MODEL")
+        // 自动重试只改变运行状态，面板和已输入的筛选词保持可用。
+        let retrying = wait_pty_frame(&mut tui, step(), |text| {
+            text.contains("重试中")
+                && text.contains("MODEL")
+                && text.matches("local/preview").count() == 2
         });
-        // WARN 压在面板上时 Enter 被忽略，不会选定候选；Esc 关闭消息后面板原样露出。
-        tui.send_keys(b"\r").unwrap();
-        tui.send_keys(b"\x1b").unwrap();
-        wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("MODEL") && text.matches("local/preview").count() == 2
-        });
+        assert!(!retrying.contains("WARN") && !retrying.contains("panel retry"));
         // 一轮执行中用 `/model` 选定新模型：屏幕上出现 `Warn` 说明执行中不能修改设置，会话头不变。
         tui.send_keys(b"\r").unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
@@ -1582,7 +1582,9 @@ fn pty_tui_parks_abnormal_finish_reason_warn_and_error_in_dock() {
         tui.send_keys(b"\x1b").unwrap();
         wait_pty_frame(&mut tui, timeout(), |frame| {
             !frame.contains("ERROR")
-                && frame.contains("失败：模型未返回任何内容")
+                && frame.contains("失败")
+                && !frame.contains("模型未返回任何内容")
+                && !frame.contains("回复不完整")
                 && frame.contains("Enter 发送")
         });
         tui.send_line("/quit").unwrap();
@@ -1644,6 +1646,115 @@ fn pty_tui_parks_abnormal_finish_reason_warn_and_error_in_dock() {
             sid,
             json!({"finish_reasons":["length","stop"]}),
         );
+    }));
+    evidence.record_pty(tui.output());
+    evidence.record_captures(server.captured_requests());
+    drop(tui);
+    support::finish_recorded(evidence, result);
+}
+
+#[test]
+fn pty_stopped_attempt_partial_text_survives_retry_reconnect_and_reopen() {
+    use lattice_system_harness::{SessionSendDriver, SseScript};
+    let driver = driver();
+    let (world, mut spec) = support::direct_world(
+        "pty-stopped-partials",
+        "tui-smoke",
+        "[llm.retry]\nmax_retries = 1\ninitial_delay_ms = 1\nmax_delay_ms = 1\n",
+    );
+    spec.layer = ScenarioLayer::PtySmoke;
+    spec.step_timeout_secs = 120;
+    spec.total_timeout_secs = Some(300);
+    let budget = world.budget(&spec);
+    let timeout = || budget.cap_timeout(spec.step_timeout());
+    world.start_daemon().unwrap();
+    let (server, gate) = support::wire_gated_fake_llm(
+        &world,
+        "tui-smoke",
+        SseScript::Sequence {
+            scripts: vec![
+                SseScript::NativeEvents {
+                    events: vec![
+                        (
+                            None,
+                            serde_json::json!({"choices":[{"delta":{"content":"半截片段甲"}}]}),
+                        ),
+                        (
+                            None,
+                            serde_json::json!({"error":{"message":"retry interruption","type":"server_error","code":"server_error"}}),
+                        ),
+                    ],
+                },
+                SseScript::Disconnect {
+                    chunks_before_drop: vec!["半截片段乙".into()],
+                },
+            ],
+        },
+    );
+    let mut evidence = support::evidence(&world, &spec);
+    let mut tui = PtyTuiDriver::spawn(&driver, &world, "tui-smoke").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tui.wait_for_ready(timeout()).unwrap();
+        tui.send_line("部分回复保留").unwrap();
+        gate.wait_until_stalled(1, timeout()).unwrap();
+        gate.release_next(timeout()).unwrap();
+        gate.wait_until_stalled(2, timeout()).unwrap();
+        let waiting = wait_pty_frame(&mut tui, timeout(), |frame| {
+            frame.contains("半截片段甲") && frame.contains("重试中")
+        });
+        assert!(!waiting.contains("WARN") && !waiting.contains("retry interruption"));
+        assert!(!waiting.contains("回复不完整"));
+        gate.release_next(timeout()).unwrap();
+        let failed = wait_pty_frame(&mut tui, timeout(), |frame| {
+            frame.contains("半截片段乙")
+                && frame.contains("失败 · 回复不完整")
+                && frame.contains("ERROR")
+                && frame.contains("已就绪")
+        });
+        assert!(!failed.contains("半截片段甲"));
+        assert_eq!(failed.matches("回复不完整").count(), 1);
+        tui.send_keys(b"\x1b").unwrap();
+        let complete = |frame: &str| {
+            frame.matches("半截片段乙").count() == 1
+                && frame.matches("失败 · 回复不完整").count() == 1
+                && !frame.contains("失败 · 回复不完整：")
+                && !frame.contains("半截片段甲")
+                && !frame.contains("次请求")
+                && !frame.contains("retry interruption")
+                && !frame.contains("ERROR")
+        };
+        // 等待 Esc 确实释放 Dock；旧帧已有完整正文，不能仅凭正文继续发送按键。
+        tui.wait_for(timeout(), |frame| {
+            complete(frame) && frame.contains("Enter 发送") && !frame.contains("Esc 关闭")
+        })
+        .unwrap();
+        evidence.record_pty(tui.output());
+        assert_eq!(server.captured_requests().len(), 2);
+        // 横幅保留一个 /reconnect；输入区出现第二个后才提交，清空后才检查重连画面。
+        tui.send_keys(b"/reconnect").unwrap();
+        tui.wait_for(timeout(), |frame| frame.matches("/reconnect").count() == 2)
+            .unwrap();
+        tui.send_keys(b"\r").unwrap();
+        tui.wait_for(timeout(), |frame| {
+            complete(frame)
+                && frame.matches("/reconnect").count() == 1
+                && frame.contains("Enter 发送")
+        })
+        .unwrap();
+        let send = SessionSendDriver::new(&driver, &world, &spec, "tui-smoke");
+        let listed = send.run_command(&["--json", "session", "list"]).unwrap();
+        let sessions: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        let sid = sessions[0]["session_id"].as_str().unwrap();
+        tui.send_line("/quit").unwrap();
+        tui.wait_for_exit(timeout()).unwrap();
+        world.restart_daemon().unwrap();
+        let mut reopened = PtyTuiDriver::reconnect(&driver, &world, sid).unwrap();
+        reopened.wait_for_ready(timeout()).unwrap();
+        reopened.wait_for(timeout(), complete).unwrap();
+        evidence.record_pty(reopened.output());
+        reopened.send_line("/quit").unwrap();
+        reopened.wait_for_exit(timeout()).unwrap();
+        assert_eq!(server.captured_requests().len(), 2);
     }));
     evidence.record_pty(tui.output());
     evidence.record_captures(server.captured_requests());

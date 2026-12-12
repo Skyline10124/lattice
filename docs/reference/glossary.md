@@ -61,7 +61,7 @@ _Avoid_: pending prompt, Turn input owner, message queue entry
 _Avoid_: destructive edit, history rewrite, rewind
 
 **有效模型上下文**:
-英文名 Effective model context（`EffectiveContext`）。从会话树根节点到指定位点的父链经 `lattice-context` 顺序归约全部 `Input`、有回复的 `Step` 与 `ContextOp` 后得到的净上下文视图：`project()` 将其投影为发往请求网关的有序消息，`inspect()` 返回客观字节与结构统计快照 `ContextInspection`（不含 `32 MiB` 预算或模型图片模态判定）。
+英文名 Effective model context（`EffectiveContext`）。从会话树根节点到指定位点的父链经 `lattice-context` 顺序归约全部 `Input`、有完整回复或非空停止正文的 `Step` 与 `ContextOp` 后得到的净上下文视图：`project()` 将其投影为发往请求网关的有序消息，`inspect()` 返回客观字节与结构统计快照 `ContextInspection`（不含 `32 MiB` 预算或模型图片模态判定）。
 见[表、读取范围与 rewind](../architecture/session/README.md#表读取范围与-rewind)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: raw transcript, view window, token budget cache
 
@@ -71,7 +71,7 @@ _Avoid_: raw transcript, view window, token budget cache
 _Avoid_: model attempt, single tool call, terminal lifetime
 
 **Step**:
-一轮中的一个模型步骤，是会话树上的节点：在开始之前预留，记录所属 `turn_id`、步骤序号、各次 provider 请求（尝试）、完整回复、每个工具调用的槽位和结束方式；`Step 0` 另携带 `turn_start` 元数据。只有末端未关闭的 `Step` 会被改写，进入模型请求前受后续 `ContextOp` 归约规则约束。
+一轮中的一个模型步骤，是会话树上的节点：在开始之前预留，记录所属 `turn_id`、步骤序号、各次 provider 请求（尝试，含停止时保存的部分正文）、完整回复、每个工具调用的槽位和结束方式；`Step 0` 另携带 `turn_start` 元数据。只有末端未关闭的 `Step` 会被改写，进入模型请求前受后续 `ContextOp` 归约规则约束。
 见[Step 节点与事务序列](../architecture/session/steps.md#step-节点与事务序列)。
 _Avoid_: model attempt, partial reply, ToolCall without result
 

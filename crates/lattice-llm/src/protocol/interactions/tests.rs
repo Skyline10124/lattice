@@ -116,7 +116,8 @@ fn named_official_stream_replays_steps_and_preserves_cumulative_usage() {
     assert_eq!(
         interrupted,
         ReplyOutcome::Interrupted {
-            reason: ReplyStop::Stream(StreamStop::UnexpectedEof)
+            reason: ReplyStop::Stream(StreamStop::UnexpectedEof),
+            partial_text: Some("Checking.".into())
         }
     );
     assert_eq!(eof_report.usage, expected_usage);
@@ -404,7 +405,8 @@ fn malformed_sequences_and_content_stop_without_payload_diagnostics() {
         assert_eq!(
             outcome,
             &ReplyOutcome::Interrupted {
-                reason: ReplyStop::Stream(expected)
+                reason: ReplyStop::Stream(expected),
+                partial_text: None
             },
             "{name}"
         );
@@ -415,6 +417,7 @@ fn malformed_sequences_and_content_stop_without_payload_diagnostics() {
         );
         if let ReplyOutcome::Interrupted {
             reason: ReplyStop::Stream(StreamStop::Provider(failure)),
+            ..
         } = outcome
         {
             assert!(!failure.retryable, "{name}");
@@ -485,7 +488,8 @@ fn only_successful_interaction_statuses_complete_and_errors_use_codes() {
                         reason: ReplyStop::Stream(StreamStop::Provider(crate::ProviderFailure {
                             message: format!("Interactions status: {status}"),
                             retryable: false,
-                        }))
+                        })),
+                        partial_text: None
                     },
                     "{status}"
                 ),
@@ -523,7 +527,7 @@ fn only_successful_interaction_statuses_complete_and_errors_use_codes() {
             };
             let (_, outcome, _) = collect(vec![event]);
             assert!(
-                matches!(outcome,ReplyOutcome::Interrupted { reason:ReplyStop::Stream(StreamStop::Provider(failure)) } if failure.retryable==retry),
+                matches!(outcome,ReplyOutcome::Interrupted { reason:ReplyStop::Stream(StreamStop::Provider(failure)) , .. } if failure.retryable==retry),
                 "{code}/{failed}"
             );
         }
@@ -573,7 +577,8 @@ fn empty_parameters_remain_distinct_from_missing_or_malformed_streamed_arguments
                     matches!(
                         outcome,
                         ReplyOutcome::Rejected {
-                            rejection: lattice_conversation::AttemptRejection::InvalidToolCall { .. }
+                            rejection: lattice_conversation::AttemptRejection::InvalidToolCall { .. },
+                            ..
                         }
                     ),
                     "{status}/{arguments:?}: {outcome:?}"
@@ -654,7 +659,8 @@ async fn encoded_signature_limit_applies_before_step_stop() {
                 ReplyOutcome::Interrupted {
                     reason: ReplyStop::Stream(StreamStop::Protocol(
                         crate::ReplyProtocolError::ReplayStateTooLarge { .. }
-                    ))
+                    )),
+                    ..
                 }
             ));
             assert_eq!(report.finish_reason, None);
@@ -823,6 +829,7 @@ async fn eof_done_marker_and_control_paths_deliver_one_terminal_with_usage() {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: ReplyStop::Stream(reason),
+                    ..
                 },
             report,
         } = &events[0]

@@ -190,9 +190,17 @@ impl AccumulatedReply {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReplyOutcome {
-    Complete { message: AccumulatedReply },
-    Rejected { rejection: AttemptRejection },
-    Interrupted { reason: ReplyStop },
+    Complete {
+        message: AccumulatedReply,
+    },
+    Rejected {
+        rejection: AttemptRejection,
+        partial_text: Option<String>,
+    },
+    Interrupted {
+        reason: ReplyStop,
+        partial_text: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,7 +259,13 @@ impl ReplyAccumulator {
         self.ensure_open()?;
         match self.apply(delta) {
             Ok(live) => Ok(Update::Accepted { live }),
-            Err(reason) => Ok(self.end(ReplyOutcome::Interrupted { reason })),
+            Err(reason) => {
+                let partial_text = self.take_partial_text();
+                Ok(self.end(ReplyOutcome::Interrupted {
+                    reason,
+                    partial_text,
+                }))
+            }
         }
     }
     fn apply(&mut self, delta: PartDelta) -> Result<Option<LiveDelta>, ReplyStop> {
@@ -392,11 +406,13 @@ impl ReplyAccumulator {
         for part in &self.parts {
             if !part.closed {
                 return match part.data {
-                    PendingData::Call(_) => {
-                        rejected(ToolCallValidation::MalformedArguments { call_ordinal })
-                    }
+                    PendingData::Call(_) => rejected(
+                        ToolCallValidation::MalformedArguments { call_ordinal },
+                        self.take_partial_text(),
+                    ),
                     _ => ReplyOutcome::Interrupted {
                         reason: sequence(part.index, "part did not end"),
+                        partial_text: self.take_partial_text(),
                     },
                 };
             }
@@ -420,7 +436,7 @@ impl ReplyAccumulator {
         }
         let calls = match validate_tool_call_batch(&raw_calls) {
             Ok(calls) => calls,
-            Err(validation) => return rejected(validation),
+            Err(validation) => return rejected(validation, self.take_partial_text()),
         };
         for (part, call) in self
             .parts
@@ -434,6 +450,7 @@ impl ReplyAccumulator {
             {
                 return ReplyOutcome::Interrupted {
                     reason: ReplyStop::OutputLimit(interruption),
+                    partial_text: self.take_partial_text(),
                 };
             }
         }
@@ -489,8 +506,10 @@ impl ReplyAccumulator {
     }
     pub(crate) fn interrupt(&mut self, reason: StreamStop) -> Result<Update, AlreadyEnded> {
         self.ensure_open()?;
+        let partial_text = self.take_partial_text();
         Ok(self.end(ReplyOutcome::Interrupted {
             reason: ReplyStop::Stream(reason),
+            partial_text,
         }))
     }
     pub(crate) fn take_outcome(&mut self) -> Option<ReplyOutcome> {
@@ -512,6 +531,17 @@ impl ReplyAccumulator {
     pub(crate) fn is_ended(&self) -> bool {
         !matches!(self.state, State::Open)
     }
+    /// 仅提取已通过流式计量的正文，不包含工具碎片、推理或回放材料。
+    fn take_partial_text(&mut self) -> Option<String> {
+        let mut text = String::new();
+        for part in std::mem::take(&mut self.parts) {
+            if let PendingData::Text(segment) = part.data {
+                text.push_str(&segment);
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     fn end(&mut self, outcome: ReplyOutcome) -> Update {
         self.parts.clear();
         self.positions.clear();
@@ -519,9 +549,10 @@ impl ReplyAccumulator {
         Update::Ended
     }
 }
-fn rejected(validation: ToolCallValidation) -> ReplyOutcome {
+fn rejected(validation: ToolCallValidation, partial_text: Option<String>) -> ReplyOutcome {
     ReplyOutcome::Rejected {
         rejection: AttemptRejection::InvalidToolCall { validation },
+        partial_text,
     }
 }
 
@@ -529,6 +560,153 @@ fn rejected(validation: ToolCallValidation) -> ReplyOutcome {
 mod tests {
     use super::*;
     use lattice_conversation::{MessageSemantic, Protocol};
+
+    fn text(reply: &mut ReplyAccumulator, index: usize, value: &str, closed: bool) {
+        reply
+            .push(PartDelta::Begin {
+                index,
+                kind: PartKind::Text,
+            })
+            .unwrap();
+        reply
+            .push(PartDelta::Text {
+                index,
+                delta: value.into(),
+            })
+            .unwrap();
+        if closed {
+            reply.push(PartDelta::End { index }).unwrap();
+        }
+    }
+
+    fn partial(outcome: ReplyOutcome) -> Option<String> {
+        match outcome {
+            ReplyOutcome::Rejected { partial_text, .. }
+            | ReplyOutcome::Interrupted { partial_text, .. } => partial_text,
+            other => panic!("预期停止尝试：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_text_filters_non_text_and_keeps_unclosed_text_for_every_stop() {
+        for stop in [
+            StreamStop::UnexpectedEof,
+            StreamStop::Cancelled,
+            StreamStop::Deadline,
+            StreamStop::Provider(ProviderFailure {
+                message: "服务中断".into(),
+                retryable: true,
+            }),
+            StreamStop::Protocol(ReplyProtocolError::InvalidSequence {
+                index: 7,
+                detail: "协议错误",
+            }),
+        ] {
+            let mut reply =
+                ReplyAccumulator::new(Some(crate::test_reply::replay_origin(Protocol::Responses)));
+            text(&mut reply, 8, "甲", true);
+            reply
+                .push(PartDelta::Begin {
+                    index: 1,
+                    kind: PartKind::Reasoning,
+                })
+                .unwrap();
+            reply
+                .push(PartDelta::Reasoning {
+                    index: 1,
+                    delta: "推理".into(),
+                })
+                .unwrap();
+            reply
+                .push(PartDelta::ReplayState {
+                    index: 1,
+                    patch: StringPatch::Set("签名".into()),
+                })
+                .unwrap();
+            call(&mut reply, 2, Some("完整调用"), "{}");
+            reply
+                .push(PartDelta::Begin {
+                    index: 3,
+                    kind: PartKind::ToolCall,
+                })
+                .unwrap();
+            reply
+                .push(PartDelta::ToolMetadata {
+                    index: 3,
+                    name: Some(StringPatch::Set("工具碎片".into())),
+                    provider_call_id: Some(StringPatch::Set("调用碎片".into())),
+                })
+                .unwrap();
+            reply
+                .push(PartDelta::ToolArguments {
+                    index: 3,
+                    delta: "{\"参数\":".into(),
+                })
+                .unwrap();
+            text(&mut reply, 0, "乙  \n", false);
+            reply.interrupt(stop.clone()).unwrap();
+            assert_eq!(
+                reply.take_outcome(),
+                Some(ReplyOutcome::Interrupted {
+                    reason: ReplyStop::Stream(stop),
+                    partial_text: Some("甲乙  \n".into())
+                })
+            );
+        }
+        for kind in [PartKind::Text, PartKind::Reasoning, PartKind::ToolCall] {
+            let mut reply = ReplyAccumulator::new(None);
+            reply.push(PartDelta::Begin { index: 0, kind }).unwrap();
+            let delta = match kind {
+                PartKind::Text => PartDelta::Text {
+                    index: 0,
+                    delta: String::new(),
+                },
+                PartKind::Reasoning => PartDelta::Reasoning {
+                    index: 0,
+                    delta: "仅推理".into(),
+                },
+                PartKind::ToolCall => PartDelta::ToolArguments {
+                    index: 0,
+                    delta: "{\"半截\":".into(),
+                },
+            };
+            reply.push(delta).unwrap();
+            reply
+                .push(PartDelta::ReplayState {
+                    index: 0,
+                    patch: StringPatch::Set("不应成为正文的签名".into()),
+                })
+                .unwrap();
+            reply.interrupt(StreamStop::UnexpectedEof).unwrap();
+            assert_eq!(partial(reply.take_outcome().unwrap()), None);
+        }
+        let mut reply = ReplyAccumulator::new(None);
+        reply.interrupt(StreamStop::Cancelled).unwrap();
+        assert_eq!(partial(reply.take_outcome().unwrap()), None);
+
+        let mut rejected_batch = ReplyAccumulator::new(None);
+        text(&mut rejected_batch, 99, "批次前正文", true);
+        call(&mut rejected_batch, 0, Some("id-0"), "{");
+        rejected_batch.finish().unwrap();
+        let outcome = rejected_batch.take_outcome().unwrap();
+        assert!(matches!(outcome, ReplyOutcome::Rejected { .. }));
+        assert_eq!(partial(outcome).as_deref(), Some("批次前正文"));
+
+        let accepted = format!(
+            "{}é",
+            "x".repeat(lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES - 2)
+        );
+        let mut bounded = ReplyAccumulator::new(None);
+        text(&mut bounded, 0, &accepted, false);
+        assert_eq!(
+            bounded.push(PartDelta::Text {
+                index: 0,
+                delta: "!".into(),
+            }),
+            Ok(Update::Ended)
+        );
+        assert_eq!(partial(bounded.take_outcome().unwrap()), Some(accepted));
+    }
 
     fn call(reply: &mut ReplyAccumulator, index: usize, id: Option<&str>, arguments: &str) {
         reply
@@ -559,6 +737,7 @@ mod tests {
                 ReplyStop::OutputLimit(AttemptInterruption::OutputLimitExceeded {
                     kind, actual, ..
                 }),
+            ..
         }) = reply.take_outcome()
         else {
             panic!("typed output limit");
@@ -737,6 +916,7 @@ mod tests {
                                     actual: 33,
                                 },
                         },
+                    ..
                 } if count == 33 => {}
                 other => panic!("unexpected batch outcome: {other:?}"),
             }
@@ -779,7 +959,8 @@ mod tests {
                 Some(ReplyOutcome::Rejected {
                     rejection: AttemptRejection::InvalidToolCall {
                         validation: expected
-                    }
+                    },
+                    partial_text: None
                 })
             );
         }
@@ -896,7 +1077,8 @@ mod tests {
                         limit: MAX_OPAQUE_REPLAY_STATE_BYTES,
                         actual: MAX_OPAQUE_REPLAY_STATE_BYTES + 1,
                     }
-                ))
+                )),
+                partial_text: None
             })
         );
     }
@@ -977,6 +1159,12 @@ mod tests {
             })
             .unwrap();
         reply
+            .push(PartDelta::Text {
+                index: 0,
+                delta: "已接收".into(),
+            })
+            .unwrap();
+        reply
             .push(PartDelta::Begin {
                 index: 9,
                 kind: PartKind::ToolCall,
@@ -994,8 +1182,9 @@ mod tests {
             Some(ReplyOutcome::Interrupted {
                 reason: ReplyStop::Stream(StreamStop::Protocol(
                     ReplyProtocolError::InvalidSequence { index: 0, .. }
-                ))
-            })
+                )),
+                partial_text,
+            }) if partial_text.as_deref() == Some("已接收")
         ));
     }
 

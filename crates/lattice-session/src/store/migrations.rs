@@ -47,6 +47,11 @@ pub(super) const REGISTRY: &[VersionStep] = &[
         to: 13,
         transition: VersionTransition::Migrate(migrate_v12_to_v13),
     },
+    VersionStep {
+        from: 13,
+        to: 14,
+        transition: VersionTransition::Migrate(migrate_v13_to_v14),
+    },
 ];
 
 fn migrate_v11_to_v12(
@@ -99,6 +104,54 @@ fn migrate_v12_to_v13(
     ctx: &upgrade::MigrationContext<'_>,
 ) -> std::result::Result<(), String> {
     snapshot.blob_meta = ctx.scan_blobs_meta()?;
+    Ok(())
+}
+
+fn migrate_v13_to_v14(
+    snapshot: &mut JsonStoreSnapshot,
+    _ctx: &upgrade::MigrationContext<'_>,
+) -> std::result::Result<(), String> {
+    for node in snapshot.nodes.values_mut() {
+        let node = node.as_object_mut().ok_or("nodes 记录不是 JSON 对象")?;
+        match node.get("kind").and_then(serde_json::Value::as_str) {
+            Some("root" | "input" | "context_op") => continue,
+            Some("step") => {}
+            _ => return Err("nodes 记录的 kind 标签无效".into()),
+        }
+        let attempts = node
+            .get_mut("attempts")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or("step 节点缺少 attempts 数组")?;
+        for attempt in attempts {
+            let attempt = attempt.as_object_mut().ok_or("step 尝试不是 JSON 对象")?;
+            let progress = attempt
+                .get_mut("progress")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("step 尝试缺少 progress 对象")?;
+            match progress.get("progress").and_then(serde_json::Value::as_str) {
+                Some("sent") => continue,
+                Some("ended") => {}
+                _ => return Err("step 尝试的 progress 标签无效".into()),
+            }
+            let end = progress
+                .get_mut("end")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("ended 尝试缺少 end 对象")?;
+            match end.get("end").and_then(serde_json::Value::as_str) {
+                Some("completed") => {}
+                Some("stopped") => {
+                    if !end.contains_key("cause") {
+                        return Err("v13 stopped 尝试缺少 cause 字段".into());
+                    }
+                    if end.len() != 2 {
+                        return Err("v13 stopped 尝试包含未知字段".into());
+                    }
+                    end.insert("partial_text".into(), serde_json::Value::Null);
+                }
+                _ => return Err("ended 尝试的 end 标签无效".into()),
+            }
+        }
+    }
     Ok(())
 }
 

@@ -2153,6 +2153,7 @@ mod tests {
                 outcome:
                     ReplyOutcome::Interrupted {
                         reason: ReplyStop::Stream(reason),
+                        ..
                     },
                 ..
             }) = outcome
@@ -2246,6 +2247,7 @@ mod tests {
                     outcome:
                         ReplyOutcome::Interrupted {
                             reason: ReplyStop::Stream(StreamStop::Provider(failure)),
+                            ..
                         },
                     report,
                 } = events.last().unwrap()
@@ -2358,7 +2360,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(events.as_slice(), [LlmEvent::Started, LlmEvent::Finished { outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Provider(failure)) }, .. }] if failure.message == "API error: [REDACTED] rejected" && !failure.retryable)
+            matches!(events.as_slice(), [LlmEvent::Started, LlmEvent::Finished { outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Provider(failure)) , .. }, .. }] if failure.message == "API error: [REDACTED] rejected" && !failure.retryable)
         );
         let connection = resolved_request(
             "anthropic-messages",
@@ -2387,7 +2389,7 @@ mod tests {
                     reason: ReplyStop::Stream(StreamStop::Protocol(
                         crate::ReplyProtocolError::UnsupportedContentBlock { protocol, index: 9, block_type }
                     ))
-                }, ..
+                , .. }, ..
             }] if protocol == "anthropic-messages" && block_type == "[REDACTED]"
         ));
         assert!(!format!("{events:?}").contains("private-payload"));
@@ -2512,7 +2514,7 @@ mod tests {
             [LlmEvent::Started, LlmEvent::Finished {
                 outcome: ReplyOutcome::Interrupted {
                     reason: ReplyStop::Stream(StreamStop::Provider(failure))
-                }, ..
+                , .. }, ..
             }] if failure.message == "API error: upstream failed with [REDACTED]"
         ));
 
@@ -2602,6 +2604,7 @@ mod tests {
                                         block_type,
                                     },
                                 )),
+                            ..
                         },
                     ..
                 },

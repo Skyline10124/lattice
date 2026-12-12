@@ -25,6 +25,7 @@ provider 中立的纯数据对话类型：身份、结构地址、规范 JSON �
 | `src/tool_error.rs` | 工具执行失败载荷 |
 | `src/result.rs` | 结构化工具结果 |
 | `src/attempt.rs` | 模型尝试的中断与批次拒绝记录 |
+| `src/stop_cause.rs` | 模型尝试与步骤的停止原因 |
 | `src/usage.rs` | 用量、完整性与费用数据 |
 | `src/history.rs` | 对话历史项 |
 

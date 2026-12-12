@@ -245,6 +245,17 @@ impl<S: ToolCallState> NativeMessage<S> {
         }
     }
 
+    /// 按片段顺序拼接纯文本正文，保留空白，排除推理、调用、图片与回放状态。
+    pub fn plain_text(&self) -> Option<String> {
+        let mut text = String::new();
+        for part in &self.parts {
+            if let MessageSemantic::Text { text: segment } = &part.semantic {
+                text.push_str(segment);
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Iterate over ToolCall parts with their part ordinals.
     pub fn tool_calls(&self) -> impl Iterator<Item = (usize, &S)> {
         self.parts

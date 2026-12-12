@@ -825,11 +825,11 @@ fn v11_migration_reports_malformed_nodes_at_transform_stage() {
 }
 
 #[test]
-fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
+fn production_upgrade_to_v14_builds_blob_meta_and_rejects_corrupt_old_blob() {
     let fixtures_dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-format");
 
-    // 1. 真实 v11（11 -> 12 -> 13）与 v12（12 -> 13）夹具经生产 REGISTRY 升至 v13，
+    // 1. 真实 v11（11 -> 12 -> 13 -> 14）与 v12（12 -> 13 -> 14）夹具经生产 REGISTRY 升至 v14，
     //    生成匹配的 blob_meta 且所有图片读时核验通过。
     for from_version in [11_u32, 12_u32] {
         let fixture = fixtures_dir.join(format!("v{from_version}.redb"));
@@ -843,22 +843,22 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
             query_store_format(&layout).unwrap(),
             StoreFormatStatus::UpgradeAvailable(UpgradePlan {
                 from_version,
-                to_version: 13,
+                to_version: 14,
                 backup_path: backup(&layout, from_version),
                 old_backups: vec![],
             })
         );
         let UpgradeOutcome::Upgraded(report) = upgrade_store(&layout).unwrap() else {
-            panic!("v{from_version} 夹具应经生产转换链成功升至 v13");
+            panic!("v{from_version} 夹具应经生产转换链成功升至 v14");
         };
-        assert_eq!((report.from_version, report.to_version), (from_version, 13));
+        assert_eq!((report.from_version, report.to_version), (from_version, 14));
         let upgraded_raw = raw_records(&path);
         assert_eq!(
             upgraded_raw["blob_meta"].len(),
             upgraded_raw["blobs"].len(),
             "v{from_version} 升级后 blob_meta 条目数必须与 blobs 一致"
         );
-        let db = SessionStore::open(&layout).expect("升级后的 v13 库必须通过严格打开");
+        let db = SessionStore::open(&layout).expect("升级后的 v14 库必须通过严格打开");
         let projection = upgrade_gate::project_store(&db);
         assert_eq!(projection.blobs.len(), 2);
     }
@@ -893,7 +893,7 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
                 err,
                 UpgradeError::BeforeCommit {
                     from_version: actual_from,
-                    to_version: 13,
+                    to_version: 14,
                     failed_version: 13,
                     stage: UpgradeFailureStage::Transform,
                     backup_path: Some(_),
@@ -905,7 +905,61 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
         assert_eq!(
             raw_records(&path),
             before,
-            "v{from_version} -> v13 升级失败后原库记录不得改变"
+            "v{from_version} -> v14 升级失败后原库记录不得改变"
+        );
+    }
+}
+
+#[test]
+fn stopped_attempts_survive_real_v11_v12_and_v13_upgrades() {
+    for version in [11_u32, 12, 13] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StateLayout::in_state_root(dir.path());
+        fs::create_dir_all(layout.lattice_root()).unwrap();
+        let path = layout.lattice_root().join("lattice.redb");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/store-format/v{version}.redb")),
+            &path,
+        )
+        .unwrap();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut nodes = tx.open_table(NODES).unwrap();
+                let key = node_key(sid(1), NodeId(6));
+                let mut node: Value = serde_json::from_slice(
+                    &nodes.get(key.as_slice()).unwrap().unwrap().value()[4..],
+                )
+                .unwrap();
+                node["reply"] = Value::Null;
+                node["progress"] = json!({"progress":"closed", "end":{"end":"stop", "cause":{"cause":"cancelled"}}});
+                node["attempts"][0]["progress"]["end"] =
+                    json!({"end":"stopped", "cause":{"cause":"cancelled"}});
+                let mut bytes = version.to_be_bytes().to_vec();
+                bytes.extend(canonical(&node).unwrap());
+                nodes.insert(key.as_slice(), bytes.as_slice()).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(
+            matches!(upgrade_store(&layout).unwrap(), UpgradeOutcome::Upgraded(report) if report.from_version == version && report.to_version == 14)
+        );
+        let db = SessionStore::open(&layout).unwrap();
+        let turn = db
+            .begin_read()
+            .unwrap()
+            .turn_detail(sid(1), tid(2))
+            .unwrap();
+        assert_eq!(turn.summary.outcome, PublicTurnOutcome::Cancelled);
+        assert_eq!(
+            turn.steps[0].attempts[0].end,
+            AttemptEndDetail::Stopped {
+                cause: StopCause::Cancelled,
+                diagnostic: None,
+                partial_text: None
+            }
         );
     }
 }

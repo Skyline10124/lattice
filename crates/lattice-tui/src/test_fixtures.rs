@@ -261,7 +261,7 @@ impl StepEntry {
             "usage_kind": "partial",
             "cost": null,
             "progress": {"progress":"sent"},
-            "end": {"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null},
+            "end": {"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"},"diagnostic":null},
             "retry_delay_ms": null
         }));
         self
@@ -276,11 +276,36 @@ impl StepEntry {
             "usage_kind": "partial",
             "cost": null,
             "retry_delay_ms": 100,
-            "progress": {"progress":"ended","end":{"end":"stopped","cause":{"cause":"provider_error","retryable":true}},"diagnostic":diagnostic()},
-            "end": {"end":"stopped","cause":{"cause":"provider_error","retryable":true},"diagnostic":diagnostic()}
+            "progress": {"progress":"ended","end":{"end":"stopped","partial_text":null,"cause":{"cause":"provider_error","retryable":true}},"diagnostic":diagnostic()},
+            "end": {"end":"stopped","partial_text":null,"cause":{"cause":"provider_error","retryable":true},"diagnostic":diagnostic()}
         }));
         self.retries
             .push(json!({"attempt":attempt,"delay_ms":100,"notice":{"level":level,"text":text}}));
+        self
+    }
+    pub(super) fn partial(mut self, text: &str) -> Self {
+        let attempt = self.attempts.last_mut().unwrap();
+        attempt["end"]["partial_text"] = json!(text);
+        attempt["progress"]["end"]["partial_text"] = json!(text);
+        self
+    }
+    pub(super) fn stopped_attempt(mut self, outcome: &str) -> Self {
+        let (cause, diagnostic) = match outcome {
+            "failed" => (
+                json!({"cause":"provider_error","retryable":false}),
+                json!("provider failure"),
+            ),
+            "cancelled" => (json!({"cause":"cancelled"}), Value::Null),
+            _ => panic!("停止尝试的结局必须是失败或取消"),
+        };
+        self = self.sent();
+        let attempt = self.attempts.last_mut().unwrap();
+        let end = json!({"end":"stopped","cause":cause,"partial_text":null});
+        attempt["progress"] = json!({"progress":"ended","end":end,"diagnostic":diagnostic});
+        attempt["end"] = end;
+        attempt["end"]["diagnostic"] = diagnostic;
+        self.progress = json!({"progress":"closed","end":{"end":"stop","cause":cause}});
+        self.summary = Some(summary(outcome, self.progress.clone()));
         self
     }
     pub(super) fn completed_attempt(mut self, context_tokens: u64) -> Self {
@@ -492,7 +517,6 @@ pub(super) fn status(level: NoticeLevel, text: &str) -> Status {
         level,
         text: text.into(),
         closing: None,
-        retry: None,
     }
 }
 

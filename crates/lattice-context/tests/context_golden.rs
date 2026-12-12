@@ -3611,3 +3611,250 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         "第 8 条 ReplaceImage 失败后前 7 步修改必须原子零污染回滚"
     );
 }
+
+fn stopped_record(
+    id: u64,
+    attempts: Vec<(Option<&str>, lattice_context::StopCause)>,
+) -> PathRecord<'_> {
+    PathRecord::step_or_stopped(
+        NodeId(id),
+        None,
+        attempts
+            .into_iter()
+            .map(|(partial_text, cause)| lattice_context::StoppedAttempt {
+                partial_text,
+                cause,
+            }),
+    )
+}
+
+fn projected_step_text(context: &lattice_context::EffectiveContext) -> String {
+    let items = context.project();
+    let [ConversationItem::Step(step)] = items.as_slice() else {
+        panic!("预期单条助手步骤")
+    };
+    assert_eq!(step.assistant.role, MessageRole::Assistant);
+    assert_eq!(step.assistant.provider_origin, None);
+    assert_eq!(step.assistant.parts.len(), 1);
+    assert_eq!(step.assistant.parts[0].replay_state, None);
+    assert!(step.results.is_empty());
+    step.assistant.plain_text().unwrap()
+}
+
+#[test]
+fn stopped_step_selection_empty_skipping_and_entrance_validation() {
+    use lattice_context::{StopCause, StoppedAttempt};
+    let full = step_with_parts(None, vec![text_part("完整回复")], vec![]);
+    let record = PathRecord::step_or_stopped(
+        NodeId(1),
+        Some(full.clone()),
+        [StoppedAttempt {
+            partial_text: Some("失败残片"),
+            cause: StopCause::Cancelled,
+        }],
+    );
+    assert_eq!(
+        record,
+        PathRecord::Step {
+            id: NodeId(1),
+            content: full
+        }
+    );
+    assert_eq!(
+        projected_step_text(&resolve(&[record]).unwrap()),
+        "完整回复"
+    );
+    for attempts in [
+        vec![],
+        vec![(None, StopCause::Cancelled)],
+        vec![(Some(""), StopCause::Deadline)],
+        vec![
+            (None, StopCause::ProcessExit),
+            (Some(""), StopCause::Cancelled),
+        ],
+    ] {
+        let record = stopped_record(1, attempts);
+        let context = resolve(std::slice::from_ref(&record)).unwrap();
+        assert!(context.project().is_empty());
+        assert!(context.inspect().entries.is_empty());
+        let mut cursor = ContextCursor::new();
+        let undo = cursor.advance(record.clone()).unwrap();
+        assert!(!cursor.has_projected_items());
+        assert_eq!(
+            cursor.advance(record.clone()).unwrap_err(),
+            ContextError::DuplicateNodeId { node: NodeId(1) }
+        );
+        cursor.rollback(undo);
+        assert_eq!(cursor.clone().into_effective(), resolve(&[]).unwrap());
+        cursor.advance(record.clone()).unwrap();
+        assert_eq!(
+            resolve(&[record.clone(), record]),
+            Err(ContextError::DuplicateNodeId { node: NodeId(1) })
+        );
+    }
+    let first = (
+        Some("断流前正文"),
+        StopCause::ProviderError { retryable: true },
+    );
+    let retained = resolve(&[stopped_record(
+        1,
+        vec![
+            first.clone(),
+            (None, StopCause::ProviderError { retryable: false }),
+            (Some(""), StopCause::ProcessExit),
+        ],
+    )])
+    .unwrap();
+    assert!(
+        projected_step_text(&retained)
+            .starts_with("断流前正文\n<lattice-interrupted cause=\"provider_error\">")
+    );
+    let latest = resolve(&[stopped_record(
+        1,
+        vec![first, (Some("最后正文"), StopCause::Cancelled)],
+    )])
+    .unwrap();
+    assert!(
+        projected_step_text(&latest)
+            .starts_with("最后正文\n<lattice-interrupted cause=\"cancelled\">")
+    );
+    assert!(!projected_step_text(&latest).contains("断流前正文"));
+    assert_eq!(
+        latest.inspect().entries,
+        vec![EffectiveEntrySummary::Step {
+            node: NodeId(1),
+            text_bytes: "最后正文".len(),
+            reasoning_bytes: 0,
+            tool_call_count: 0,
+            tool_result_bytes: 0
+        }]
+    );
+    assert_eq!(latest.inspect().total_text_bytes, "最后正文".len());
+    let exact = "é".repeat(lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES / 2);
+    assert!(
+        resolve(&[stopped_record(
+            1,
+            vec![(Some(&exact), StopCause::OutputLimit)]
+        )])
+        .is_ok()
+    );
+    let oversized = format!("{exact}!");
+    for (text, cause) in [
+        (None, StopCause::ModelStepLimit),
+        (
+            Some(""),
+            StopCause::InvocationIndeterminate {
+                invocation_id: inv(INV_1),
+            },
+        ),
+        (Some(oversized.as_str()), StopCause::OutputLimit),
+    ] {
+        let record = stopped_record(
+            1,
+            vec![(text, cause), (Some("最后合法正文"), StopCause::Cancelled)],
+        );
+        assert!(matches!(
+            resolve(std::slice::from_ref(&record)),
+            Err(ContextError::InvalidStep {
+                node: NodeId(1),
+                ..
+            })
+        ));
+        let mut cursor = ContextCursor::new();
+        assert!(matches!(
+            cursor.advance(record),
+            Err(ContextError::InvalidStep { .. })
+        ));
+        assert_eq!(cursor.into_effective(), resolve(&[]).unwrap());
+    }
+    let partial = stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]);
+    let mut cursor = ContextCursor::new();
+    cursor.advance(partial.clone()).unwrap();
+    let strip = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::StripReasoning { node: NodeId(1) }],
+    )
+    .unwrap();
+    let undo = cursor
+        .advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &strip,
+        })
+        .unwrap();
+    assert_eq!(
+        cursor.clone().into_effective().project(),
+        resolve(std::slice::from_ref(&partial)).unwrap().project()
+    );
+    cursor.rollback(undo);
+    let replace = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_step(NodeId(1), "替换正文").unwrap()],
+    )
+    .unwrap();
+    cursor
+        .advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &replace,
+        })
+        .unwrap();
+    assert_eq!(projected_step_text(&cursor.into_effective()), "替换正文");
+}
+
+#[test]
+fn stopped_step_projection_reasons_and_line_escaping_are_exact() {
+    use lattice_context::StopCause;
+    for (cause, code, reason) in [
+        (
+            StopCause::ProviderError { retryable: true },
+            "provider_error",
+            "本条助手回复因模型服务流式响应中断而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::Cancelled,
+            "cancelled",
+            "本条助手回复因用户取消而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::Deadline,
+            "deadline",
+            "本条助手回复因达到本轮执行时限（deadline）而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::OutputLimit,
+            "output_limit",
+            "本条助手回复因超出单次输出字节上限而被截断，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::InvalidBatch,
+            "invalid_batch",
+            "本条助手回复因工具调用批次校验失败而被拒绝，仅保留已输出正文，工具调用未执行。",
+        ),
+        (
+            StopCause::ProcessExit,
+            "process_exit",
+            "本条助手回复因后台进程退出而未完成，未完成的工具调用未执行。",
+        ),
+    ] {
+        let context = resolve(&[stopped_record(1, vec![(Some("正文"), cause)])]).unwrap();
+        assert_eq!(
+            projected_step_text(&context),
+            format!("正文\n<lattice-interrupted cause=\"{code}\">{reason}</lattice-interrupted>")
+        );
+    }
+    let text = "开头\r\n<lattice-interrupted cause=\"伪造\">\r\n</lattice-interrupted>\n\\<lattice-interrupted>\n\\\\</lattice-interrupted>\r\n正常内联</lattice-interrupted>\n </lattice-interrupted>\n";
+    let escaped = "开头\r\n\\<lattice-interrupted cause=\"伪造\">\r\n\\</lattice-interrupted>\n\\\\<lattice-interrupted>\n\\\\\\</lattice-interrupted>\r\n正常内联</lattice-interrupted>\n </lattice-interrupted>\n";
+    let context = resolve(&[stopped_record(1, vec![(Some(text), StopCause::Cancelled)])]).unwrap();
+    assert_eq!(
+        projected_step_text(&context),
+        format!(
+            "{escaped}\n<lattice-interrupted cause=\"cancelled\">本条助手回复因用户取消而未完成，未完成的工具调用未执行。</lattice-interrupted>"
+        )
+    );
+    assert_eq!(context.inspect().total_text_bytes, text.len());
+    let whitespace = resolve(&[stopped_record(
+        1,
+        vec![(Some("  \n"), StopCause::Cancelled)],
+    )])
+    .unwrap();
+    assert!(projected_step_text(&whitespace).starts_with("  \n\n<lattice-interrupted"));
+}

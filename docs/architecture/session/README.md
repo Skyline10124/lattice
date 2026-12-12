@@ -50,7 +50,7 @@ Step、尝试和调用槽位都会经历几个阶段。节点为它们各保存�
 | Step | `Executing` | 停止，原因由各槽位的结果推出，推不出时为进程退出 |
 | Step | `Closed { end }` | `end`：继续、完成，或停止及实际原因 |
 | 尝试 | `Sent` | 停止，原因为进程退出 |
-| 尝试 | `Ended { end, diagnostic }` | `end`：完成，或停止及实际原因 |
+| 尝试 | `Ended { end, diagnostic }` | `end`：完成，或停止及实际原因、部分正文 |
 | 调用槽位 | `Registered` | NotExecuted |
 | 调用槽位 | `Started` | Indeterminate，没有取得结果 |
 | 调用槽位 | `Terminal { result }` | `result`：工具执行器给出的结局与载荷 |
@@ -82,11 +82,11 @@ Turn 没有单独保存的结局，也没有单独的结束节点：最后一个
 会话库按两条职责独立的路径读取（[ADR 0014](../../adr/0014-model-context-domain.md)）：
 
 - **原始历史**（面向人类与审计）：视图、历史分页、`log`、`usage` 与 `turn` 沿当前位置或指定节点的父链直接读取节点，不经上下文归约。
-- **有效模型上下文**（面向模型请求与 `inspect`）：沿根到指定节点的父链收集 `Input`、`ContextOp` 与已有完整回复的 `Step`，交给 `lattice-context` 归约，再投影为发往请求网关的对话，每个存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹。没有回复的 Step 不进入模型上下文，根不含内容。
+- **有效模型上下文**（面向模型请求与 `inspect`）：沿根到指定节点的父链收集 `Input`、`ContextOp` 与各 `Step`，交给 `lattice-context` 归约，再投影为发往请求网关的对话，每个存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹。Step 的正文选择见[模型投影](conversation.md#回放与跨-provider-投影)，根不含内容。
 
 要让模型上下文与当前视图换到其他分叉上的对话，先 `rewind` 到那里；历史分页按给定节点的父链读取，不受当前位置限制，见[观察与重连](recovery.md#观察与重连)。
 
-`rewind N` 只有一种语义：把当前位置移到节点 N 本身，下一次提交的新节点以 N 为父。它只移动这个指针，不在树上写入节点。改写某条用户输入就是退回到它的父节点再发送，改写第一条消息就是 `rewind 0`。退回到一个没有回复的 Step，与退回到它的父节点，发给模型的上下文相同。
+`rewind N` 只有一种语义：把当前位置移到节点 N 本身，下一次提交的新节点以 N 为父。它只移动这个指针，不在树上写入节点。改写某条用户输入就是退回到它的父节点再发送，改写第一条消息就是 `rewind 0`。退回到一个既无完整回复也无部分正文的 Step，与退回到它的父节点，发给模型的上下文相同。
 
 当前 agent 是会话设置中的 agent；每一轮实际使用的 agent 记在它的 `turn_start` 上。`rewind` 不改变会话设置，所以退回旧节点（包括根）后当前 agent 不变；经 `configure` 指定 agent 才会加载该 agent 的 profile 并更新会话设置。
 

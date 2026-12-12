@@ -94,10 +94,16 @@ async fn projection_failures_use_a_generic_non_retryable_diagnostic() {
     let step = &detail.steps[0];
     assert_eq!(step.attempts.len(), 1);
     assert!(step.slots.is_empty());
-    let AttemptEndDetail::Stopped { cause, diagnostic } = &step.attempts[0].end else {
+    let AttemptEndDetail::Stopped {
+        cause,
+        diagnostic,
+        partial_text,
+    } = &step.attempts[0].end
+    else {
         panic!("projection failure must stop the attempt");
     };
     assert_eq!(*cause, StopCause::ProviderError { retryable: false });
+    assert_eq!(*partial_text, None);
     assert_eq!(
         diagnostic.as_deref(),
         Some("provider request projection failed")

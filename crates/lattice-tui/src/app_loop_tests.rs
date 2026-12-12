@@ -3621,3 +3621,113 @@ fn apply_clipboard_invalid_image_pushes_error_and_no_session_pushes_warn() {
     );
     assert!(app.input == before, "推 Warn 后输入区应保持不变");
 }
+
+#[test]
+fn retry_replaces_one_body_and_only_marks_an_incomplete_closing() {
+    for outcome in ["completed", "failed", "cancelled"] {
+        let id = lattice_local::new_turn_id();
+        let first = || step(2, id, 0).retried("warn", "首次断流").partial("片段甲");
+        let mut h = Harness::new(false);
+        let app = &mut h.app;
+        open_view(
+            app,
+            head(2, Some(id), true),
+            vec![step(2, id, 0).sent().entry()],
+        );
+        app.apply_view(text(2, 0, 0, &[("片段甲", false)]));
+        let body_id = app.blocks.entries[1].id;
+        app.push_status(crate::connection::handoff_status("连接说明"));
+        let connection_id = app.blocks.entries.last().unwrap().id;
+        app.apply_view(entry_update(first().entry()));
+        assert_eq!(app.activity(), Activity::Retrying);
+        assert!(app.dock.shows_input());
+        app.apply_view(entry_update(first().sent().entry()));
+        app.apply_view(text(2, 1, 0, &[("思考", true)]));
+        assert_eq!(app.activity(), Activity::Retrying);
+        assert_eq!(app.blocks.len(), 3);
+        assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段甲"));
+        if outcome != "cancelled" {
+            app.apply_view(text(2, 1, "思考".len(), &[("片段乙", false)]));
+            assert_eq!(app.activity(), Activity::Generating);
+            assert_eq!(app.blocks.len(), 3);
+            assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段乙"));
+        }
+        let last = match outcome {
+            "completed" => first().completed_attempt(1).text("片段乙完成").finished(),
+            "failed" => first().stopped_attempt(outcome).partial("片段乙停止"),
+            _ => first().stopped_attempt(outcome),
+        }
+        .entry();
+        for _ in 0..3 {
+            app.apply_view(entry_update(last.clone()));
+        }
+        assert_eq!(app.blocks.len(), 4);
+        assert_eq!(app.blocks.entries[1].id, body_id);
+        assert_eq!(app.blocks.entries[3].id, connection_id);
+        if outcome == "failed" {
+            let error = app.dock.message().unwrap();
+            assert!(error.text.contains("provider failure"));
+            assert!(error.text.contains("回复不完整"));
+            app.apply_action(KeyAction::Clear);
+        }
+        let shown = transcript(app);
+        assert!(
+            !shown.contains("首次断流") && !shown.contains("provider failure"),
+            "{shown}"
+        );
+        match outcome {
+            "completed" => {
+                assert!(
+                    matches!(&app.blocks[1], Block::HistoryAssistant(reply) if reply.text.as_ref() == "片段乙完成")
+                );
+                assert!(!shown.contains("回复不完整"));
+            }
+            "failed" => {
+                assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段乙停止"));
+                assert!(shown.contains("失败 · 回复不完整"), "{shown}");
+            }
+            _ => {
+                assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段甲"));
+                assert!(shown.contains("已取消 · 回复不完整"), "{shown}");
+            }
+        }
+        let expected_blocks = app.blocks.entries[..3]
+            .iter()
+            .map(|entry| entry.block.clone())
+            .collect::<Vec<_>>();
+        open_view(app, head(2, Some(id), false), vec![last.clone()]);
+        let start = app.blocks.node_start(NodeId(2)).unwrap();
+        assert_eq!(
+            app.blocks.entries[app.blocks.group(start)]
+                .iter()
+                .map(|entry| entry.block.clone())
+                .collect::<Vec<_>>(),
+            expected_blocks
+        );
+        let mut older = Harness::new(false);
+        open_view(
+            &mut older.app,
+            head(4, None, false),
+            vec![user(3, id, 2, "later")],
+        );
+        older.app.apply_older(
+            OlderRequest {
+                session_id: sid(),
+                before: NodeId(3),
+                epoch: older.app.epoch,
+            },
+            Ok(LocalHistory {
+                entries: vec![last],
+                has_more: false,
+            }),
+        );
+        let start = older.app.blocks.node_start(NodeId(2)).unwrap();
+        assert_eq!(
+            older.app.blocks.entries[older.app.blocks.group(start)]
+                .iter()
+                .map(|entry| entry.block.clone())
+                .collect::<Vec<_>>(),
+            expected_blocks
+        );
+    }
+}

@@ -86,8 +86,6 @@ pub(crate) struct Status {
     pub(crate) text: String,
     /// 仅 Turn 结局携带所属 Turn 与结局：它属于这一轮最后一个 Step 条目，并决定符号与配色。
     pub(crate) closing: Option<(TurnId, PublicTurnOutcome)>,
-    /// 仅重试提示携带它所属的尝试：它属于这个 Step 条目。
-    pub(crate) retry: Option<lattice_local::ModelAttemptKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +115,7 @@ pub(crate) enum Activity {
     Generating,
     /// 当前 Step 有停在 `Registered` 或 `Started` 的槽位。
     Calling,
-    /// 当前尝试已结束并带重试延迟，新尝试尚未开始。
+    /// 自动重试期间，下一次请求尚未输出正文。
     Retrying,
     Cancelling,
     /// 观察连接中断；替换其余状态。
@@ -1039,10 +1037,11 @@ impl App {
             .is_some_and(|generating| !generating.text.is_empty())
         {
             Activity::Generating
-        } else if step
-            .attempts
-            .last()
-            .is_some_and(|attempt| attempt.retry_delay_ms.is_some())
+        } else if matches!(step.progress, lattice_local::StepProgress::Requesting)
+            && step
+                .attempts
+                .iter()
+                .any(|attempt| attempt.retry_delay_ms.is_some())
         {
             Activity::Retrying
         } else {
@@ -1217,14 +1216,21 @@ impl App {
         });
     }
 
-    /// 条目中新到的重试提示或结局交给 Dock；它仍留在所属条目的位置上。
-    fn offer_in(&mut self, range: std::ops::Range<usize>, wanted: impl Fn(&Status) -> bool) {
-        if let Some(entry) = self.blocks.entries[range]
-            .iter()
-            .find(|entry| matches!(&entry.block, Block::Status(status) if wanted(status)))
-            && let Block::Status(status) = &entry.block
+    /// 只有实时结束的轮次向 Dock 提供失败详情，历史始终使用简短的结局行。
+    fn offer_closing(&mut self, turn: TurnId) {
+        let closing = self.blocks.entries.iter().rev().find_map(|entry| {
+            if let Block::Status(status) = &entry.block
+                && status.closing.as_ref().is_some_and(|(id, _)| *id == turn)
+            {
+                return Some((entry.id, status));
+            }
+            None
+        });
+        if let Some((id, status)) = closing
+            && let Some(summary) = self.last_summary(turn)
         {
-            self.dock.offer(entry.id, status);
+            let message = crate::connection::closing_with_detail(status, summary);
+            self.dock.offer(id, &message);
         }
     }
 
@@ -1655,12 +1661,7 @@ impl App {
             }
         }
         let turn = entry_turn(&entry);
-        let known_retries: HashSet<u32> = match self.entries.insert(node, entry) {
-            Some(ConversationEntry::Step { retries, .. }) => {
-                retries.iter().map(|retry| retry.attempt).collect()
-            }
-            _ => HashSet::new(),
-        };
+        self.entries.insert(node, entry);
         if self
             .texts
             .get(&node)
@@ -1673,28 +1674,12 @@ impl App {
             turn.is_some_and(|t| self.ended.contains(&t)),
             self.texts.get(&node),
         );
-        let range = match self.blocks.node_start(node) {
-            Some(start) => self.blocks.replace(self.blocks.group(start), blocks),
-            None => {
-                let end = self.blocks.len();
-                self.blocks.replace(end..end, blocks)
-            }
-        };
-        // 推送使条目多出的重试提示是新到的消息；初始条目中已有的不是。
-        if !self.initial {
-            let fresh: Vec<_> = self.blocks.entries[range.clone()]
-                .iter()
-                .filter_map(|entry| match &entry.block {
-                    Block::Status(Status {
-                        retry: Some(key), ..
-                    }) if !known_retries.contains(&key.attempt_ordinal) => Some(*key),
-                    _ => None,
-                })
-                .collect();
-            for key in fresh {
-                self.offer_in(range.clone(), |status| status.retry == Some(key));
-            }
-        }
+        let end = self.blocks.len();
+        let range = self
+            .blocks
+            .node_start(node)
+            .map_or(end..end, |start| self.blocks.group(start));
+        self.blocks.replace(range, blocks);
         if self
             .pending_head
             .as_ref()
@@ -1769,15 +1754,8 @@ impl App {
             for node in nodes {
                 self.render_node(node);
             }
-            if ended
-                && fresh
-                && !self.initial
-                && let Some(start) = self.last_step_start(turn)
-            {
-                let range = self.blocks.group(start);
-                self.offer_in(range, |status| {
-                    status.closing.as_ref().is_some_and(|(id, _)| *id == turn)
-                });
+            if ended && fresh && !self.initial {
+                self.offer_closing(turn);
             }
         }
         // 当前位置那一轮停在未关闭的 Step 上而没有 Owner：执行者已消失，每个视图提示一次。
@@ -1792,22 +1770,6 @@ impl App {
             self.orphan_warned = Some(turn);
             self.push_status(orphaned_turn_status(turn));
         }
-    }
-
-    fn last_step_start(&self, turn: TurnId) -> Option<usize> {
-        let node = self
-            .entries
-            .iter()
-            .rev()
-            .find_map(|(node, entry)| match entry {
-                ConversationEntry::Step {
-                    step,
-                    summary: Some(_),
-                    ..
-                } if step.key.turn_id == turn => Some(*node),
-                _ => None,
-            })?;
-        self.blocks.node_start(node)
     }
 
     /// 视图翻到对话记录顶部且仍有更早历史时，以已装入的最早条目节点为 `before`

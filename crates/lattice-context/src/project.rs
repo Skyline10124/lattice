@@ -5,6 +5,7 @@
 
 use lattice_conversation::{
     BoundToolCall, ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
+    StepContent, StopCause,
 };
 
 use crate::channel::Channel;
@@ -23,6 +24,7 @@ pub(crate) fn entry_is_projected(entry: &PathEntry) -> bool {
             StepState::Active { content, .. } | StepState::Replaced(content) => {
                 !content.assistant.parts.is_empty() || !content.results.is_empty()
             }
+            StepState::Partial { .. } => true,
             StepState::Omitted => false,
         },
     }
@@ -48,6 +50,11 @@ impl EffectiveContext {
                     state: StepState::Active { content, .. } | StepState::Replaced(content),
                 } => {
                     items.push(ConversationItem::Step(content.clone()));
+                }
+                EntryData::Step {
+                    state: StepState::Partial { text, cause },
+                } => {
+                    items.push(ConversationItem::Step(project_partial_step(text, cause)));
                 }
                 EntryData::Input {
                     state: InputState::Omitted,
@@ -158,4 +165,56 @@ fn escape_body_text(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn project_partial_step(text: &str, cause: &StopCause) -> StepContent {
+    let (cause_code, reason_zh) = match cause {
+        StopCause::ProviderError { .. } => (
+            "provider_error",
+            "本条助手回复因模型服务流式响应中断而未完成，未完成的工具调用未执行。",
+        ),
+        StopCause::Cancelled => (
+            "cancelled",
+            "本条助手回复因用户取消而未完成，未完成的工具调用未执行。",
+        ),
+        StopCause::Deadline => (
+            "deadline",
+            "本条助手回复因达到本轮执行时限（deadline）而未完成，未完成的工具调用未执行。",
+        ),
+        StopCause::OutputLimit => (
+            "output_limit",
+            "本条助手回复因超出单次输出字节上限而被截断，未完成的工具调用未执行。",
+        ),
+        StopCause::InvalidBatch => (
+            "invalid_batch",
+            "本条助手回复因工具调用批次校验失败而被拒绝，仅保留已输出正文，工具调用未执行。",
+        ),
+        StopCause::ProcessExit => (
+            "process_exit",
+            "本条助手回复因后台进程退出而未完成，未完成的工具调用未执行。",
+        ),
+        StopCause::InvocationIndeterminate { .. } | StopCause::ModelStepLimit => {
+            unreachable!("停止步骤入口已拒绝步骤级原因")
+        }
+    };
+    let escaped_partial_text = text
+        .split('\n')
+        .map(|line| {
+            let content = line.strip_suffix('\r').unwrap_or(line);
+            let trimmed = content.trim_start_matches('\\');
+            if trimmed == "</lattice-interrupted>" || trimmed.starts_with("<lattice-interrupted") {
+                format!("\\{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let projected = format!(
+        "{escaped_partial_text}\n<lattice-interrupted cause=\"{cause_code}\">{reason_zh}</lattice-interrupted>"
+    );
+    StepContent {
+        assistant: NativeMessage::new(MessageRole::Assistant, None, vec![text_part(projected)]),
+        results: Vec::new(),
+    }
 }

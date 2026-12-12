@@ -49,6 +49,12 @@ async fn stream_turn_error_after_partial_output_ends_attempt_without_a_reply() {
         matches!(&events.last().unwrap(), TurnEvent::TurnFailed { summary, .. } if summary.notice.as_ref().unwrap().text.contains("connection reset"))
     );
     assert_eq!(detail.summary.outcome, PublicTurnOutcome::Failed);
+    assert!(
+        matches!(&detail.steps[0].attempts[0].end,
+            lattice_session::store::AttemptEndDetail::Stopped { partial_text: Some(text), cause: StopCause::ProviderError { retryable: false }, .. } if text == "partial output before error"
+        ),
+        "停止尝试必须持久保存纯正文"
+    );
     let read = fixture.store.begin_read().unwrap();
     let node = read
         .node(lattice_session::store::NodeRef {

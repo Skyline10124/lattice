@@ -8,8 +8,8 @@
 use crate::app::Status;
 use crate::clipboard::{Backend, ClipboardError};
 use lattice_local::{
-    CancelStatus, ConnectionStatus, DetachReport, LocalError, ModelAttemptKey, Notice, NoticeLevel,
-    PublicTurnOutcome, SubmissionResult, TurnId, TurnSummary,
+    CancelStatus, ConnectionStatus, DetachReport, LocalError, NoticeLevel, PublicTurnOutcome,
+    SubmissionResult, TurnId, TurnSummary,
 };
 
 fn status(level: NoticeLevel, text: String) -> Status {
@@ -17,7 +17,6 @@ fn status(level: NoticeLevel, text: String) -> Status {
         level,
         text,
         closing: None,
-        retry: None,
     }
 }
 
@@ -334,41 +333,39 @@ pub(crate) fn handoff_status(line: &str) -> Status {
     status(NoticeLevel::Info, format!("历史交接：{line}"))
 }
 
-/// 重试提示沿用 Step 条目中该提示的等级。
-/// `key` 是失败的那次尝试，`attempt_ordinal` 从 0 起。
-pub(crate) fn retry_status(key: ModelAttemptKey, delay_ms: u64, notice: Notice) -> Status {
+/// 结局行只标明实际显示的残片。完成警告沿用协议返回的说明。
+pub(crate) fn closing_status(turn_id: TurnId, summary: &TurnSummary, incomplete: bool) -> Status {
+    let word = outcome_word(&summary.outcome);
+    let mut text = format!("turn {} {word}", short_turn(turn_id));
+    if incomplete {
+        text.push_str(" · 回复不完整");
+    }
+    if summary.outcome == PublicTurnOutcome::Completed
+        && let Some(notice) = &summary.notice
+    {
+        text.push('：');
+        text.push_str(&notice.text);
+    }
     Status {
-        level: notice.level,
-        text: format!(
-            "第 {} 次请求失败，{} ms 后重试：{}",
-            key.attempt_ordinal.saturating_add(1),
-            delay_ms,
-            notice.text
-        ),
-        closing: None,
-        retry: Some(key),
+        level: summary
+            .notice
+            .as_ref()
+            .map_or(NoticeLevel::Info, |notice| notice.level.clone()),
+        text,
+        closing: Some((turn_id, summary.outcome.clone())),
     }
 }
 
-/// Turn 结局沿用 notice 的等级（含带 Warn 的 Completed）；没有 notice 时按 Info。结局符号由渲染层添加。
-pub(crate) fn closing_status(turn_id: TurnId, summary: TurnSummary) -> Status {
-    let word = outcome_word(&summary.outcome);
-    let (level, text) = match summary.notice {
-        Some(notice) => (
-            notice.level,
-            format!("turn {} {}：{}", short_turn(turn_id), word, notice.text),
-        ),
-        None => (
-            NoticeLevel::Info,
-            format!("turn {} {word}", short_turn(turn_id)),
-        ),
-    };
-    Status {
-        level,
-        text,
-        closing: Some((turn_id, summary.outcome)),
-        retry: None,
+/// 失败详情只随实时结局暂驻，不写回对话记录。
+pub(crate) fn closing_with_detail(status: &Status, summary: &TurnSummary) -> Status {
+    let mut message = status.clone();
+    if summary.outcome == PublicTurnOutcome::Failed
+        && let Some(notice) = &summary.notice
+    {
+        message.text.push('：');
+        message.text.push_str(&notice.text);
     }
+    message
 }
 
 /// app 按已确认的会话头与条目对退出报告所述那一轮已知的情况。

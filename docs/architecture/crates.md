@@ -79,7 +79,7 @@ flowchart LR
 | IM 平台凭据、组件托管与进程内服务句柄 | `lattice-server` | 凭据存储供进程内组件只读访问；组件注册与重新挂载句柄供 `lattice-daemon` 使用；`Service` 暴露后台启动期的信任根，使 `lattice-im` 与 `lattice-daemon` 不依赖 `lattice-llm` |
 | 模型查询与模型、凭据展示类型 | `lattice-ipc` | 后台在脱敏之后把 `lattice-llm` 的结果逐字段转换为展示类型，不经 JSON 往返，也不重新计算可用性、价格、档位或告警 |
 | 供应商可用性诊断文案 | `lattice-llm` | 后台生成诊断并随凭据状态下发；IPC 层与前端不重复维护文案，也不在本地拼接配置路径 |
-| 会话、对话与模型上下文领域值类型 | `lattice-session`、`lattice-conversation`、`lattice-context` | 持久格式、校验、归约与事务留在原 crate；`lattice-ipc` 只按线上消息所需选择性重导出只读值类型，再由 `lattice-local` 转给前端，会话库写入接口不出后台 |
+| 会话、对话与模型上下文领域值类型 | `lattice-session`、`lattice-conversation`、`lattice-context` | `lattice-conversation` 定义 `StopCause`，`lattice-session` 保存每次尝试，`lattice-context` 选择进入模型上下文的内容；`lattice-ipc` 只按线上消息所需选择性重导出只读值类型，再由 `lattice-local` 转给前端，会话库写入接口不出后台 |
 | `--drain-timeout` 时长解析 | `lattice-ipc` | 只用于命令行参数，不进入线上格式 |
 
 ## 依赖边界门禁

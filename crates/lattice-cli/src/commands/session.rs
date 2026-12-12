@@ -1330,6 +1330,18 @@ pub(super) fn render_turn(turn: &lattice_local::TurnDetail) -> String {
                 attempt.attempt,
                 serde_json::to_string(attempt).expect("attempt")
             );
+            if let lattice_local::AttemptEndDetail::Stopped {
+                partial_text: Some(partial),
+                ..
+            } = &attempt.end
+            {
+                let _ = writeln!(
+                    text,
+                    "    第 {} 次请求已中断，回复不完整：{}",
+                    attempt.attempt.saturating_add(1),
+                    serde_json::to_string(partial).expect("partial_text")
+                );
+            }
         }
         for slot in &step.slots {
             let _ = writeln!(
@@ -1703,6 +1715,7 @@ mod session_cli {
         assert!(text.contains("cancelled notice"));
         assert!(text.contains("alpha"));
     }
+
     #[test]
     fn turn_output_keeps_reserved_node_and_process_exit_conclusion() {
         let turn: lattice_local::TurnDetail = serde_json::from_value(serde_json::json!({
