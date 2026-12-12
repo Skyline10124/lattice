@@ -207,5 +207,3 @@ SIGKILL 后重开证明相应进程崩溃场景。文件系统探测、进程崩
 ### 承接
 
 承接来源为 ADR 0005 的项目寻址、通用内核、操作锁和位置能力部分，[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md) 的存储布局与会话库使用条件，[ADR 0009](../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)、[ADR 0012](../adr/0012-backend-owns-session-settings.md) 的会话库升版与存储收敛，以及 [ADR 0011](../adr/0011-im-gateway-inside-backend.md) 的私有目录与文件原语。机制接口与实现核对位置为 [`layout.rs`](../../crates/lattice-store/src/layout.rs)、[`private_file.rs`](../../crates/lattice-store/src/private_file.rs)、[`durability.rs`](../../crates/lattice-store/src/durability.rs)、[`lock.rs`](../../crates/lattice-store/src/lock.rs)及 [`probe.rs`](../../crates/lattice-store/src/probe.rs)。
-
-创建残留的完整报告与跨位置能力覆盖仍需核验。
