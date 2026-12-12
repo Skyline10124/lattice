@@ -2746,8 +2746,14 @@ fn memory_only_cancel_crash_is_process_exit_and_next_send_runs_once() {
         assert_eq!(
             users,
             vec![
-                json!("<lattice-context channel=\"cli\">\ncancel input\n</lattice-context>"),
-                json!("<lattice-context channel=\"cli\">\nnew input\n</lattice-context>"),
+                json!(format!(
+                    "<lattice-context channel=\"cli\" accepted_at=\"{}\">\ncancel input\n</lattice-context>",
+                    support::context_time(&old["accepted_at"])
+                )),
+                json!(format!(
+                    "<lattice-context channel=\"cli\" accepted_at=\"{}\">\nnew input\n</lattice-context>",
+                    support::context_time(&new["accepted_at"])
+                )),
             ]
         );
         let tree = read_json(

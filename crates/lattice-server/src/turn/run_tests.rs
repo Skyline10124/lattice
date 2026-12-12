@@ -323,7 +323,9 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         .expect("日志应包含输入节点")
         .node
         .id;
-    let Node::Input { input, .. } = read
+    let Node::Input {
+        input, accepted_at, ..
+    } = read
         .node(NodeRef {
             session_id: result.turn.session_id,
             node: input_node_id,
@@ -365,7 +367,10 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         seen_parts,
         vec![
             MessagePart::semantic_only(MessageSemantic::Text {
-                text: "<lattice-context channel=\"ipc\">\n图一之前".into()
+                text: format!(
+                    "<lattice-context channel=\"ipc\" accepted_at=\"{}\">\n图一之前",
+                    accepted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                )
             }),
             MessagePart::semantic_only(MessageSemantic::Image { image: ref_png }),
             MessagePart::semantic_only(MessageSemantic::Text {

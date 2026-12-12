@@ -460,11 +460,22 @@ fn entries(session: SessionId, path: Vec<(NodeId, Node)>) -> Result<Vec<Conversa
     Ok(entries)
 }
 
+pub(super) fn input_record(
+    id: NodeId,
+    accepted_at: Timestamp,
+    input: &ContextInput,
+) -> PathRecord<'_> {
+    PathRecord::Input {
+        id,
+        accepted_at: accepted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        input,
+    }
+}
+
 pub(super) fn resolve_path_with_loader(
     session: SessionId,
     position: NodeId,
-    next_pending_id: Option<NodeId>,
-    pending: &[ContextInput],
+    pending: Option<(NodeId, Timestamp, &[ContextInput])>,
     mut load_node: impl FnMut(NodeId) -> Result<Option<Node>>,
 ) -> Result<EffectiveContext> {
     let mut cursor = position;
@@ -503,7 +514,8 @@ pub(super) fn resolve_path_with_loader(
     }
     chain.reverse();
 
-    let mut records = Vec::with_capacity(chain.len() + pending.len());
+    let mut records =
+        Vec::with_capacity(chain.len() + pending.map_or(0, |(_, _, inputs)| inputs.len()));
     for (id, node) in &chain {
         match node {
             Node::Root => {
@@ -513,8 +525,10 @@ pub(super) fn resolve_path_with_loader(
                     "nonzero root",
                 ));
             }
-            Node::Input { input, .. } => {
-                records.push(PathRecord::Input { id: *id, input });
+            Node::Input {
+                accepted_at, input, ..
+            } => {
+                records.push(input_record(*id, *accepted_at, input));
             }
             Node::ContextOp { op, .. } => {
                 records.push(PathRecord::Op { id: *id, op });
@@ -526,10 +540,9 @@ pub(super) fn resolve_path_with_loader(
             }
         }
     }
-    if !pending.is_empty() {
-        let mut next = next_pending_id.expect("存在 pending 输入时必须提供起始节点序号");
-        for input in pending {
-            records.push(PathRecord::Input { id: next, input });
+    if let Some((mut next, accepted_at, inputs)) = pending {
+        for input in inputs {
+            records.push(input_record(next, accepted_at, input));
             next = next_sequence(next.0, "node").map(NodeId)?;
         }
     }
@@ -1194,7 +1207,7 @@ impl SessionRead {
         session: SessionId,
         position: NodeId,
     ) -> Result<EffectiveContext> {
-        self.effective_context_with_pending(session, position, &[])
+        self.resolve_context(session, position, None)
     }
 
     /// 路径二：沿 `Root -> position` 并在末尾追加待提交 `pending` 输入后归约有效模型上下文（全程不读取 `blobs` 表）。
@@ -1202,13 +1215,25 @@ impl SessionRead {
         &self,
         session: SessionId,
         position: NodeId,
+        accepted_at: Timestamp,
         pending: &[ContextInput],
+    ) -> Result<EffectiveContext> {
+        self.resolve_context(
+            session,
+            position,
+            (!pending.is_empty()).then_some((accepted_at, pending)),
+        )
+    }
+
+    fn resolve_context(
+        &self,
+        session: SessionId,
+        position: NodeId,
+        pending: Option<(Timestamp, &[ContextInput])>,
     ) -> Result<EffectiveContext> {
         self.find_session(session)?
             .ok_or_else(|| missing("session", session))?;
-        let next_pending_id = if pending.is_empty() {
-            None
-        } else {
+        let pending = if let Some((accepted_at, inputs)) = pending {
             let table = self.tx.open_table(NODES).map_err(table_error)?;
             let tip = table
                 .range(
@@ -1221,12 +1246,14 @@ impl SessionRead {
                 .transpose()?
                 .map(|(_, node_id)| node_id)
                 .ok_or_else(|| corrupt("nodes", &format!("{session}/0"), "missing root node"))?;
-            Some(next_sequence(tip.0, "node").map(NodeId)?)
+            Some((NodeId(next_sequence(tip.0, "node")?), accepted_at, inputs))
+        } else {
+            None
         };
         if self.find_node(session, position)?.is_none() {
             return Err(missing("node", position.0));
         }
-        resolve_path_with_loader(session, position, next_pending_id, pending, |node_id| {
+        resolve_path_with_loader(session, position, pending, |node_id| {
             self.find_node(session, node_id)
         })
     }
@@ -1244,7 +1271,7 @@ impl SessionRead {
         if self.find_node(session, pos)?.is_none() {
             return Err(missing("node", pos.0));
         }
-        let effective = resolve_path_with_loader(session, pos, None, &[], |node_id| {
+        let effective = resolve_path_with_loader(session, pos, None, |node_id| {
             self.find_node(session, node_id)
         })?;
         Ok((pos, effective.inspect()))

@@ -272,11 +272,13 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         require(captures.len() == 2, "此时应有 2 次模型请求").unwrap();
         let second_raw = captures[1].raw.to_string();
         require(
-            second_raw.contains("<lattice-context channel=\\\"cli/seed\\\">")
+            second_raw.contains("<lattice-context channel=\\\"cli/seed\\\" accepted_at=\\\"")
                 && second_raw.contains("首轮种子消息")
                 && second_raw.contains("改写后的首轮回复")
                 && !second_raw.contains("首轮助手回复")
-                && second_raw.contains("<lattice-context channel=\\\"cli/note\\\">")
+                && second_raw
+                    .contains("<lattice-context channel=\\\"cli/note\\\" accepted_at=\\\"")
+                && second_raw.contains("<lattice-runtime turn_started_at=\\\"")
                 && second_raw.contains("改写后的笔记内容")
                 && !second_raw.contains("待改写笔记")
                 && !second_raw.contains("将被移出的草稿")
@@ -937,6 +939,13 @@ fn context_op_omit_invocation_and_replace_tool_result() {
                 ],
             },
             SseScript::plain("两份笔记均已读取"),
+            SseScript::ToolCalls {
+                calls: vec![(
+                    "call_3".into(),
+                    "read_second".into(),
+                    r#"{"action":"read","value":{"note":"third"}}"#.into(),
+                )],
+            },
             SseScript::plain("编辑工具调用后的触发回复"),
         ]),
     );
@@ -1022,8 +1031,22 @@ fn context_op_omit_invocation_and_replace_tool_result() {
         .unwrap();
 
         let captures = server.captured_requests();
-        require(captures.len() == 3, "应恰好产生 3 次模型请求").unwrap();
+        require(captures.len() == 4, "两轮各有一次工具调用和后续请求").unwrap();
         let third_messages = captures[2].raw["messages"].as_array().unwrap();
+        let fourth_messages = captures[3].raw["messages"].as_array().unwrap();
+        assert!(
+            third_messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("<lattice-runtime turn_started_at=\"")
+        );
+        assert_eq!(
+            &fourth_messages[..third_messages.len()],
+            third_messages,
+            "工具执行后，触发时间和已有历史必须保持原位"
+        );
+        assert_eq!(fourth_messages.len(), third_messages.len() + 2);
+        assert_eq!(fourth_messages.last().unwrap()["tool_call_id"], "call_3");
         let third_messages_raw = serde_json::to_string(third_messages).unwrap();
         require(
             !third_messages_raw.contains("call_1")

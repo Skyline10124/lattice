@@ -294,6 +294,8 @@ async fn execute_owned(
     let turn_tools: Arc<dyn TurnTools> = Arc::from(tools.open_turn(session_id, &workspace).await?);
     let config = super::live::freeze_config(&settings, &target, turn_tools.specs())?;
     let timeout = config.limits.timeout_secs;
+    // 首步预检和接受事务共用同一时刻，跨秒也不会改变投影和请求预算。
+    let accepted_at = chrono::Utc::now();
     let needs_nonempty_check = matches!(&request.payload, TurnPayload::Trigger { .. });
     if precheck.is_some() || needs_nonempty_check {
         let precheck_config = config.clone();
@@ -311,6 +313,7 @@ async fn execute_owned(
                     read,
                     session_id,
                     &precheck_config,
+                    accepted_at,
                     &pending_inputs,
                 )
             })
@@ -355,7 +358,7 @@ async fn execute_owned(
                     trigger_channel,
                     inputs,
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at,
                     settings_version,
                     expected_position: request.expected_position,
                 })
@@ -370,7 +373,7 @@ async fn execute_owned(
                     project_path: project,
                     trigger_channel,
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at,
                     settings_version,
                     expected_position: request.expected_position,
                 })
@@ -458,6 +461,7 @@ async fn execute_owned(
         &coordinator,
         turn_id,
         super::saga::LiveExecution {
+            trigger_started_at: turn.input_nodes.is_empty().then_some(turn.accepted_at),
             model,
             tools: turn_tools,
             observer,

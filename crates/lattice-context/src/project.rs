@@ -40,9 +40,14 @@ impl EffectiveContext {
             match &entry.data {
                 EntryData::Input {
                     channel,
+                    accepted_at,
                     state: InputState::Active { parts },
                 } => {
-                    items.push(ConversationItem::Message(project_input(channel, parts)));
+                    items.push(ConversationItem::Message(project_input(
+                        channel,
+                        accepted_at,
+                        parts,
+                    )));
                 }
                 EntryData::Step {
                     state: StepState::Active { content, .. } | StepState::Replaced(content),
@@ -67,11 +72,13 @@ impl EffectiveContext {
 
 fn project_input(
     channel: &Channel,
+    accepted_at: &str,
     parts: &[MessagePart<BoundToolCall>],
 ) -> NativeMessage<BoundToolCall> {
     let open = format!(
-        "<lattice-context channel=\"{}\">",
-        escape_channel_attr(channel.as_str())
+        "<lattice-context channel=\"{}\" accepted_at=\"{}\">",
+        escape_attr(channel.as_str()),
+        escape_attr(accepted_at)
     );
 
     if parts.len() == 1 {
@@ -132,9 +139,9 @@ fn text_part(text: String) -> MessagePart<BoundToolCall> {
     MessagePart::semantic_only(MessageSemantic::Text { text })
 }
 
-fn escape_channel_attr(channel: &str) -> String {
-    let mut out = String::with_capacity(channel.len());
-    for ch in channel.chars() {
+fn escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),

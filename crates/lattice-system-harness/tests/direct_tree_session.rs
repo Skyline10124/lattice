@@ -78,7 +78,10 @@ fn first_prompt_is_the_only_session_creation_and_request() {
                 .unwrap()
                 .last()
                 .unwrap()["content"],
-            "<lattice-context channel=\"cli\">\nfirst real input\n</lattice-context>"
+            format!(
+                "<lattice-context channel=\"cli\" accepted_at=\"{}\">\nfirst real input\n</lattice-context>",
+                support::context_time(&detail["accepted_at"])
+            )
         );
         evidence.record_captures(captures);
         provider.shutdown(spec.step_timeout()).unwrap();
@@ -348,6 +351,9 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
         );
         evidence.record_command("分叉轮次沿用最新 beta 智能体副本", &fork);
         assert!(fork.is_clean_exit(0), "{}", fork.summary());
+        let fork_at = support::context_time(
+            &current_history(&world, &spec, sid)["entries"][2]["accepted_at"],
+        );
         support::parse_send_stdout(&fork.stdout, fork.exit_code());
         let tree = cli_json(
             &world,
@@ -446,6 +452,9 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
         );
         evidence.record_command("beta 在根位点重写首条消息", &root);
         assert!(root.is_clean_exit(0));
+        let root_at = support::context_time(
+            &current_history(&world, &spec, sid)["entries"][0]["accepted_at"],
+        );
         support::parse_send_stdout(&root.stdout, root.exit_code());
         let after = cli_json(
             &world,
@@ -509,18 +518,18 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
                 .unwrap();
         let expected = json!([
             {"role":"system","content":"Beta isolated prompt."},
-            {"role":"user","content":format!("<lattice-context channel=\"cli\">\n{first_text}\n</lattice-context>")},
+            {"role":"user","content":format!("<lattice-context channel=\"cli\" accepted_at=\"{}\">\n{first_text}\n</lattice-context>", support::context_time(&fork_history["entries"][0]["accepted_at"]))},
             {"role":"assistant","content":null,"tool_calls":[{"id":"create","type":"function","function":{
                 "name":"write_marker","arguments":serde_json::to_string(&call["arguments"]).unwrap()}}]},
             {"role":"tool","tool_call_id":"create","content":serde_json::to_string(tool_value).unwrap()},
-            {"role":"user","content":"<lattice-context channel=\"cli\">\nfork\n</lattice-context>"},
+            {"role":"user","content":format!("<lattice-context channel=\"cli\" accepted_at=\"{fork_at}\">\nfork\n</lattice-context>")},
         ]);
         assert_eq!(captures[2].raw["messages"], expected);
         assert_eq!(
             captures[4].raw["messages"],
             json!([
                 {"role":"system","content":"Beta isolated prompt."},
-                {"role":"user","content":"<lattice-context channel=\"cli\">\nroot input\n</lattice-context>"}
+                {"role":"user","content":format!("<lattice-context channel=\"cli\" accepted_at=\"{root_at}\">\nroot input\n</lattice-context>")}
             ])
         );
         for request in &captures {
@@ -930,13 +939,20 @@ fn ipc_context_feed_op_inspect_trigger_and_expected_position_end_to_end() {
         let messages = captures[0].raw["messages"].as_array().unwrap();
         assert_eq!(
             messages.len(),
-            2,
-            "省略节点 1 后模型只应看到 system 与被替换后的节点 2：{messages:?}"
+            3,
+            "省略节点 1 后模型应看到 system、被替换后的节点 2 和独立触发时间：{messages:?}"
         );
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(
             messages[1]["content"],
-            "<lattice-context channel=\"im\">\nrewritten prompt\n</lattice-context>"
+            format!(
+                "<lattice-context channel=\"im\" accepted_at=\"{}\">\nrewritten prompt\n</lattice-context>",
+                support::context_time(&watcher.view.entries[&2].raw["accepted_at"])
+            )
+        );
+        assert_eq!(
+            messages[2],
+            json!({"role":"user","content":format!("<lattice-runtime turn_started_at=\"{}\" />", support::context_time(&triggered["value"]["turn"]["accepted_at"]))})
         );
         evidence.record_captures(captures);
         server.shutdown(wait()).unwrap();

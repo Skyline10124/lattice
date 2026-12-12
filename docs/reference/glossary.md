@@ -46,7 +46,7 @@ _Avoid_: commit, message row, mutable slot
 _Avoid_: Git OID, branch name, TurnId
 
 **Channel**:
-输入或上下文操作的来源渠道标签（`lattice_context::Channel`，例如 `cli`、`tui`、`tui/comment`、`im/telegram:<chat_id>`），随 `Input`、`ContextOp` 与 `Step 0` 的 `turn_start.trigger_channel` 持久保存；发往模型时将存活的 `Input` 以 `<lattice-context channel="…">` 包裹，不在前端维护渠道白名单。
+输入或上下文操作的来源渠道标签（`lattice_context::Channel`，例如 `cli`、`tui`、`tui/comment`、`im/telegram:<chat_id>`），随 `Input`、`ContextOp` 与 `Step 0` 的 `turn_start.trigger_channel` 持久保存；发往模型时与[接受时间](../architecture/session/conversation.md#上下文时间)一起标在存活的 `Input` 上，不在前端维护渠道白名单。
 见[对话数据与模型投影](../architecture/session/conversation.md#回放与跨-provider-投影)与[ADR 0014](../adr/0014-model-context-domain.md)。
 _Avoid_: client enum, frontend tag, platform prefix
 

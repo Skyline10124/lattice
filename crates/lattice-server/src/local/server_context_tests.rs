@@ -318,11 +318,18 @@ async fn submit_multi_channel_inputs_writes_all_inputs_in_order() {
         .filter(|m| m["role"] == "user")
         .filter_map(|m| m["content"].as_str())
         .collect();
+    let at = turn
+        .accepted_at
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     assert_eq!(
         user_texts,
         vec![
-            "<lattice-context channel=\"cli\">\n来自 CLI 的指令\n</lattice-context>",
-            "<lattice-context channel=\"tui\">\n来自 TUI 的补充\n</lattice-context>",
+            format!(
+                "<lattice-context channel=\"cli\" accepted_at=\"{at}\">\n来自 CLI 的指令\n</lattice-context>"
+            ),
+            format!(
+                "<lattice-context channel=\"tui\" accepted_at=\"{at}\">\n来自 TUI 的补充\n</lattice-context>"
+            ),
         ],
         "多条输入必须按顺序以各自通道标签投影发送给模型"
     );

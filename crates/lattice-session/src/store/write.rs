@@ -1356,7 +1356,7 @@ fn resolve_path_in_tx(
     position: NodeId,
 ) -> Result<EffectiveContext> {
     let table = tx.open_table(codec::NODES).map_err(codec::table_error)?;
-    read::resolve_path_with_loader(session_id, position, None, &[], |node_id| {
+    read::resolve_path_with_loader(session_id, position, None, |node_id| {
         let key = format!("{session_id}/{}", node_id.0);
         table
             .get(codec::node_key(session_id, node_id).as_slice())?

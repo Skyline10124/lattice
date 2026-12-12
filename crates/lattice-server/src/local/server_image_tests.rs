@@ -497,7 +497,7 @@ async fn small_interleaved_images_are_sent_as_ordered_data_urls() {
     assert_eq!(
         user_msg["content"],
         serde_json::json!([
-            { "type": "text", "text": "<lattice-context channel=\"cli\">\n第一段文字" },
+            { "type": "text", "text": format!("<lattice-context channel=\"cli\" accepted_at=\"{}\">\n第一段文字", detail.accepted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)) },
             {
                 "type": "image_url",
                 "image_url": {

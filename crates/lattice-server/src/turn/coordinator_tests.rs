@@ -461,6 +461,7 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
         &coordinator,
         tid(1),
         LiveExecution {
+            trigger_started_at: None,
             model: crate::turn::saga::ModelExecution::Injected {
                 driver: Arc::new(ModelStepDriver::new(
                     llm.clone(),
@@ -767,6 +768,7 @@ async fn stop_at_execution_boundary(boundary: StopBoundary, cancelled: bool) {
     let observer = Arc::new(ObserverSink::default());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let live = LiveExecution {
+        trigger_started_at: None,
         model: crate::turn::saga::ModelExecution::Injected {
             driver: Arc::new(ModelStepDriver::new(
                 llm.clone(),

@@ -20,6 +20,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 从公开回执或历史中的 UTC 时间取得精确到秒的投影期望值。
+pub(crate) fn context_time(at: &Value) -> String {
+    let raw = at.as_str().expect("公开记录应带 UTC 时间");
+    assert!(raw.ends_with('Z'));
+    format!("{}Z", &raw[..19])
+}
+
+/// 不读取会话详情的场景仍须核对完整标签与 UTC 秒格式，再比较正文。
+pub(crate) fn context_body<'a>(text: &'a str, channel: &str) -> &'a str {
+    let (at, body) = text
+        .strip_prefix(&format!(
+            "<lattice-context channel=\"{channel}\" accepted_at=\""
+        ))
+        .and_then(|rest| rest.split_once("\">\n"))
+        .expect("用户输入必须以渠道和接受时间开头");
+    assert_eq!(at.len(), 20);
+    assert!(
+        at.ends_with('Z') && at.parse::<toml::value::Datetime>().is_ok(),
+        "无效的 UTC 时间：{at}"
+    );
+    body.strip_suffix("\n</lattice-context>")
+        .expect("用户输入必须有闭合标签")
+}
+
 pub(crate) fn write_meta_only_store(path: &Path, format_version: u32) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

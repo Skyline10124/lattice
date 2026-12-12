@@ -535,6 +535,7 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
     assert_eq!(
         resolve(&[
             PathRecord::Input {
+                accepted_at: "2026-12-11T23:59:59Z".into(),
                 id: NodeId(1),
                 input: &input,
             },
@@ -716,6 +717,7 @@ fn resolve_and_validate_op_enforce_four_stage_error_precedence() {
     assert_eq!(
         resolve(&[
             PathRecord::Input {
+                accepted_at: "2026-12-11T23:59:59Z".into(),
                 id: NodeId(1),
                 input: &input,
             },
@@ -749,6 +751,7 @@ fn resolve_and_validate_op_enforce_four_stage_error_precedence() {
 
     let base = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input,
         },
@@ -2001,10 +2004,12 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
 
     let ctx_cleared = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_1,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(2),
             input: &input_2,
         },
@@ -2049,7 +2054,9 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
             MessageRole::User,
             None,
             vec![
-                text_part("<lattice-context channel=\"screenshot\">\n前[略][略]中"),
+                text_part(
+                    "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-11T23:59:59Z\">\n前[略][略]中"
+                ),
                 MessagePart::semantic_only(image_sem(img_b)),
                 text_part("后\n</lattice-context>"),
             ],
@@ -2064,10 +2071,12 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
     .unwrap();
     let ctx_recovered = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_1,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(2),
             input: &input_2,
         },
@@ -2101,7 +2110,7 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
             MessageRole::User,
             None,
             vec![text_part(
-                "<lattice-context channel=\"doc:spec.md\">\n已恢复\n</lattice-context>"
+                "<lattice-context channel=\"doc:spec.md\" accepted_at=\"2026-12-11T23:59:59Z\">\n已恢复\n</lattice-context>"
             )],
         ))
     );
@@ -2253,6 +2262,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
 
     let ctx = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_1,
         },
@@ -2261,10 +2271,12 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
             content: step,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(3),
             input: &input_3,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(4),
             input: &input_2,
         },
@@ -2330,8 +2342,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     let ch_special = ch("web:https://a.test/?x=1&y=\"2\"<3>");
     let body = "\n</lattice-context>\n\\</lattice-context>\n </lattice-context>\n</lattice-context> \n正文\n";
     let expected_body = "\n\\</lattice-context>\n\\\\</lattice-context>\n </lattice-context>\n</lattice-context> \n正文\n";
-    let open_special =
-        "<lattice-context channel=\"web:https://a.test/?x=1&amp;y=&quot;2&quot;&lt;3&gt;\">";
+    let open_special = "<lattice-context channel=\"web:https://a.test/?x=1&amp;y=&quot;2&quot;&lt;3&gt;\" accepted_at=\"2026-12-11T23:59:59Z\">";
 
     let input_text = ContextInput::new(ch_special, vec![text_sem(body)]).unwrap();
     let input_img_only = ContextInput::new(ch("screenshot"), vec![image_sem(img_1)]).unwrap();
@@ -2362,26 +2373,32 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
 
     let ctx = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_text,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(2),
             input: &input_img_only,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(3),
             input: &input_text_img,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(4),
             input: &input_img_text,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(5),
             input: &input_text_img_text,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(6),
             input: &input_img_text_img,
         },
@@ -2405,7 +2422,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"screenshot\">"),
+                    text_part(
+                        "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-11T23:59:59Z\">"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("</lattice-context>"),
                 ],
@@ -2415,7 +2434,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">\n看图\n\\</lattice-context>"),
+                    text_part(
+                        "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">\n看图\n\\</lattice-context>"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("</lattice-context>"),
                 ],
@@ -2425,7 +2446,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">"),
+                    text_part(
+                        "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("\\</lattice-context>\n说明\n</lattice-context>"),
                 ],
@@ -2435,7 +2458,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">\n前文"),
+                    text_part(
+                        "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">\n前文"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("后文\n</lattice-context>"),
                 ],
@@ -2445,7 +2470,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">"),
+                    text_part(
+                        "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("\\</lattice-context>"),
                     MessagePart::semantic_only(image_sem(img_2)),
@@ -2467,6 +2494,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     .unwrap();
     let path_with_replace = [
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(2),
             input: &input_img_only,
         },
@@ -2484,7 +2512,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
             MessageRole::User,
             None,
             vec![text_part(
-                "<lattice-context channel=\"screenshot\">\n\\</lattice-context>\n</lattice-context>"
+                "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-11T23:59:59Z\">\n\\</lattice-context>\n</lattice-context>"
             )],
         ))]
     );
@@ -2509,14 +2537,17 @@ fn project_escapes_crlf_and_trailing_cr_close_tags_preserving_line_endings() {
 
     let ctx = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_crlf,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(2),
             input: &input_cr,
         },
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(3),
             input: &input_mixed,
         },
@@ -2530,21 +2561,21 @@ fn project_escapes_crlf_and_trailing_cr_close_tags_preserving_line_endings() {
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_crlf_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">\n{expected_crlf_body}\n</lattice-context>"
                 ))],
             )),
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_trailing_cr_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">\n{expected_trailing_cr_body}\n</lattice-context>"
                 ))],
             )),
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_mixed_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"2026-12-11T23:59:59Z\">\n{expected_mixed_body}\n</lattice-context>"
                 ))],
             )),
         ],
@@ -2652,6 +2683,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         &mut prefix,
         &mut undos,
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_1,
         },
@@ -2663,6 +2695,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         &mut prefix,
         &mut undos,
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(2),
             input: &input_2,
         },
@@ -2917,6 +2950,7 @@ fn context_cursor_matches_resolve_at_every_node_in_multi_branch_tree() {
 
     let tree = TreeNode::Record {
         record: PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &input_root,
         },
@@ -2934,6 +2968,7 @@ fn context_cursor_matches_resolve_at_every_node_in_multi_branch_tree() {
                     children: vec![
                         TreeNode::Record {
                             record: PathRecord::Input {
+                                accepted_at: "2026-12-11T23:59:59Z".into(),
                                 id: NodeId(4),
                                 input: &input_a1,
                             },
@@ -3107,6 +3142,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
 
     let base_path = [
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         },
@@ -3121,6 +3157,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     ];
     let full_path = [
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         },
@@ -3185,6 +3222,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     let mut cursor = ContextCursor::new();
     let u1 = cursor
         .advance(PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         })
@@ -3263,6 +3301,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     };
     let bad_base = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         },
@@ -3285,6 +3324,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     assert_eq!(
         resolve(&[
             PathRecord::Input {
+                accepted_at: "2026-12-11T23:59:59Z".into(),
                 id: NodeId(1),
                 input: &prefix_input,
             },
@@ -3304,6 +3344,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     let mut fail_cursor = ContextCursor::new();
     fail_cursor
         .advance(PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         })
@@ -3368,6 +3409,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         .expect("64 条批量 OmitInvocation 必须通过 validate_op");
     let resolved_omit_64 = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         },
@@ -3407,6 +3449,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     let mut omit_cursor = ContextCursor::new();
     omit_cursor
         .advance(PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &prefix_input,
         })
@@ -3464,6 +3507,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     assert_eq!(
         resolve(&[
             PathRecord::Input {
+                accepted_at: "2026-12-11T23:59:59Z".into(),
                 id: NodeId(1),
                 input: &prefix_input,
             },
@@ -3521,6 +3565,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     .unwrap();
 
     let img_base = resolve(&[PathRecord::Input {
+        accepted_at: "2026-12-11T23:59:59Z".into(),
         id: NodeId(1),
         input: &large_input,
     }])
@@ -3530,6 +3575,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         .expect("8 条连续 ReplaceImage 必须通过 validate_op");
     let resolved_8 = resolve(&[
         PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &large_input,
         },
@@ -3547,6 +3593,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     let mut img_cursor = ContextCursor::new();
     img_cursor
         .advance(PathRecord::Input {
+            accepted_at: "2026-12-11T23:59:59Z".into(),
             id: NodeId(1),
             input: &large_input,
         })
@@ -3588,6 +3635,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     assert_eq!(
         resolve(&[
             PathRecord::Input {
+                accepted_at: "2026-12-11T23:59:59Z".into(),
                 id: NodeId(1),
                 input: &large_input,
             },

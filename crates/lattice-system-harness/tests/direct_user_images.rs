@@ -40,12 +40,12 @@ fn accepted(command: CommandOutcome) -> Result<SendExecution, AssertError> {
     Ok(execution)
 }
 
-/// 经 `watch` 视图读取本轮用户输入条目的片段（含结构化图片引用）。
+/// 经 `watch` 视图读取本轮用户输入的接受时间和片段（含结构化图片引用）。
 fn user_message_parts(
     world: &ScenarioWorld,
     spec: &ScenarioSpec,
     sid: &str,
-) -> Result<Vec<Value>, AssertError> {
+) -> Result<(String, Vec<Value>), AssertError> {
     let mut watcher = support::Watcher::open(world, spec.step_timeout(), sid);
     let view = watcher.initial();
     let entry = view
@@ -58,6 +58,7 @@ fn user_message_parts(
     entry.raw["input"]["message"]["parts"]
         .as_array()
         .cloned()
+        .map(|parts| (support::context_time(&entry.raw["accepted_at"]), parts))
         .ok_or_else(|| AssertError::StdoutMissing {
             expected: "用户输入条目的片段列表必须为数组".into(),
         })
@@ -78,8 +79,8 @@ fn assert_image_part(part: &Value, media_type: &str, byte_length: u64) -> Result
 }
 
 /// 五种协议里，本轮“文本 + PNG + JPEG”用户输入经模型上下文投影后的内容块（见 `docs/architecture/llm/protocols.md`）。
-fn expected_user_blocks(protocol: ProviderProtocol, text: &str) -> [Value; 4] {
-    let open = format!("<lattice-context channel=\"cli\">\n{text}");
+fn expected_user_blocks(protocol: ProviderProtocol, text: &str, at: &str) -> [Value; 4] {
+    let open = format!("<lattice-context channel=\"cli\" accepted_at=\"{at}\">\n{text}");
     let close = "</lattice-context>";
     match protocol {
         ProviderProtocol::ChatCompletions => [
@@ -212,7 +213,7 @@ fn user_images_replay_after_daemon_restart() {
             )
             .unwrap();
             let sid = first.accepted_session_id().unwrap().to_owned();
-            let parts = user_message_parts(&world, &spec, &sid).unwrap();
+            let (at, parts) = user_message_parts(&world, &spec, &sid).unwrap();
             require(
                 parts.len() == 3 && parts[0]["semantic"]["text"]["text"] == "请比较这两张图",
                 format!("首轮用户消息应为文本加两张图片：{parts:?}"),
@@ -244,7 +245,7 @@ fn user_images_replay_after_daemon_restart() {
                 format!("{label} 第一次请求应只含首轮用户消息"),
             )
             .unwrap();
-            let expected = expected_user_blocks(protocol, "请比较这两张图");
+            let expected = expected_user_blocks(protocol, "请比较这两张图", &at);
             require(
                 *content_blocks(protocol, &first_request[0]) == json!(expected),
                 format!(

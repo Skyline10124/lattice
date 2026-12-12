@@ -481,7 +481,7 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
         )
         .unwrap();
         let with_pending = read
-            .effective_context_with_pending(sid(1), NodeId(6), &[pending])
+            .effective_context_with_pending(sid(1), NodeId(6), now(), &[pending])
             .unwrap();
         assert_eq!(with_pending.project().len(), 5);
     }

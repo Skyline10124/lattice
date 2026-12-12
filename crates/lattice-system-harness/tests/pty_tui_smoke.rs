@@ -1486,11 +1486,12 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
             .find(|msg| {
                 msg["role"] == "user"
                     && msg["content"].as_str().is_some_and(|text| {
-                        text.contains("<lattice-context channel=\"tui/comment\">")
+                        text.starts_with("<lattice-context channel=\"tui/comment\" accepted_at=\"")
                     })
             })
             .expect("第二轮请求体必须包含 tui/comment 渠道消息");
-        let comment_text = comment_msg["content"].as_str().unwrap();
+        let comment_text =
+            support::context_body(comment_msg["content"].as_str().unwrap(), "tui/comment");
         assert!(
             comment_text.contains("<lattice-comment>\n<quote>\nassistant reply target\n</quote>\nplease explain target\n</lattice-comment>")
                 && !comment_text.contains("turn=")
@@ -1501,8 +1502,8 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
             .last()
             .expect("第二轮请求体末尾应为 tui 普通用户输入");
         assert_eq!(
-            tui_msg["content"],
-            "<lattice-context channel=\"tui\">\nfollow up question\n</lattice-context>",
+            support::context_body(tui_msg["content"].as_str().unwrap(), "tui"),
+            "follow up question",
             "双通道提交时 tui 普通输入应排在 tui/comment 之后"
         );
 

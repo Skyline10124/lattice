@@ -5,7 +5,9 @@
 
 use lattice_agent::ModelStepRequest;
 use lattice_context::ContextInput;
-use lattice_conversation::{ConversationItem, SessionId, TurnId};
+use lattice_conversation::{
+    ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage, SessionId, TurnId,
+};
 use lattice_llm::ChatRequest;
 use lattice_session::store::*;
 
@@ -15,6 +17,7 @@ pub(super) fn step_history(
     session_id: SessionId,
     turn_id: TurnId,
     step_ordinal: u32,
+    trigger_started_at: Option<Timestamp>,
 ) -> lattice_session::store::Result<Vec<ConversationItem>> {
     let current = read.session(session_id)?.current;
     let step_parent = match read.node(NodeRef {
@@ -35,7 +38,32 @@ pub(super) fn step_history(
             });
         }
     };
-    Ok(read.effective_context(session_id, step_parent)?.project())
+    let mut items = read.effective_context(session_id, step_parent)?.project();
+    if let Some(at) = trigger_started_at {
+        // 本轮已完成的每一步都含工具调用，且执行期间不能编辑。时间标记始终留在这些步骤前。
+        let index = items
+            .len()
+            .checked_sub(step_ordinal as usize)
+            .ok_or_else(|| StoreError::Corruption {
+                table: "nodes".into(),
+                key: format!("{session_id}/{}", current.0),
+                detail: "有效上下文缺少本轮已完成的工具步骤".into(),
+            })?;
+        items.insert(index, trigger_time(at));
+    }
+    Ok(items)
+}
+
+/// 独立触发没有新输入，单独投影本轮时间，不写入会话树或静态系统提示。
+fn trigger_time(at: Timestamp) -> ConversationItem {
+    let time = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    ConversationItem::Message(NativeMessage::new(
+        MessageRole::User,
+        None,
+        vec![MessagePart::semantic_only(MessageSemantic::Text {
+            text: format!("<lattice-runtime turn_started_at=\"{time}\" />"),
+        })],
+    ))
 }
 
 fn tool_definitions(config: &FrozenTurnConfig) -> Vec<lattice_llm::ToolDefinition> {
@@ -77,17 +105,21 @@ pub(super) fn first_step_chat_request(
     read: &SessionRead,
     session: SessionId,
     config: &FrozenTurnConfig,
+    accepted_at: Timestamp,
     pending: &[ContextInput],
 ) -> lattice_session::store::Result<ChatRequest> {
     let position = read.session(session)?.current;
-    let items = read
-        .effective_context_with_pending(session, position, pending)?
+    let mut items = read
+        .effective_context_with_pending(session, position, accepted_at, pending)?
         .project();
     if items.is_empty() {
         return Err(StoreError::InvalidInput {
             field: "context",
             detail: "当前路径有效模型上下文为空，无法触发新轮次".into(),
         });
+    }
+    if pending.is_empty() {
+        items.push(trigger_time(accepted_at));
     }
     Ok(step_request(session, config, items).chat_request())
 }
@@ -267,8 +299,10 @@ mod tests {
         let settings_version = settings.version().expect("计算设置版本");
 
         let lock = store.try_lock_session(session).expect("获取会话执行锁");
+        let first_at: Timestamp = "2026-12-11T23:59:59.123Z".parse().unwrap();
+        let second_at: Timestamp = "2026-12-12T09:15:00.987Z".parse().unwrap();
         store
-            .create_session(&lock, project_path.clone(), settings, chrono::Utc::now())
+            .create_session(&lock, project_path.clone(), settings, first_at)
             .expect("创建测试会话");
 
         // 先完成一轮历史对话，验证预览与首步实际请求在非空历史链上同样一致。
@@ -289,7 +323,7 @@ mod tests {
                         TurnInput::text("先看上一轮文本".into()).expect("构造首轮文本输入"),
                     )],
                     config: config.clone(),
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at: first_at,
                     settings_version,
                     expected_position: None,
                 },
@@ -305,7 +339,7 @@ mod tests {
             provider_id: provider.clone(),
         };
         store
-            .start_request(&lock, first_key, origin.clone(), chrono::Utc::now())
+            .start_request(&lock, first_key, origin.clone(), first_at)
             .expect("记录首轮模型尝试开始");
         store
             .close_step(
@@ -330,7 +364,7 @@ mod tests {
                         )],
                     ),
                 })),
-                chrono::Utc::now(),
+                first_at,
             )
             .expect("关闭首轮步骤");
 
@@ -355,7 +389,18 @@ mod tests {
 
         let preview = {
             let read = store.begin_read().expect("打开接受前读事务");
-            first_step_chat_request(&read, session, &config, &[pending_context_input])
+            let trigger = first_step_chat_request(&read, session, &config, second_at, &[]).unwrap();
+            assert!(
+                matches!(
+                    trigger.messages.last(),
+                    Some(ConversationItem::Message(message))
+                        if matches!(&message.parts[0].semantic,
+                            lattice_conversation::MessageSemantic::Text { text }
+                            if text == "<lattice-runtime turn_started_at=\"2026-12-12T09:15:00Z\" />")
+                ),
+                "独立触发需要本轮时间，不能复用历史输入的接受时间"
+            );
+            first_step_chat_request(&read, session, &config, second_at, &[pending_context_input])
                 .expect("构造接受前首步预览请求")
         };
 
@@ -372,7 +417,7 @@ mod tests {
                     trigger_channel: channel.clone(),
                     inputs: vec![(channel, second_input)],
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at: second_at,
                     settings_version,
                     expected_position: None,
                 },
@@ -384,7 +429,7 @@ mod tests {
             let persisted_config = read
                 .turn_config(session, second_turn)
                 .expect("读取已持久化的冻结配置");
-            let items = step_history(&read, session, second_turn, 0)
+            let items = step_history(&read, session, second_turn, 0, None)
                 .expect("读取接受后的有效模型上下文历史");
             step_request(session, &persisted_config, items).chat_request()
         };
@@ -393,8 +438,7 @@ mod tests {
             preview, persisted,
             "接受前由 first_step_chat_request 生成的预览必须与接受后首步实际请求完全相等"
         );
-        // 核验首轮文本与第二轮图文交错输入均已通过通道边界投影为 `<lattice-context channel="cli">`。
-        let first_user_text = match &persisted.messages[1] {
+        let first_text = |index: usize| match &persisted.messages[index] {
             ConversationItem::Message(msg) => match &msg.parts[0].semantic {
                 lattice_conversation::MessageSemantic::Text { text } => text.as_str(),
                 other => panic!("预期首轮用户消息首段为文本，实际为 {other:?}"),
@@ -402,9 +446,14 @@ mod tests {
             other => panic!("预期首轮历史项为用户消息，实际为 {other:?}"),
         };
         assert_eq!(
-            first_user_text,
-            "<lattice-context channel=\"cli\">\n先看上一轮文本\n</lattice-context>",
-            "投影后的用户消息必须携带显式 cli 通道标记"
+            first_text(1),
+            "<lattice-context channel=\"cli\" accepted_at=\"2026-12-11T23:59:59Z\">\n先看上一轮文本\n</lattice-context>",
+            "回放必须保留历史输入的接受时间"
+        );
+        assert_eq!(
+            first_text(3),
+            "<lattice-context channel=\"cli\" accepted_at=\"2026-12-12T09:15:00Z\">\n第一段文字",
+            "待提交图文输入的时间必须与实际落库时间一致"
         );
     }
 }
