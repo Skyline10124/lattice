@@ -7,13 +7,13 @@ status: active
 > 类型：架构合同
 > 上位依据：[项目宪章](../governance/charter.md)、[工程规范](../development/engineering.md)
 
-本合同是 LATTICE 文本脱敏与单行诊断规整规则的唯一出处，规定后台配置诊断（`lattice-server`）、模型接入与 SIWC 错误（`lattice-llm`）以及 IM 网关诊断（`lattice-im`）共用的脱敏引擎 [`lattice-redact`](../../crates/lattice-redact/src/lib.rs) 的执行顺序、策略档位与防误杀边界。
+本合同是 LATTICE 文本脱敏与单行诊断规整规则的唯一出处，规定后台配置诊断（`lattice-server`）、模型接入与 SIWC、Vertex AI OAuth 的登录与刷新错误（`lattice-llm`）以及 IM 网关诊断（`lattice-im`）共用的脱敏引擎 [`lattice-redact`](../../crates/lattice-redact/src/lib.rs) 的执行顺序、策略档位与防误杀边界。
 
 ## 概念
 
 | 概念 | 含义 | 状态持有者 | 生命周期 |
 | --- | --- | --- | --- |
-| 已知凭据替换 | 基于调用方提供的已知秘密列表执行单遍重叠区间并集替换，将全部重叠命中范围合并替换为固定占位符 `[REDACTED]` | 调用方凭据存储（`auth.json`、`im/auth.json`、SIWC 临时会话材料） | 按单次脱敏或实例生命周期编译为不可逆读的 `Redactor` |
+| 已知凭据替换 | 基于调用方提供的已知秘密列表执行单遍重叠区间并集替换，将全部重叠命中范围合并替换为固定占位符 `[REDACTED]` | 调用方凭据存储（`auth.json`、`im/auth.json`、SIWC 与 Vertex AI OAuth 的临时会话材料） | 按单次脱敏或实例生命周期编译为不可逆读的 `Redactor` |
 | 形状规则兜底 | 按固定顺序执行的 7 条确定性正则规则，在已知列表之外遮蔽凭据位置、前缀密钥、JWT、Telegram Bot 路径与不透明长串 | 无状态（规则编译在 `lattice-redact` 中） | 进程内只读共享 |
 | 诊断规整 | 将控制字符与连续空白折叠为单个空格，并按 Unicode 字符边界截断至调用方声明上限（超长附 `…`） | 无状态（规则在 `lattice-redact`） | 按条即时计算 |
 
@@ -23,7 +23,7 @@ status: active
 | --- | --- | --- | --- |
 | [`lattice-redact`](../../crates/lattice-redact/src/lib.rs) | 无持久状态；`Redactor` 持有已编译的已知凭据匹配器与 `ShapePolicy` | 严格按[执行流水线](#执行流水线)的顺序执行脱敏与规整；`Debug` 仅打印已知凭据条数与形状策略 | `REDACTED`、`KnownSecretPolicy`、`ShapePolicy`、`Redactor`（`new`、`redact`、`redact_single_line`、`redact_diagnostic`）、`collapse_single_line`、`truncate_chars`、`bound_single_line` |
 | [`lattice-server`](../../crates/lattice-server/src/config_rejection.rs) | `ConfigRejection`，配置诊断的单一构造入口 | 从凭据存储借用 `auth.json` 的已知凭据，以 `KnownSecretPolicy::MinChars(8)`、`ShapePolicy::Full` 与 `1024` 字符上限生成脱敏单行配置/元数据/模型候选诊断 | crate 内部 `ConfigRejection` |
-| [`lattice-llm`](../../crates/lattice-llm/src/auth/format.rs) | `auth.json` 凭据与 SIWC 临时会话材料 | 非 2xx HTTP 错误先解析原始 JSON 信封完成错误码与重试分类，再对展示字段以 `KnownSecretPolicy::AnyNonEmpty` + `ShapePolicy::Full` 脱敏（上限 `MAX_DIAGNOSTIC_CHARS = 256`）；流内错误、结束原因原值与 SIWC 错误采用同档策略；`provider` 与 `provider_request_id` 使用 `ShapePolicy::ExplicitOnly`；`bound_diagnostic` 只做单行折叠与截断，不脱敏 | crate 内部脱敏入口与公开 `bound_diagnostic`、`MAX_DIAGNOSTIC_CHARS` |
+| [`lattice-llm`](../../crates/lattice-llm/src/auth/format.rs) | `auth.json` 凭据，以及 SIWC 与 Vertex AI OAuth 的临时会话材料 | 非 2xx HTTP 错误先解析原始 JSON 信封完成错误码与重试分类，再对展示字段以 `KnownSecretPolicy::AnyNonEmpty` + `ShapePolicy::Full` 脱敏（上限 `MAX_DIAGNOSTIC_CHARS = 256`）；流内错误、结束原因原值与 SIWC、Vertex AI OAuth 的登录与刷新错误采用同档策略；`provider` 与 `provider_request_id` 使用 `ShapePolicy::ExplicitOnly`；`bound_diagnostic` 只做单行折叠与截断，不脱敏 | crate 内部脱敏入口与公开 `bound_diagnostic`、`MAX_DIAGNOSTIC_CHARS` |
 | [`lattice-im`](../../crates/lattice-im/src/redact.rs) | `ImRedactor`，以当前实例已知平台凭据构造 | `reqwest::Error` 先调用 `without_url()` 剥离含 `/bot<token>/...` 的请求路径，再以 `KnownSecretPolicy::AnyNonEmpty`、`ShapePolicy::Full` 与 `512` 字符上限生成单行诊断；后台的图片与请求体大小拒绝说明先脱敏为完整单行再识别，识别后只截断过长的可变部分，并附面向 IM 用户的操作引导 | 模块内 `ImRedactor` |
 
 ## 规则
