@@ -8951,7 +8951,7 @@ async fn initialize_rejects_v1_and_corrupt_ledger_without_mutation_and_recovers_
     match upgrade {
         lattice_ipc::StoreUpgradeResult::Upgraded { report } => {
             assert_eq!(report.from_version, 1);
-            assert_eq!(report.to_version, 2);
+            assert_eq!(report.to_version, 3);
             assert_eq!(report.backup_path, expected_backup);
         }
         other => panic!("预期 Upgraded，实际：{other:?}"),
@@ -9072,6 +9072,7 @@ async fn startup_syncs_private_chat_command_menu_without_blocking_polling_and_re
             "/cancel — 取消当前绑定会话正在执行的轮次",
             "/status — 查看当前绑定会话的状态与设置",
             "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/timezone — 查看或设置时区，例如 /timezone Asia/Shanghai",
             "/help — 显示命令说明",
         ],
         "setMyCommands 在途阻塞期间，/help 仍应立即返回统一命令说明"
@@ -9932,5 +9933,179 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
 
     let _ = gw_stop2.send(());
     bounded(gw_task2).await.unwrap().unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_user_timezone() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+    let io1 = Arc::new(FakeTelegramIo::default());
+    let (gw_stop1, gw_task1) = harness.spawn_gateway(Arc::clone(&io1));
+    let chat_key = chat_key_from_id(PRIVATE_CHAT_ID);
+
+    // 1. 初始查询未设置、非法参数保持原样，均不创建会话也不写 im/timezones 旁路文件。
+    io1.push_updates(vec![
+        private_text_update(9801, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone"),
+        private_text_update(9802, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone Mars/Olympus"),
+        private_text_update(
+            9803,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "/timezone Asia/Kathmandu",
+        ),
+        private_text_update(9804, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone"),
+        private_text_update(
+            9805,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "/timezone asia/shanghai",
+        ),
+    ]);
+    let msgs = io1.wait_message_count(5).await;
+    assert_eq!(
+        msgs.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        vec![
+            "未设置时区\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai",
+            "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai",
+            "已设置时区：Asia/Kathmandu",
+            "当前时区：Asia/Kathmandu\n若要清除时区，请发送 /timezone clear",
+            "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai",
+        ],
+    );
+    io1.wait_offset(Some(9806)).await;
+    assert!(
+        !harness.layout.lattice_root().join("im/timezones").exists(),
+        "私聊时区必须归并到 im/ledger，不得写出独立 im/timezones 文件"
+    );
+    assert!(
+        !harness.layout.lattice_root().join("lattice.redb").exists(),
+        "/timezone 命令在首条普通消息前绝不初始化会话库或创建空会话"
+    );
+
+    // 2. 首轮消息使用 Asia/Kathmandu (+05:45) 投影 user 时区；随后切换为 Asia/Shanghai (+08:00) 发第二轮，首轮历史时间保持不变。
+    io1.push_updates(vec![private_text_update(
+        9806,
+        PRIVATE_CHAT_ID,
+        ALLOWED_UID,
+        "加德满都首问",
+    )]);
+    let (mut s1, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
+    let first_user_content = req1["messages"].as_array().unwrap()[1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        first_user_content.contains("+05:45\" timezone=\"Asia/Kathmandu\" timezone_source=\"user\">\n加德满都首问\n</lattice-context>"),
+        "首轮请求必须携带 +05:45 与 Asia/Kathmandu user 时区：{first_user_content}"
+    );
+    write_sse_complete(&mut s1, None, "首轮回复", None).await;
+    let _ = io1.wait_message_count(6).await;
+
+    io1.push_updates(vec![
+        private_text_update(
+            9807,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "/timezone Asia/Shanghai",
+        ),
+        private_text_update(9808, PRIVATE_CHAT_ID, ALLOWED_UID, "上海第二问"),
+    ]);
+    let (mut s2, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req2: serde_json::Value = serde_json::from_str(&read_http_request(&mut s2).await).unwrap();
+    let msgs2 = req2["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs2[1]["content"].as_str().unwrap(),
+        first_user_content,
+        "修改私聊时区后不得追溯改写历史轮次的投影时间与时区"
+    );
+    let second_user_content = msgs2[3]["content"].as_str().unwrap();
+    assert!(
+        second_user_content.contains("+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n上海第二问\n</lattice-context>"),
+        "第二轮请求必须按更新后的 Asia/Shanghai 投影：{second_user_content}"
+    );
+    write_sse_complete(&mut s2, None, "第二轮回复", None).await;
+    let all_msgs = io1.wait_message_count(8).await;
+    assert_eq!(all_msgs[6].1, "已设置时区：Asia/Shanghai");
+    assert_eq!(all_msgs[7].1, "<p>第二轮回复</p>");
+    io1.wait_offset(Some(9809)).await;
+
+    // 3. /new 清除会话绑定但保留 Asia/Shanghai 时区；重启网关后重投旧 9803 (Asia/Kathmandu) 必须被台账幂等跳过，不回退时区。
+    io1.push_updates(vec![private_text_update(
+        9809,
+        PRIVATE_CHAT_ID,
+        ALLOWED_UID,
+        "/new",
+    )]);
+    let _ = io1.wait_message_count(9).await;
+    io1.wait_offset(Some(9810)).await;
+    let _ = gw_stop1.send(());
+    bounded(gw_task1).await.unwrap().unwrap();
+
+    let io2 = Arc::new(FakeTelegramIo::default());
+    let (gw_stop2, gw_task2) = harness.spawn_gateway(Arc::clone(&io2));
+    io2.push_updates(vec![
+        private_text_update(
+            9803,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "/timezone Asia/Kathmandu",
+        ),
+        private_text_update(
+            9810,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "重置并重启后的新会话提问",
+        ),
+    ]);
+    let (mut s3, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req3: serde_json::Value = serde_json::from_str(&read_http_request(&mut s3).await).unwrap();
+    let msgs3 = req3["messages"].as_array().unwrap();
+    assert_eq!(msgs3.len(), 2, "/new 后的新会话不应包含旧历史");
+    assert!(
+        msgs3[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n重置并重启后的新会话提问\n</lattice-context>"),
+        "/new 与重投旧 /timezone 后仍须沿用 Asia/Shanghai：{msgs3:?}"
+    );
+    write_sse_complete(&mut s3, None, "新会话回复", None).await;
+    let io2_msgs = io2.wait_message_count(1).await;
+    assert_eq!(io2_msgs[0].1, "<p>新会话回复</p>");
+
+    // 4. /timezone clear 清除偏好后，后续消息不再携带 timezone_source="user"。
+    io2.push_updates(vec![
+        private_text_update(9811, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone clear"),
+        private_text_update(9812, PRIVATE_CHAT_ID, ALLOWED_UID, "清除时区后提问"),
+    ]);
+    let (mut s4, _) = bounded(harness.listener.accept()).await.unwrap();
+    let req4: serde_json::Value = serde_json::from_str(&read_http_request(&mut s4).await).unwrap();
+    let msg4 = req4["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let open4 = context_open_tag(
+        &serde_json::Value::String(msg4.to_owned()),
+        "im/telegram:7001",
+    );
+    assert!(
+        !open4.contains("timezone_source=\"user\""),
+        "/timezone clear 后不得再标记为 user 时区：{open4}"
+    );
+    write_sse_complete(&mut s4, None, "清除后回复", None).await;
+    let io2_msgs_after = io2.wait_message_count(3).await;
+    assert_eq!(io2_msgs_after[1].1, "已清除时区设置");
+    assert_eq!(io2_msgs_after[2].1, "<p>清除后回复</p>");
+    io2.wait_offset(Some(9813)).await;
+
+    let _ = gw_stop2.send(());
+    bounded(gw_task2).await.unwrap().unwrap();
+    let ledger = Ledger::open_and_prune(
+        harness.layout.clone(),
+        Utc::now(),
+        TELEGRAM_REDELIVERY_WINDOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ledger.chat_timezone(&chat_key).await, None);
     harness.shutdown().await;
 }

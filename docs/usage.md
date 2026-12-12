@@ -140,4 +140,4 @@ lattice im reload --upgrade-ledger
 lattice im auth remove telegram
 ```
 
-在 `allowed_senders` 中账号的私聊窗口里，可以发送文字、图片、贴纸与相册，以及 `/help`、`/new`、`/status`、`/usage`、`/cancel` 命令。网关的行为见 [IM 网关](architecture/im.md)。
+在 `allowed_senders` 中账号的私聊窗口里，可以发送文字、图片、贴纸与相册，以及 `/help`、`/new`、`/status`、`/usage`、`/timezone`、`/cancel` 命令。网关的行为见 [IM 网关](architecture/im.md)。

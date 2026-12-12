@@ -210,9 +210,9 @@ async fn corrupt_or_unsupported_version_ledger_errors_without_overwriting_file()
             "im/ledger：台账格式过旧，请执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`",
         ),
         (
-            "含新增顶层字段的高版本 v3 台账",
-            3u32,
-            r#"{"version":3,"bindings":{},"inbound":{},"future_field":{"nested":true}}"#.to_owned(),
+            "含新增顶层字段的高版本 v4 台账",
+            4u32,
+            r#"{"version":4,"bindings":{},"timezones":{},"inbound":{},"future_field":{"nested":true}}"#.to_owned(),
             "im/ledger：台账来自较新版本的 LATTICE，请安装最新版本的 LATTICE",
         ),
     ];
@@ -253,62 +253,74 @@ async fn corrupt_or_unsupported_version_ledger_errors_without_overwriting_file()
         ),
         (
             "顶层重复键",
-            r#"{"version":2,"version":2,"bindings":{},"inbound":{}}"#.to_owned(),
+            r#"{"version":3,"version":3,"bindings":{},"timezones":{},"inbound":{}}"#.to_owned(),
         ),
         (
             "未知顶层字段",
-            r#"{"version":2,"bindings":{},"inbound":{},"extra":1}"#.to_owned(),
+            r#"{"version":3,"bindings":{},"timezones":{},"inbound":{},"extra":1}"#.to_owned(),
+        ),
+        (
+            "缺少 timezones 字段",
+            r#"{"version":3,"bindings":{},"inbound":{}}"#.to_owned(),
         ),
         (
             "末尾多余尾随字节",
-            r#"{"version":2,"bindings":{},"inbound":{}} trailing"#.to_owned(),
+            r#"{"version":3,"bindings":{},"timezones":{},"inbound":{}} trailing"#.to_owned(),
         ),
         (
             "重复绑定键",
             format!(
-                r#"{{"version":2,"bindings":{{"tg:1":"{sid}","tg:1":"{sid}"}},"inbound":{{}}}}"#
+                r#"{{"version":3,"bindings":{{"tg:1":"{sid}","tg:1":"{sid}"}},"timezones":{{}},"inbound":{{}}}}"#
             ),
+        ),
+        (
+            "重复时区键",
+            r#"{"version":3,"bindings":{},"timezones":{"tg:1":"UTC","tg:1":"Asia/Shanghai"},"inbound":{}}"#.to_owned(),
+        ),
+        (
+            "非法 IANA 时区名",
+            r#"{"version":3,"bindings":{},"timezones":{"tg:1":"Mars/Olympus"},"inbound":{}}"#.to_owned(),
         ),
         (
             "registered 缺 turn",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"registered","chat":"tg:1","session":"{sid}"}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"registered","chat":"tg:1","session":"{sid}"}}}}}}"#
             ),
         ),
         (
             "accepted 含 delivered_at",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"accepted","chat":"tg:1","session":"{sid}","turn":"{tid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"accepted","chat":"tg:1","session":"{sid}","turn":"{tid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
             ),
         ),
         (
             "delivered 只有 session 无 turn",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"delivered","chat":"tg:1","session":"{sid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"delivered","chat":"tg:1","session":"{sid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
             ),
         ),
         (
             "merged 缺 session",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","turn":"{tid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","turn":"{tid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
             ),
         ),
         (
             "merged 缺 turn",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","session":"{sid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","session":"{sid}","delivered_at":"2026-11-14T00:00:00Z"}}}}}}"#
             ),
         ),
         (
             "merged 缺 delivered_at",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","session":"{sid}","turn":"{tid}"}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","session":"{sid}","turn":"{tid}"}}}}}}"#
             ),
         ),
         (
             "merged 含未知字段",
             format!(
-                r#"{{"version":2,"bindings":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","session":"{sid}","turn":"{tid}","delivered_at":"2026-11-14T00:00:00Z","extra":true}}}}}}"#
+                r#"{{"version":3,"bindings":{{}},"timezones":{{}},"inbound":{{"tg:1":{{"phase":"merged","chat":"tg:1","session":"{sid}","turn":"{tid}","delivered_at":"2026-11-14T00:00:00Z","extra":true}}}}}}"#
             ),
         ),
     ];
@@ -524,8 +536,8 @@ async fn register_turn_roundtrips_album_group_skips_merged_in_pending_and_enforc
 
     let raw_json = fs::read_to_string(layout.lattice_root().join("im/ledger")).unwrap();
     assert!(
-        raw_json.contains("\"version\": 2"),
-        "落盘版本号必须为 2: {raw_json}"
+        raw_json.contains("\"version\": 3"),
+        "落盘版本号必须为 3: {raw_json}"
     );
     assert!(
         raw_json.contains("\"phase\": \"merged\""),
@@ -1353,7 +1365,7 @@ async fn migrations_registry_and_historical_fixtures_gate() {
         StoreFormatStatus::UpgradeAvailable {
             plan: lattice_ipc::StoreUpgradePlan {
                 from_version: 1,
-                to_version: 2,
+                to_version: 3,
                 backup_path: expected_backup.clone(),
                 old_backups: vec![],
             }
@@ -1364,7 +1376,7 @@ async fn migrations_registry_and_historical_fixtures_gate() {
     match upgraded {
         StoreUpgradeResult::Upgraded { report } => {
             assert_eq!(report.from_version, 1);
-            assert_eq!(report.to_version, 2);
+            assert_eq!(report.to_version, 3);
             assert_eq!(report.backup_path, expected_backup);
             assert!(report.removed_old_backups.is_empty());
             assert!(report.cleanup_warnings.is_empty());
@@ -1402,6 +1414,7 @@ async fn migrations_registry_and_historical_fixtures_gate() {
             (ChatKey::from_platform_id("tg", "1001"), s1),
             (ChatKey::from_platform_id("tg", "1002"), s2),
         ]),
+        timezones: BTreeMap::new(),
         inbound: BTreeMap::from([
             (
                 InboundId::from_platform_id("tg", "10"),
@@ -1442,25 +1455,75 @@ async fn migrations_registry_and_historical_fixtures_gate() {
     // 重复执行升级：返回 AlreadyCurrent 且不改写副本
     assert_eq!(
         upgrade_ledger(&v1_layout).unwrap(),
-        StoreUpgradeResult::AlreadyCurrent { version: 2 }
+        StoreUpgradeResult::AlreadyCurrent { version: 3 }
     );
 
-    // v2 夹具：直接 Current / AlreadyCurrent，不写出任何副本
+    // v2 夹具：无损升级至 v3 并保留 Merged 条目与绑定，写 ledger.v2.bak
     let v2_bytes = fs::read(fixture_path(2)).expect("读取 v2 夹具应成功");
     let v2_dir = tempfile::tempdir().unwrap();
     let v2_layout = StateLayout::in_state_root(v2_dir.path());
     write_ledger_bytes(&v2_layout, &v2_bytes);
+    let expected_v2_bak = v2_layout.lattice_root().join("im/ledger.v2.bak");
     assert_eq!(
         query_ledger_format(&v2_layout).unwrap(),
-        StoreFormatStatus::Current { version: 2 }
+        StoreFormatStatus::UpgradeAvailable {
+            plan: lattice_ipc::StoreUpgradePlan {
+                from_version: 2,
+                to_version: 3,
+                backup_path: expected_v2_bak.clone(),
+                old_backups: vec![],
+            }
+        }
+    );
+    match upgrade_ledger(&v2_layout).unwrap() {
+        StoreUpgradeResult::Upgraded { report } => {
+            assert_eq!((report.from_version, report.to_version), (2, 3));
+            assert_eq!(report.backup_path, expected_v2_bak);
+        }
+        other => panic!("v2 夹具升级应返回 Upgraded，实际：{other:?}"),
+    }
+    assert_eq!(fs::read(&expected_v2_bak).unwrap(), v2_bytes);
+    let opened_v2 = Ledger::open_and_prune(
+        v2_layout.clone(),
+        Utc::now(),
+        chrono::Duration::days(365_000),
+    )
+    .await
+    .expect("升级后的 v2 夹具必须通过严格打开");
+    assert!(opened_v2.snapshot_data().timezones.is_empty());
+    assert_eq!(opened_v2.snapshot_data().inbound.len(), 3);
+
+    // v3 夹具：直接 Current / AlreadyCurrent，不写出任何副本，且完整解析 timezones
+    let v3_bytes = fs::read(fixture_path(3)).expect("读取 v3 夹具应成功");
+    let v3_dir = tempfile::tempdir().unwrap();
+    let v3_layout = StateLayout::in_state_root(v3_dir.path());
+    write_ledger_bytes(&v3_layout, &v3_bytes);
+    assert_eq!(
+        query_ledger_format(&v3_layout).unwrap(),
+        StoreFormatStatus::Current { version: 3 }
     );
     assert_eq!(
-        upgrade_ledger(&v2_layout).unwrap(),
-        StoreUpgradeResult::AlreadyCurrent { version: 2 }
+        upgrade_ledger(&v3_layout).unwrap(),
+        StoreUpgradeResult::AlreadyCurrent { version: 3 }
     );
     assert!(
-        !v2_layout.lattice_root().join("im/ledger.v2.bak").exists(),
+        !v3_layout.lattice_root().join("im/ledger.v3.bak").exists(),
         "已是当前版本时绝不写出副本"
+    );
+    let opened_v3 = Ledger::open_and_prune(
+        v3_layout.clone(),
+        Utc::now(),
+        chrono::Duration::days(365_000),
+    )
+    .await
+    .expect("v3 夹具必须通过严格打开");
+    assert_eq!(
+        opened_v3
+            .chat_timezone(&ChatKey::from_platform_id("tg", "3001"))
+            .await
+            .unwrap()
+            .as_str(),
+        "Asia/Shanghai"
     );
 }
 
@@ -1538,7 +1601,7 @@ fn upgrade_ledger_rejects_v1_with_merged_phase_and_oversized_output_without_touc
     match res {
         StoreUpgradeResult::BeforeCommitFailed {
             from_version: 1,
-            to_version: 2,
+            to_version: 3,
             failed_version: 2,
             stage: StoreUpgradeFailureStage::Transform,
             backup_path: Some(bak),
@@ -1553,6 +1616,29 @@ fn upgrade_ledger_rejects_v1_with_merged_phase_and_oversized_output_without_touc
     assert_eq!(
         fs::read_to_string(layout.lattice_root().join("im/ledger")).unwrap(),
         bad_v1
+    );
+
+    // v2 预置未知 timezones 字段 -> Transform(3) 阶段失败，原台账保持原样
+    let dir_v2 = tempfile::tempdir().unwrap();
+    let layout_v2 = StateLayout::in_state_root(dir_v2.path());
+    let bad_v2 = r#"{"version":2,"bindings":{},"timezones":{"tg:1":"UTC"},"inbound":{}}"#;
+    write_ledger_bytes(&layout_v2, bad_v2.as_bytes());
+    match upgrade_ledger(&layout_v2).unwrap() {
+        StoreUpgradeResult::BeforeCommitFailed {
+            from_version: 2,
+            to_version: 3,
+            failed_version: 3,
+            stage: StoreUpgradeFailureStage::Transform,
+            backup_path: Some(bak),
+            ..
+        } => {
+            assert_eq!(fs::read(&bak).unwrap(), bad_v2.as_bytes());
+        }
+        other => panic!("v2 含未知 timezones 应在 Transform(3) 阶段失败，实际：{other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(layout_v2.lattice_root().join("im/ledger")).unwrap(),
+        bad_v2
     );
 
     // 转换后序列化体积超出 max_bytes -> Validate 阶段失败，原台账保持原样
@@ -1623,7 +1709,7 @@ fn upgrade_ledger_covers_hard_cut_no_migration_path_old_backup_cleanup_and_sync_
         query_ledger_format_with_registry(&floor_layout, 2, &[], MAX_LEDGER_BYTES).unwrap(),
         StoreFormatStatus::NoMigrationPath { ref info }
             if info.found_version == 1
-                && info.supported_version == 2
+                && info.supported_version == 3
                 && info.reason == StoreNoMigrationReason::BelowRetentionFloor { min_version: 2 }
     ));
     assert!(matches!(
@@ -1645,7 +1731,7 @@ fn upgrade_ledger_covers_hard_cut_no_migration_path_old_backup_cleanup_and_sync_
         query_ledger_format(&newer_layout).unwrap(),
         StoreFormatStatus::NoMigrationPath { ref info }
             if info.found_version == 99
-                && info.supported_version == 2
+                && info.supported_version == 3
                 && info.reason == StoreNoMigrationReason::NewerThanSupported
     ));
     assert!(matches!(
@@ -1715,7 +1801,7 @@ fn upgrade_ledger_covers_hard_cut_no_migration_path_old_backup_cleanup_and_sync_
         verified,
         StoreUpgradeResult::CommitVerifiedUpgraded {
             from_version: 1,
-            to_version: 2,
+            to_version: 3,
             ..
         }
     ));
@@ -1740,7 +1826,7 @@ fn upgrade_ledger_covers_hard_cut_no_migration_path_old_backup_cleanup_and_sync_
         unknown,
         StoreUpgradeResult::CommitOutcomeUnknown {
             from_version: 1,
-            to_version: 2,
+            to_version: 3,
             ..
         }
     ));
