@@ -152,6 +152,7 @@ mod tests {
                     inputs: vec![(channel, input)],
                     config,
                     accepted_at: chrono::Utc::now(),
+                    timezone: lattice_session::InputTimeZone::utc_fallback(),
                     settings_version,
                     expected_position: None,
                 },

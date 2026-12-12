@@ -76,6 +76,11 @@ fn feed_input_and_trigger_turn_and_idempotency() {
                 ])
                 .unwrap(),
                 accepted_at: now(),
+                timezone: InputTimeZone::new(
+                    IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+                    TimeZoneSource::User,
+                )
+                .unwrap(),
                 expected_position: Some(NodeId(0)),
             },
         )
@@ -206,6 +211,7 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
                 ])
                 .unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -221,6 +227,7 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
                 channel: channel("tui/comment"),
                 input: TurnInput::text("待替换批注".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -480,10 +487,27 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
             }],
         )
         .unwrap();
+        let pending_tz = InputTimeZone::new(
+            IanaTimeZone::parse("America/New_York").unwrap(),
+            TimeZoneSource::Client,
+        )
+        .unwrap();
         let with_pending = read
-            .effective_context_with_pending(sid(1), NodeId(6), &[pending])
+            .effective_context_with_pending(sid(1), NodeId(6), now(), &pending_tz, &[pending])
             .unwrap();
-        assert_eq!(with_pending.project().len(), 5);
+        let projected_pending = with_pending.project();
+        assert_eq!(projected_pending.len(), 5);
+        match &projected_pending[4] {
+            ConversationItem::Message(msg) => {
+                assert_eq!(
+                    crate::test_helpers::text(msg),
+                    Some(
+                        "<lattice-context channel=\"cli\" accepted_at=\"2026-09-25T20:00:00-04:00\" timezone=\"America/New_York\" timezone_source=\"client\">\n追加提问\n</lattice-context>"
+                    ),
+                );
+            }
+            other => panic!("期望待提交输入投影为用户消息，实际为 {other:?}"),
+        }
     }
 
     // 验证 ReplaceImage { text: None } 与 OmitNode 使整条路径为空时拒绝 trigger_turn。
@@ -630,6 +654,11 @@ fn multi_input_accept_turn_batch_limits_and_idempotency() {
         ],
         config: config(),
         accepted_at: now(),
+        timezone: InputTimeZone::new(
+            IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+            TimeZoneSource::Client,
+        )
+        .unwrap(),
         settings_version: version,
         expected_position: Some(NodeId(0)),
     };
@@ -648,6 +677,12 @@ fn multi_input_accept_turn_batch_limits_and_idempotency() {
     diff_channel.inputs[0].0 = channel("cli");
     assert!(matches!(
         db.accept_turn(&lock, diff_channel),
+        Err(StoreError::Conflict { turn_id }) if turn_id == tid(1)
+    ));
+    let mut diff_tz = req.clone();
+    diff_tz.timezone = tz_fallback();
+    assert!(matches!(
+        db.accept_turn(&lock, diff_tz),
         Err(StoreError::Conflict { turn_id }) if turn_id == tid(1)
     ));
     let mut diff_len = req;
@@ -692,6 +727,7 @@ fn open_rejects_corrupted_context_op_on_rewound_branch_and_empty_trigger_step0()
                 channel: channel("tui"),
                 input: TurnInput::text("分支 A 输入".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -747,6 +783,7 @@ fn open_rejects_corrupted_context_op_on_rewound_branch_and_empty_trigger_step0()
                 channel: channel("tui"),
                 input: TurnInput::text("前置输入".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -823,6 +860,7 @@ fn accept_turn_rejects_empty_batch_before_idempotency_and_never_mutates_store() 
             channel: channel("cli"),
             input: TurnInput::text("先投喂再独立触发".into()).unwrap(),
             accepted_at: now(),
+            timezone: tz_fallback(),
             expected_position: None,
         },
     )
@@ -927,6 +965,7 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
                 channel: channel("cli"),
                 input: TurnInput::text("共享前缀首输入".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -993,6 +1032,7 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
                     let node = Node::Input {
                         parent,
                         accepted_at: now(),
+                        timezone: Some(tz_fallback()),
                         input: ContextInput::new(
                             channel("cli"),
                             vec![MessageSemantic::Text {
@@ -1123,6 +1163,7 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
                     channel: channel("tui"),
                     input: TurnInput::text("将被分叉移出的前置输入".into()).unwrap(),
                     accepted_at: now(),
+                    timezone: tz_fallback(),
                     expected_position: None,
                 },
             )
@@ -1225,6 +1266,7 @@ fn expected_position_guards_all_four_writes_and_inspect_context_reads_any_positi
                 channel: channel("cli"),
                 input: TurnInput::text("错位投喂".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: Some(NodeId(1)),
             },
         ),
@@ -1243,6 +1285,7 @@ fn expected_position_guards_all_four_writes_and_inspect_context_reads_any_positi
                 channel: channel("cli"),
                 input: TurnInput::text("首条投喂".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: Some(NodeId(0)),
             },
         )

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use lattice_context::{Channel, ContextInspection, ContextOp};
 use lattice_conversation::{Effort, ImageRef, ModelId, ModelRef, ProviderId, SessionId, TurnId};
 use lattice_session::{
-    AgentName,
+    AgentName, CallerTimeZone,
     store::{
         ConversationEntry, NodeId, Page, SessionLog, SessionRecord, SessionUsage, SettingsVersion,
         TurnDetail, TurnSummary, UsageSummary,
@@ -746,6 +746,8 @@ pub struct TurnRequest<I = Vec<u8>> {
     pub workspace: PathBuf,
     pub trigger_channel: Channel,
     pub inputs: Vec<TurnInputItem<I>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<CallerTimeZone>,
     pub expected_settings: Option<SettingsVersion>,
     pub expected_position: Option<NodeId>,
 }
@@ -767,9 +769,16 @@ impl<I> TurnRequest<I> {
             workspace,
             trigger_channel: channel.clone(),
             inputs: vec![TurnInputItem { channel, parts }],
+            timezone: None,
             expected_settings,
             expected_position,
         }
+    }
+
+    /// 为提交请求附带可选的调用方时区上下文。
+    pub fn with_timezone(mut self, timezone: Option<CallerTimeZone>) -> Self {
+        self.timezone = timezone;
+        self
     }
 }
 
@@ -791,6 +800,8 @@ pub struct FeedRequest<I = Vec<u8>> {
     pub workspace: PathBuf,
     pub channel: Channel,
     pub parts: Vec<UserInputPart<I>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<CallerTimeZone>,
     pub expected_position: Option<NodeId>,
 }
 
@@ -1260,6 +1271,11 @@ mod tests {
                         }],
                     },
                 ],
+                timezone: expected_position.map(|_| {
+                    CallerTimeZone::user(
+                        lattice_session::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+                    )
+                }),
                 expected_settings,
                 expected_position,
             };
@@ -1320,6 +1336,9 @@ mod tests {
                     image: b"\x89PNG\r\n\x1a\n".to_vec(),
                 },
             ],
+            timezone: Some(CallerTimeZone::client(
+                lattice_session::IanaTimeZone::parse("America/New_York").unwrap(),
+            )),
             expected_position: Some(NodeId(2)),
         };
         let feed_wire = serde_json::to_value(Request::Feed {

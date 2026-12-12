@@ -53,6 +53,7 @@ fn seed_session(store: &SessionStore, root: &std::path::Path, sid: SessionId, ti
                     TurnInput::text("原始输入".into()).expect("构造测试输入"),
                 )],
                 accepted_at: chrono::Utc::now(),
+                timezone: lattice_session::InputTimeZone::utc_fallback(),
                 config,
                 settings_version,
                 expected_position: None,

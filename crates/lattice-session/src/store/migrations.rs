@@ -47,6 +47,11 @@ pub(super) const REGISTRY: &[VersionStep] = &[
         to: 13,
         transition: VersionTransition::Migrate(migrate_v12_to_v13),
     },
+    VersionStep {
+        from: 13,
+        to: 14,
+        transition: VersionTransition::Migrate(migrate_v13_to_v14),
+    },
 ];
 
 fn migrate_v11_to_v12(
@@ -99,6 +104,25 @@ fn migrate_v12_to_v13(
     ctx: &upgrade::MigrationContext<'_>,
 ) -> std::result::Result<(), String> {
     snapshot.blob_meta = ctx.scan_blobs_meta()?;
+    Ok(())
+}
+
+/// `v13 -> v14`：核验既有 `nodes` 记录结构，旧版 `input` 节点不含历史时区快照，保持省略（读取时按无时区的 UTC `Z` 投影）。
+fn migrate_v13_to_v14(
+    snapshot: &mut JsonStoreSnapshot,
+    _ctx: &upgrade::MigrationContext<'_>,
+) -> std::result::Result<(), String> {
+    for node in snapshot.nodes.values_mut() {
+        let node = node.as_object_mut().ok_or("nodes 记录不是 JSON 对象")?;
+        match node.get("kind").and_then(serde_json::Value::as_str) {
+            Some("root" | "context_op" | "step") => continue,
+            Some("input") => {}
+            _ => return Err("nodes 记录的 kind 标签无效".into()),
+        }
+        if node.contains_key("timezone") {
+            return Err("v13 input 节点包含未知字段 timezone".into());
+        }
+    }
     Ok(())
 }
 

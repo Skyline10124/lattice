@@ -17,6 +17,7 @@ pub enum TurnPayload {
     Submit {
         trigger_channel: Channel,
         inputs: Vec<(Channel, TurnInput)>,
+        timezone: Option<lattice_session::CallerTimeZone>,
     },
     Trigger {
         trigger_channel: Channel,

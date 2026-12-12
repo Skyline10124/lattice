@@ -686,6 +686,13 @@ fn build_scenario(spec: TurnSpec) -> BuiltScenario {
     entries.push(ConversationEntry::Input {
         node: input_node_id,
         accepted_at: ts_accepted(),
+        timezone: Some(
+            crate::InputTimeZone::new(
+                crate::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+                crate::TimeZoneSource::Client,
+            )
+            .unwrap(),
+        ),
         input,
     });
 
@@ -1679,6 +1686,25 @@ pub(super) fn register(book: &mut CaseBook) {
         }
     );
 
+    enum_fragments!(
+        book,
+        "caller_timezone_source",
+        crate::CallerTimeZoneSource {
+            ("user", crate::CallerTimeZoneSource::User => crate::CallerTimeZoneSource::User),
+            ("client", crate::CallerTimeZoneSource::Client => crate::CallerTimeZoneSource::Client),
+        }
+    );
+    enum_fragments!(
+        book,
+        "timezone_source",
+        crate::TimeZoneSource {
+            ("user", crate::TimeZoneSource::User => crate::TimeZoneSource::User),
+            ("client", crate::TimeZoneSource::Client => crate::TimeZoneSource::Client),
+            ("host", crate::TimeZoneSource::Host => crate::TimeZoneSource::Host),
+            ("fallback", crate::TimeZoneSource::Fallback => crate::TimeZoneSource::Fallback),
+        }
+    );
+
     // ConversationEntry::Step 主片段取 Step 0（agent_name 为 Some("coder")、reply 为 Some、summary 为 None），
     // 并补充 step_continuation（Step 1：agent_name 为 None、summary 为 Some）与 step_reserved（reply 为 None）。
     enum_fragments!(
@@ -1689,6 +1715,21 @@ pub(super) fn register(book: &mut CaseBook) {
             ("context_op", ConversationEntry::ContextOp { .. } => context_op_entry.clone()),
             ("step", ConversationEntry::Step { .. } => success.entries[1].clone()),
         }
+    );
+    book.insert(
+        "fragment/conversation_entry/input_legacy_without_timezone",
+        &ConversationEntry::Input {
+            node: NodeId(1),
+            accepted_at: ts_accepted(),
+            timezone: None,
+            input: ContextInput::new(
+                channel_cli(),
+                vec![MessageSemantic::Text {
+                    text: "旧版无时区历史输入".to_owned(),
+                }],
+            )
+            .unwrap(),
+        },
     );
     book.insert(
         "fragment/conversation_entry/input_with_image",

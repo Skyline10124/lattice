@@ -301,6 +301,9 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
     fixture.request.payload = super::types::TurnPayload::Submit {
         trigger_channel: ch.clone(),
         inputs: vec![(ch, input)],
+        timezone: Some(lattice_session::CallerTimeZone::user(
+            lattice_session::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+        )),
     };
 
     let result = super::execute::run_turn(
@@ -354,7 +357,22 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         webp
     );
 
-    // 验证模型客户端收到的请求片段与通过 SessionImages 借出的原始字节一致。
+    let Node::Input {
+        accepted_at,
+        timezone: Some(saved_tz),
+        ..
+    } = read
+        .node(NodeRef {
+            session_id: result.turn.session_id,
+            node: input_node_id,
+        })
+        .expect("读取持久化的输入节点")
+    else {
+        panic!("首节点后必须为携带时区的 Node::Input");
+    };
+    let (expected_at, _) = lattice_session::project_input_time(accepted_at, Some(&saved_tz));
+
+    // 验证模型客户端收到的请求片段与通过 SessionImages 借出的原始字节及持久时间一致。
     let seen_parts = client
         .seen_user_parts
         .lock()
@@ -365,7 +383,9 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         seen_parts,
         vec![
             MessagePart::semantic_only(MessageSemantic::Text {
-                text: "<lattice-context channel=\"ipc\">\n图一之前".into()
+                text: format!(
+                    "<lattice-context channel=\"ipc\" accepted_at=\"{expected_at}\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n图一之前"
+                )
             }),
             MessagePart::semantic_only(MessageSemantic::Image { image: ref_png }),
             MessagePart::semantic_only(MessageSemantic::Text {

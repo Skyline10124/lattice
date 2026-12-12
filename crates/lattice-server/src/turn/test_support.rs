@@ -135,6 +135,7 @@ pub(super) fn setup_fixture(llm: Arc<dyn LlmClient>, enabled_tools: &[&str]) -> 
                 cli,
                 lattice_session::store::TurnInput::text("hello".into()).expect("构造测试输入"),
             )],
+            timezone: None,
         },
         session_id,
         expected_settings: None,

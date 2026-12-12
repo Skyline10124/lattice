@@ -94,7 +94,11 @@ impl Records {
         })
     }
 
-    pub(super) fn turn_inputs(&self, s: SessionId, t: TurnId) -> Result<Vec<ContextInput>> {
+    pub(super) fn turn_inputs(
+        &self,
+        s: SessionId,
+        t: TurnId,
+    ) -> Result<Vec<(Option<InputTimeZone>, ContextInput)>> {
         let start_ref = self
             .turn_index
             .get(&t)
@@ -114,14 +118,17 @@ impl Records {
         };
         let mut inputs = Vec::with_capacity(meta.input_nodes.len());
         for &input_node in &meta.input_nodes {
-            let Some(Node::Input { input, .. }) = self.nodes.get(&(s, input_node)) else {
+            let Some(Node::Input {
+                timezone, input, ..
+            }) = self.nodes.get(&(s, input_node))
+            else {
                 return Err(corrupt(
                     "nodes",
                     &format!("{s}/{}", input_node.0),
                     "missing turn input node",
                 ));
             };
-            inputs.push(input.clone());
+            inputs.push((timezone.clone(), input.clone()));
         }
         Ok(inputs)
     }
@@ -132,7 +139,7 @@ impl Records {
         t: TurnId,
     ) -> Result<Vec<MessagePart<BoundToolCall>>> {
         let mut parts = Vec::new();
-        for input in self.turn_inputs(s, t)? {
+        for (_, input) in self.turn_inputs(s, t)? {
             parts.extend(input.message().parts.iter().cloned());
         }
         Ok(parts)
@@ -382,6 +389,7 @@ impl SessionStore {
                 Node::Input {
                     parent,
                     accepted_at: req.accepted_at,
+                    timezone: Some(req.timezone),
                     input: context_input,
                 },
             );
@@ -639,8 +647,9 @@ impl SessionStore {
                 let existing_inputs = r.turn_inputs(s, input.turn_id)?;
                 let inputs_match = existing_inputs.len() == input.inputs.len()
                     && existing_inputs.iter().zip(&input.inputs).all(
-                        |(existing, (channel, req_input))| {
-                            existing.channel() == channel
+                        |((existing_tz, existing), (channel, req_input))| {
+                            existing_tz.as_ref() == Some(&input.timezone)
+                                && existing.channel() == channel
                                 && existing.message().parts == req_input.message().parts
                         },
                     );
@@ -697,6 +706,7 @@ impl SessionStore {
                     Node::Input {
                         parent,
                         accepted_at: input.accepted_at,
+                        timezone: Some(input.timezone.clone()),
                         input: context_input,
                     },
                 );
@@ -1356,7 +1366,7 @@ fn resolve_path_in_tx(
     position: NodeId,
 ) -> Result<EffectiveContext> {
     let table = tx.open_table(codec::NODES).map_err(codec::table_error)?;
-    read::resolve_path_with_loader(session_id, position, None, &[], |node_id| {
+    read::resolve_path_with_loader(session_id, position, None, |node_id| {
         let key = format!("{session_id}/{}", node_id.0);
         table
             .get(codec::node_key(session_id, node_id).as_slice())?

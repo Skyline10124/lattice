@@ -3,7 +3,11 @@
 
 use super::binding::{BindingIdentity, InvocationBinding};
 use super::hex_digest;
-pub use crate::model::{AgentName, ProjectPath, ProjectPathError, RetryPolicy, TurnTimeout};
+pub use crate::model::{
+    AgentName, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone, IanaTimeZoneError,
+    InputTimeZone, InputTimeZoneError, MAX_TIMEZONE_BYTES, ProjectPath, ProjectPathError,
+    RetryPolicy, TurnTimeout, project_input_time,
+};
 use lattice_conversation::{
     BoundToolCall, InvocationId, ModelAttemptKey, ModelId, ModelMessageAddress, NativeMessage,
     ProviderId, SessionId, TokenUsage, ToolCallAddress, ToolCallValidation, ToolResultOutcome,
@@ -21,7 +25,7 @@ pub use lattice_context::{
     Channel, ChannelError, ContextEdit, ContextError, ContextInput, ContextInspection, ContextOp,
     ContextText, EffectiveContext, EffectiveEntrySummary, EmptyContextOpError,
     InvalidUserMessageError, MAX_CHANNEL_BYTES, NodeStatus, NormalizedUserMessage, OperatedNode,
-    PathNodeKind, PathRecord, TextBoundError, ToolResultText,
+    PathNodeKind, PathRecord, ProjectedTimeZone, TextBoundError, TimeZoneSource, ToolResultText,
 };
 pub use lattice_conversation::MAX_TOOL_CONTENT_BYTES;
 pub type ConfigDigest = [u8; 32];
@@ -73,6 +77,8 @@ pub enum Node {
     Input {
         parent: NodeId,
         accepted_at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<InputTimeZone>,
         input: ContextInput,
     },
     ContextOp {
@@ -293,6 +299,7 @@ pub struct FeedInput {
     pub channel: Channel,
     pub input: super::TurnInput,
     pub accepted_at: Timestamp,
+    pub timezone: InputTimeZone,
     pub expected_position: Option<NodeId>,
 }
 
@@ -361,6 +368,7 @@ pub struct AcceptTurn {
     pub inputs: Vec<(Channel, super::TurnInput)>,
     pub config: FrozenTurnConfig,
     pub accepted_at: Timestamp,
+    pub timezone: InputTimeZone,
     pub settings_version: super::SettingsVersion,
     pub expected_position: Option<NodeId>,
 }
@@ -606,6 +614,8 @@ pub enum ConversationEntry {
     Input {
         node: NodeId,
         accepted_at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<InputTimeZone>,
         input: ContextInput,
     },
     ContextOp {

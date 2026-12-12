@@ -20,7 +20,7 @@ pub use drain_timeout::{DrainTimeout, parse_drain_timeout};
 pub use lattice_context::{
     Channel, ChannelError, ContextEdit, ContextError, ContextInput, ContextInspection, ContextOp,
     ContextText, EffectiveContext, EffectiveEntrySummary, NodeStatus, NormalizedUserMessage,
-    OperatedNode, PathNodeKind, ToolResultText,
+    OperatedNode, PathNodeKind, ProjectedTimeZone, TimeZoneSource, ToolResultText,
 };
 pub use lattice_conversation::{
     BoundToolCall, CostEstimate, CostSummary, Effort, FinishReason, FinishReasonKind,
@@ -32,8 +32,9 @@ pub use lattice_conversation::{
     UsageCompleteness,
 };
 pub use lattice_session::{
-    AgentName, AgentNameError, ProjectPath, RetryPolicy, RetryPolicyError, TurnTimeout,
-    TurnTimeoutError,
+    AgentName, AgentNameError, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone,
+    IanaTimeZoneError, InputTimeZone, InputTimeZoneError, MAX_TIMEZONE_BYTES, ProjectPath,
+    RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError, project_input_time,
     store::{
         AttemptDetail, AttemptEndDetail, AttemptProgressDetail, ConversationEntry, MaterialSummary,
         NodeId, NodeKind, NodeRef, Notice, NoticeLevel, Page, PublicTurnOutcome, RetryNotice,
