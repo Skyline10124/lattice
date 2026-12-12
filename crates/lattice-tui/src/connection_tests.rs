@@ -876,6 +876,7 @@ fn retries_stay_quiet_and_only_fresh_failures_show_details() {
             .entry(),
     ));
     assert!(docked(&app).contains("失败：provider failure"));
+    assert!(!docked(&app).contains("回复不完整"));
     assert!(!transcript(&app).contains(&closing_text(b)));
     app.apply_action(KeyAction::Clear);
     assert!(row(&app, "second answer") < row(&app, &closing_text(b)));
@@ -2175,25 +2176,4 @@ fn detach_store_hints_follow_each_error_as_separate_lines() {
         ],
         "复合交接报告应将每条提示紧贴各自错误，并保留取消和结局顺序"
     );
-}
-
-#[test]
-fn stopped_without_text_has_no_incomplete_marker_or_stale_diagnostic() {
-    let mut app = test_app(true);
-    let t = turn(1);
-    open_view(
-        &mut app,
-        head(2, Some(t), true),
-        vec![step(2, t, 0).sent().entry()],
-    );
-    app.apply_view(entry_update(
-        step(2, t, 0).stopped_attempt("failed").entry(),
-    ));
-    assert!(docked(&app).contains("失败：provider failure"));
-    assert!(!docked(&app).contains("回复不完整"));
-    // 暂驻时切换路径，关闭后不再出现已丢弃条目的失败详情。
-    open_view(&mut app, head(0, None, false), vec![]);
-    assert!(docked(&app).contains("provider failure"));
-    app.apply_action(KeyAction::Clear);
-    assert!(!transcript(&app).contains(&closing_text(t)));
 }

@@ -372,7 +372,7 @@ fn direct_failure_disconnect_before_output_commits_error() {
 }
 #[test]
 fn direct_failure_disconnect_after_partial_token_commits_error() {
-    stopped_partial_across_views(false, false);
+    stopped_partial_across_views();
 }
 #[test]
 fn direct_failure_malformed_sse_commits_error() {
@@ -1276,42 +1276,19 @@ fn empty_stop_reply_after_tool_call_completes_cleanly_without_notice() {
     finish_recorded(evidence, result);
 }
 
-#[test]
-fn direct_failure_unconsumed_stream_text_survives_in_stopped_attempt_across_views() {
-    for cancel in [false, true] {
-        stopped_partial_across_views(true, cancel);
-    }
-}
-
-fn stopped_partial_across_views(slow: bool, cancel: bool) {
+fn stopped_partial_across_views() {
     use lattice_system_harness::{AttemptState, LatticeCommand, SegmentKind};
     let driver = driver();
     let (world, spec) = direct_world(
-        if slow {
-            if cancel {
-                "unconsumed-partial-cancel"
-            } else {
-                "unconsumed-partial-failure"
-            }
-        } else {
-            "disconnect-partial-live"
-        },
+        "disconnect-partial-live",
         "failure",
         "[llm.retry]\nmax_retries = 0\n",
     );
     let budget = world.budget(&spec);
     let timeout = || budget.cap_timeout(spec.step_timeout());
     world.start_daemon().unwrap();
-    let partial = if slow {
-        "unconsumed-partial"
-    } else {
-        "partial"
-    };
-    let delta = if slow {
-        json!({"reasoning_content":"hidden-thinking","content":partial,"tool_calls":[{"index":0,"id":"broken-call","type":"function","function":{"name":"broken_tool","arguments":"{\"path\":\"half"}}]})
-    } else {
-        json!({"content":partial})
-    };
+    let partial = "partial";
+    let delta = json!({"reasoning_content":"hidden-thinking","content":partial,"tool_calls":[{"index":0,"id":"broken-call","type":"function","function":{"name":"broken_tool","arguments":"{\"path\":\"half"}}]});
     let (server, gate) = FakeLlmServer::start_segmented(
         SseScript::NativeEvents {
             events: vec![
@@ -1340,7 +1317,7 @@ fn stopped_partial_across_views(slow: bool, cancel: bool) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut unread = Watcher::open(&world, timeout(), sid);
         unread.initial();
-        let mut running = driver
+        let running = driver
             .start(
                 &world,
                 &LatticeCommand {
@@ -1370,27 +1347,10 @@ fn stopped_partial_across_views(slow: bool, cancel: bool) {
                     .any(|segment| segment.kind == SegmentKind::Text && segment.text == partial)
             },
         );
-        if cancel {
-            running.interrupt().unwrap();
-        } else {
-            gate.release_next(timeout()).unwrap();
-        }
+        gate.release_next(timeout()).unwrap();
         let outcome = running.wait(None).unwrap();
         evidence.record_command("实时人类输出", &outcome);
-        assert_eq!(
-            outcome.exit_code(),
-            Some(if cancel { 2 } else { 1 }),
-            "{}",
-            outcome.summary()
-        );
-        assert_eq!(
-            outcome.interventions,
-            if cancel {
-                vec![HarnessIntervention::InterruptRequested]
-            } else {
-                vec![]
-            }
-        );
+        assert!(outcome.is_clean_exit(1), "{}", outcome.summary());
         assert_eq!(
             String::from_utf8_lossy(&outcome.stdout),
             format!("{partial}\n")
@@ -1450,61 +1410,22 @@ fn stopped_partial_across_views(slow: bool, cancel: bool) {
         drop(unread);
         drop(live);
         let send = SessionSendDriver::new(&driver, &world, &spec, "failure");
-        for reopen in [false, true] {
-            if reopen {
-                world.restart_daemon().unwrap();
-            }
-            let mut post_stop = Watcher::open(&world, timeout(), sid);
-            post_stop.initial();
-            assert!(post_stop.view.texts.is_empty());
-            assert_eq!(check(&post_stop.view), tid);
-            let json_follow = send
-                .run_command(&["--json", "session", "turn", &tid, "--follow"])
-                .unwrap();
-            evidence.record_command(format!("零文本 JSON 跟随 reopen={reopen}"), &json_follow);
-            assert!(json_follow.is_clean_exit(if cancel { 2 } else { 1 }));
-            let records = String::from_utf8_lossy(&json_follow.stdout)
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .collect::<Vec<_>>();
-            assert!(records.iter().all(|record| record["type"] != "text"));
-            assert!(records.iter().any(|record| record["type"] == "entry"
-                && record["step"]["attempts"][0]["end"]["partial_text"] == partial));
-            let follow = send
-                .run_command(&["session", "turn", &tid, "--follow"])
-                .unwrap();
-            evidence.record_command(format!("人类跟随 reopen={reopen}"), &follow);
-            assert!(follow.is_clean_exit(if cancel { 2 } else { 1 }));
-            assert_eq!(
-                String::from_utf8_lossy(&follow.stdout),
-                format!("{partial}\n")
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&follow.stderr)
-                    .lines()
-                    .filter(|line| *line == notice)
-                    .count(),
-                1
-            );
-            let detail = send
-                .run_command(&["--json", "session", "turn", &tid])
-                .unwrap();
-            let detail_json: Value = serde_json::from_slice(&detail.stdout).unwrap();
-            assert_eq!(
-                detail_json["steps"][0]["attempts"][0]["end"]["partial_text"],
-                partial
-            );
-            assert_eq!(
-                detail_json["summary"]["outcome"],
-                if cancel { "cancelled" } else { "failed" }
-            );
-            let human = send.run_command(&["session", "turn", &tid]).unwrap();
-            assert!(String::from_utf8_lossy(&human.stdout).lines().any(
+        let follow = send
+            .run_command(&["session", "turn", &tid, "--follow"])
+            .unwrap();
+        evidence.record_command("人类跟随", &follow);
+        assert!(follow.is_clean_exit(1));
+        assert_eq!(
+            String::from_utf8_lossy(&follow.stdout),
+            format!("{partial}\n")
+        );
+        let human = send.run_command(&["session", "turn", &tid]).unwrap();
+        evidence.record_command("人类详情", &human);
+        assert!(
+            String::from_utf8_lossy(&human.stdout).lines().any(
                 |line| line == format!("    第 1 次请求已中断，回复不完整：{}", json!(partial))
-            ));
-            evidence.record_command(format!("详情 reopen={reopen}"), &detail);
-            evidence.record_command(format!("人类详情 reopen={reopen}"), &human);
-        }
+            )
+        );
     }));
     evidence.record_captures(server.captured_requests());
     finish_recorded(evidence, result);

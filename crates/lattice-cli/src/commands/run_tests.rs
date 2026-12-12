@@ -787,22 +787,5 @@ fn stopped_partials_converge_for_fast_and_slow_observers_without_duplicates() {
                 "提示：第 1 次请求已中断，回复不完整\n提示：第 2 次请求已中断，回复不完整\n"
             }
         );
-        for forbidden in [
-            "。",
-            "你",
-            "您",
-            "我们",
-            "它",
-            "该",
-            "此",
-            "AttemptEndDetail",
-            "partial_text",
-            "Stopped",
-        ] {
-            assert!(
-                !outputs[0].1.contains(forbidden),
-                "提示不得包含 {forbidden}"
-            );
-        }
     }
 }

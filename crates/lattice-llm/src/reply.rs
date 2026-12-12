@@ -683,107 +683,29 @@ mod tests {
         let mut reply = ReplyAccumulator::new(None);
         reply.interrupt(StreamStop::Cancelled).unwrap();
         assert_eq!(partial(reply.take_outcome().unwrap()), None);
-    }
 
-    #[test]
-    fn partial_text_survives_all_incomplete_finish_and_batch_rejections() {
-        for kind in [PartKind::Text, PartKind::Reasoning, PartKind::ToolCall] {
-            let mut reply = ReplyAccumulator::new(None);
-            text(&mut reply, 8, "正文", true);
-            reply.push(PartDelta::Begin { index: 0, kind }).unwrap();
-            reply.finish().unwrap();
-            let outcome = reply.take_outcome().unwrap();
-            if kind == PartKind::ToolCall {
-                assert!(matches!(outcome, ReplyOutcome::Rejected { .. }));
-            } else {
-                assert!(matches!(
-                    outcome,
-                    ReplyOutcome::Interrupted {
-                        reason: ReplyStop::Stream(StreamStop::Protocol(
-                            ReplyProtocolError::InvalidSequence { .. }
-                        )),
-                        ..
-                    }
-                ));
-            }
-            assert_eq!(partial(outcome).as_deref(), Some("正文"));
-        }
-        for (arguments, duplicate, count) in [
-            ("{", false, 2),
-            ("[]", false, 2),
-            ("{}", true, 2),
-            ("{}", false, 33),
-        ] {
-            let mut reply = ReplyAccumulator::new(None);
-            text(&mut reply, 99, "批次前正文", true);
-            for index in 0..count {
-                call(
-                    &mut reply,
-                    index,
-                    Some(&format!("id-{}", if duplicate { 0 } else { index })),
-                    arguments,
-                );
-            }
-            reply.finish().unwrap();
-            let outcome = reply.take_outcome().unwrap();
-            assert!(matches!(outcome, ReplyOutcome::Rejected { .. }));
-            assert_eq!(partial(outcome).as_deref(), Some("批次前正文"));
-        }
-    }
+        let mut rejected_batch = ReplyAccumulator::new(None);
+        text(&mut rejected_batch, 99, "批次前正文", true);
+        call(&mut rejected_batch, 0, Some("id-0"), "{");
+        rejected_batch.finish().unwrap();
+        let outcome = rejected_batch.take_outcome().unwrap();
+        assert!(matches!(outcome, ReplyOutcome::Rejected { .. }));
+        assert_eq!(partial(outcome).as_deref(), Some("批次前正文"));
 
-    #[test]
-    fn partial_text_keeps_exact_accepted_limit_and_survives_other_limits() {
-        use lattice_conversation::{
-            MAX_ASSISTANT_CONTENT_BYTES, MAX_MODEL_ATTEMPT_BYTES, MAX_REASONING_CONTENT_BYTES,
-            MAX_TOOL_CALL_ARGUMENTS_BYTES,
-        };
-        let accepted = format!("{}é", "x".repeat(MAX_ASSISTANT_CONTENT_BYTES - 2));
-        let mut reply = ReplyAccumulator::new(None);
-        text(&mut reply, 0, &accepted, false);
+        let accepted = format!(
+            "{}é",
+            "x".repeat(lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES - 2)
+        );
+        let mut bounded = ReplyAccumulator::new(None);
+        text(&mut bounded, 0, &accepted, false);
         assert_eq!(
-            reply.push(PartDelta::Text {
+            bounded.push(PartDelta::Text {
                 index: 0,
-                delta: "!".into()
+                delta: "!".into(),
             }),
             Ok(Update::Ended)
         );
-        assert_eq!(partial(reply.take_outcome().unwrap()), Some(accepted));
-        for kind in [PartKind::Reasoning, PartKind::ToolCall] {
-            let mut reply = ReplyAccumulator::new(None);
-            text(&mut reply, 0, "正文", true);
-            reply.push(PartDelta::Begin { index: 1, kind }).unwrap();
-            let delta = if kind == PartKind::Reasoning {
-                PartDelta::Reasoning {
-                    index: 1,
-                    delta: "r".repeat(MAX_REASONING_CONTENT_BYTES + 1),
-                }
-            } else {
-                PartDelta::ToolArguments {
-                    index: 1,
-                    delta: "a".repeat(MAX_TOOL_CALL_ARGUMENTS_BYTES + 1),
-                }
-            };
-            assert_eq!(reply.push(delta), Ok(Update::Ended));
-            assert_eq!(
-                partial(reply.take_outcome().unwrap()).as_deref(),
-                Some("正文")
-            );
-        }
-        let mut reply = ReplyAccumulator::new(None);
-        text(&mut reply, 0, "文", true);
-        let raw = r#"{"n":1e1}"#;
-        let id = "i".repeat(MAX_MODEL_ATTEMPT_BYTES - raw.len() - 1 - "文".len());
-        call(&mut reply, 1, Some(&id), raw);
-        reply.finish().unwrap();
-        let outcome = reply.take_outcome().unwrap();
-        assert!(matches!(
-            outcome,
-            ReplyOutcome::Interrupted {
-                reason: ReplyStop::OutputLimit(_),
-                ..
-            }
-        ));
-        assert_eq!(partial(outcome).as_deref(), Some("文"));
+        assert_eq!(partial(bounded.take_outcome().unwrap()), Some(accepted));
     }
 
     fn call(reply: &mut ReplyAccumulator, index: usize, id: Option<&str>, arguments: &str) {

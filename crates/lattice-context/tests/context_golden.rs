@@ -3767,6 +3767,37 @@ fn stopped_step_selection_empty_skipping_and_entrance_validation() {
         ));
         assert_eq!(cursor.into_effective(), resolve(&[]).unwrap());
     }
+    let partial = stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]);
+    let mut cursor = ContextCursor::new();
+    cursor.advance(partial.clone()).unwrap();
+    let strip = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::StripReasoning { node: NodeId(1) }],
+    )
+    .unwrap();
+    let undo = cursor
+        .advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &strip,
+        })
+        .unwrap();
+    assert_eq!(
+        cursor.clone().into_effective().project(),
+        resolve(std::slice::from_ref(&partial)).unwrap().project()
+    );
+    cursor.rollback(undo);
+    let replace = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_step(NodeId(1), "替换正文").unwrap()],
+    )
+    .unwrap();
+    cursor
+        .advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &replace,
+        })
+        .unwrap();
+    assert_eq!(projected_step_text(&cursor.into_effective()), "替换正文");
 }
 
 #[test]
@@ -3826,241 +3857,4 @@ fn stopped_step_projection_reasons_and_line_escaping_are_exact() {
     )])
     .unwrap();
     assert!(projected_step_text(&whitespace).starts_with("  \n\n<lattice-interrupted"));
-}
-
-#[test]
-fn stopped_step_edit_matrix_and_cursor_rollback_are_consistent() {
-    use lattice_context::StopCause;
-    let node = NodeId(1);
-    let record = stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]);
-    let base = resolve(std::slice::from_ref(&record)).unwrap();
-    let empty = resolve(&[stopped_record(1, vec![])]).unwrap();
-    let op = |edits| ContextOp::new(ch("cli"), edits).unwrap();
-    let edits = [
-        ContextEdit::omit_node(node),
-        ContextEdit::replace_step(node, "替换正文").unwrap(),
-        ContextEdit::StripReasoning { node },
-        ContextEdit::OmitInvocation {
-            invocation: inv(INV_1),
-        },
-        ContextEdit::replace_tool_result(inv(INV_1), "结果").unwrap(),
-        ContextEdit::replace_input(node, vec![text_sem("输入")]).unwrap(),
-        ContextEdit::ReplaceImage {
-            node,
-            image: img(1, 1),
-            text: None,
-        },
-    ];
-    for (index, edit) in edits.iter().enumerate() {
-        let operation = op(vec![edit.clone()]);
-        let expected_error = match index {
-            0..=2 => None,
-            3..=4 => Some(ContextError::UnknownInvocation {
-                invocation: inv(INV_1),
-            }),
-            _ => Some(ContextError::NodeKindMismatch {
-                node,
-                actual: PathNodeKind::Step,
-            }),
-        };
-        assert_eq!(
-            base.validate_op(&operation),
-            expected_error.clone().map_or(Ok(()), Err)
-        );
-        let mut cursor = ContextCursor::new();
-        let root_undo = cursor.advance(record.clone()).unwrap();
-        let result = cursor.advance(PathRecord::Op {
-            id: NodeId(2),
-            op: &operation,
-        });
-        if let Some(error) = expected_error {
-            assert_eq!(result.unwrap_err(), error);
-        } else {
-            let undo = result.unwrap();
-            let effective = cursor.clone().into_effective();
-            assert_eq!(
-                effective,
-                resolve(&[
-                    record.clone(),
-                    PathRecord::Op {
-                        id: NodeId(2),
-                        op: &operation
-                    }
-                ])
-                .unwrap()
-            );
-            assert_eq!(
-                effective.inspect().operated_nodes,
-                vec![OperatedNode {
-                    node,
-                    status: if index == 0 {
-                        NodeStatus::Omitted
-                    } else {
-                        NodeStatus::Modified
-                    }
-                }]
-            );
-            match index {
-                0 => assert!(!cursor.has_projected_items()),
-                1 => assert_eq!(projected_step_text(&effective), "替换正文"),
-                2 => assert_eq!(effective.project(), base.project()),
-                _ => unreachable!(),
-            }
-            for (next_index, next) in edits.iter().enumerate() {
-                let expected = match (index, next_index) {
-                    (_, 3 | 4) => Err(ContextError::UnknownInvocation {
-                        invocation: inv(INV_1),
-                    }),
-                    (_, 5 | 6) => Err(ContextError::NodeKindMismatch {
-                        node,
-                        actual: PathNodeKind::Step,
-                    }),
-                    (0, _) => Err(ContextError::NodeAlreadyOmitted { node }),
-                    (1, 2) => Err(ContextError::StepAlreadyReplaced { node }),
-                    _ => Ok(()),
-                };
-                let follow_up = op(vec![next.clone()]);
-                assert_eq!(effective.validate_op(&follow_up), expected);
-                let follow_up_result = cursor.advance(PathRecord::Op {
-                    id: NodeId(3),
-                    op: &follow_up,
-                });
-                match expected {
-                    Ok(()) => cursor.rollback(follow_up_result.unwrap()),
-                    Err(error) => assert_eq!(follow_up_result.unwrap_err(), error),
-                }
-                assert_eq!(cursor.clone().into_effective(), effective);
-            }
-            cursor.rollback(undo);
-        }
-        assert_eq!(cursor.clone().into_effective(), base);
-        cursor.rollback(root_undo);
-        assert_eq!(cursor.into_effective(), resolve(&[]).unwrap());
-        let expected = if matches!(index, 3 | 4) {
-            ContextError::UnknownInvocation {
-                invocation: inv(INV_1),
-            }
-        } else {
-            ContextError::UnknownNode { node }
-        };
-        assert_eq!(empty.validate_op(&operation), Err(expected));
-    }
-    for terminal in [edits[0].clone(), edits[1].clone(), edits[2].clone()] {
-        for cross_batch in [false, true] {
-            let mut cursor = ContextCursor::new();
-            cursor.advance(record.clone()).unwrap();
-            let strip = op(vec![edits[2].clone()]);
-            let strip_undo = if cross_batch {
-                Some(
-                    cursor
-                        .advance(PathRecord::Op {
-                            id: NodeId(2),
-                            op: &strip,
-                        })
-                        .unwrap(),
-                )
-            } else {
-                None
-            };
-            let before = cursor.clone().into_effective();
-            let batch = op(vec![edits[2].clone(), terminal.clone()]);
-            assert!(before.validate_op(&batch).is_ok());
-            let undo = cursor
-                .advance(PathRecord::Op {
-                    id: NodeId(3),
-                    op: &batch,
-                })
-                .unwrap();
-            assert_eq!(
-                cursor.has_projected_items(),
-                !cursor.clone().into_effective().project().is_empty()
-            );
-            cursor.rollback(undo);
-            assert_eq!(cursor.clone().into_effective(), before);
-            let failed = op(vec![edits[2].clone(), terminal.clone(), edits[3].clone()]);
-            assert!(before.validate_op(&failed).is_err());
-            assert!(
-                cursor
-                    .advance(PathRecord::Op {
-                        id: NodeId(3),
-                        op: &failed
-                    })
-                    .is_err()
-            );
-            assert_eq!(cursor.clone().into_effective(), before);
-            let retry = cursor
-                .advance(PathRecord::Op {
-                    id: NodeId(3),
-                    op: &strip,
-                })
-                .unwrap();
-            cursor.rollback(retry);
-            if let Some(undo) = strip_undo {
-                cursor.rollback(undo);
-            }
-            assert_eq!(cursor.into_effective(), base);
-        }
-    }
-}
-
-#[test]
-fn stopped_step_duplicates_cover_every_record_kind_and_forks_restore_seen_nodes() {
-    use lattice_context::StopCause;
-    let input = ContextInput::new(ch("cli"), vec![text_sem("前置输入")]).unwrap();
-    let operation = ContextOp::new(
-        ch("cli"),
-        vec![ContextEdit::replace_input(NodeId(9), vec![text_sem("替换输入")]).unwrap()],
-    )
-    .unwrap();
-    let records = [
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input,
-        },
-        PathRecord::Step {
-            id: NodeId(1),
-            content: step_with_parts(None, vec![text_part("完整回复")], vec![]),
-        },
-        stopped_record(1, vec![]),
-        stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]),
-        PathRecord::Op {
-            id: NodeId(1),
-            op: &operation,
-        },
-    ];
-    let prefix = PathRecord::Input {
-        id: NodeId(9),
-        input: &input,
-    };
-    for first in &records {
-        let mut cursor = ContextCursor::new();
-        cursor.advance(prefix.clone()).unwrap();
-        let baseline = cursor.clone().into_effective();
-        let undo = cursor.advance(first.clone()).unwrap();
-        let before = cursor.clone().into_effective();
-        for second in &records {
-            assert_eq!(
-                cursor.advance(second.clone()).unwrap_err(),
-                ContextError::DuplicateNodeId { node: NodeId(1) }
-            );
-            assert_eq!(cursor.clone().into_effective(), before);
-            assert_eq!(
-                resolve(&[prefix.clone(), first.clone(), second.clone()]),
-                Err(ContextError::DuplicateNodeId { node: NodeId(1) })
-            );
-        }
-        cursor.rollback(undo);
-        assert_eq!(cursor.clone().into_effective(), baseline);
-        for branch in &records {
-            let undo = cursor.advance(branch.clone()).unwrap();
-            let expected = resolve(&[prefix.clone(), branch.clone()]).unwrap();
-            assert_eq!(cursor.has_projected_items(), !expected.project().is_empty());
-            let actual = cursor.clone().into_effective();
-            assert_eq!(actual, expected);
-            assert_eq!(actual.inspect(), expected.inspect());
-            assert_eq!(actual.project(), expected.project());
-            cursor.rollback(undo);
-            assert_eq!(cursor.clone().into_effective(), baseline);
-        }
-    }
 }

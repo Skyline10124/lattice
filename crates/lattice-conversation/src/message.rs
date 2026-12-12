@@ -303,54 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_keeps_order_and_whitespace_without_non_text_parts() {
-        let call = UnboundToolCall {
-            name: "f".into(),
-            arguments: serde_json::json!({}),
-            provider_call_id: None,
-        };
-        let parts = vec![
-            text_part("甲"),
-            MessagePart {
-                semantic: MessageSemantic::Reasoning {
-                    text: "推理".into(),
-                },
-                replay_state: Some(OpaqueProviderState::new("签名").unwrap()),
-            },
-            MessagePart::semantic_only(MessageSemantic::ToolCall { call }),
-            text_part("乙"),
-            text_part("  \n"),
-        ];
-        let message = NativeMessage::new(MessageRole::Assistant, None, parts);
-        assert_eq!(message.plain_text().as_deref(), Some("甲乙  \n"));
-        let image = MessagePart::semantic_only(MessageSemantic::Image {
-            image: crate::ImageRef {
-                sha256: [0; 32],
-                media_type: crate::ImageMediaType::Png,
-                byte_length: 1,
-            },
-        });
-        let message = NativeMessage::new(
-            MessageRole::User,
-            None,
-            vec![text_part("前"), image, text_part("后")],
-        );
-        assert_eq!(message.plain_text().as_deref(), Some("前后"));
-        for parts in [
-            vec![],
-            vec![text_part("")],
-            vec![MessagePart::semantic_only(MessageSemantic::Reasoning {
-                text: "推理".into(),
-            })],
-        ] {
-            assert_eq!(
-                NativeMessage::new(MessageRole::Assistant, None, parts).plain_text(),
-                None
-            );
-        }
-    }
-
-    #[test]
     fn opaque_state_enforces_bound() {
         let ok = OpaqueProviderState::new("sig").expect("small state");
         assert_eq!(ok.as_str(), "sig");

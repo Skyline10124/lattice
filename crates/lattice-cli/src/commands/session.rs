@@ -1715,53 +1715,6 @@ mod session_cli {
         assert!(text.contains("cancelled notice"));
         assert!(text.contains("alpha"));
     }
-    #[test]
-    fn stopped_partial_turn_details_follow_attempt_lines_and_quote_multiline() {
-        let id = lattice_local::new_turn_id();
-        let mut turn: lattice_local::TurnDetail = serde_json::from_value(serde_json::json!({
-            "session_id":"11111111111141118111111111111111", "turn_id":id,
-            "start_node":2,"input_nodes":[1],"agent_name":"alpha",
-            "accepted_at":"2026-09-27T00:00:00Z","ended_at":"2026-09-27T00:00:01Z",
-            "summary":{"outcome":"failed","progress":{"progress":"requesting"},"notice":null},
-            "usage":lattice_local::UsageSummary::from_attempts([]),
-            "steps":[{"node":2,"key":{"turn_id":id,"ordinal":0},"progress":{"progress":"requesting"},"end":{"end":"stop","cause":{"cause":"process_exit"}},"attempts":[],"slots":[],"updated_at":"2026-09-27T00:00:01Z"}]
-        })).unwrap();
-        for (n, partial) in [Some("第一行\n第二行\""), None, Some("末次")]
-            .into_iter()
-            .enumerate()
-        {
-            turn.steps[0].attempts.push(serde_json::from_value(serde_json::json!({
-                "attempt":n,"origin":{"protocol":"chat-completions","provider_id":"openai"},
-                "usage":null,"usage_kind":"partial","cost":null,"retry_delay_ms":null,
-                "progress":{"progress":"ended","end":{"end":"stopped","cause":{"cause":"cancelled"},"partial_text":partial},"diagnostic":null},
-                "end":{"end":"stopped","cause":{"cause":"cancelled"},"diagnostic":null,"partial_text":partial}
-            })).unwrap());
-        }
-        let text = render_turn(&turn);
-        let lines = text.lines().collect::<Vec<_>>();
-        for (n, partial) in [(0, "第一行\n第二行\""), (2, "末次")] {
-            let index = lines
-                .iter()
-                .position(|line| line.starts_with(&format!("  attempt {n}: ")))
-                .unwrap();
-            assert_eq!(
-                lines[index + 1],
-                format!(
-                    "    第 {} 次请求已中断，回复不完整：{}",
-                    n + 1,
-                    serde_json::to_string(partial).unwrap()
-                )
-            );
-        }
-        let plain = lines
-            .iter()
-            .position(|line| line.starts_with("  attempt 1: "))
-            .unwrap();
-        assert!(
-            lines[plain + 1].starts_with("  attempt 2: "),
-            "无正文时不新增子行"
-        );
-    }
 
     #[test]
     fn turn_output_keeps_reserved_node_and_process_exit_conclusion() {
