@@ -47,7 +47,7 @@ status: active
   | `interactions` | `{"content":[...],"type":"user_input"}` | `{"text":"...","type":"text"}` | `{"data":"<b64>","mime_type":"<mime>","type":"image"}` |
 - **流式事件。** 把线上事件翻译为正文、reasoning 与工具调用的部件增量，交给回复累积器组装完整回复。解析端对无歧义的厂商差异直接兼容，例如 `reasoning_content` 与 `reasoning` 两种字段都读取，Mistral 的 `content` 为分块数组时读取其中的 `thinking` 块。不认识的内容块或增量类型按不可重试的协议错误停止这次尝试，不静默丢弃；诊断只写协议、位置与类型名。
 - **推理文字。** 仅在模型元数据明确 `reasoning = true` 时请求，写法见[档位映射](reasoning.md#档位映射)；`false` 或没有该标志时不请求推理文字，所选档位照常发送。
-- **结束原因。** 适配器把协议终态原因归一为 [FinishReason](../../reference/glossary.md)：`kind` 取 `stop`、`tool_calls`、`length`、`context_window_exceeded`、`content_filter`、`refusal`、`incomplete`、`other` 之一，`raw` 是结束原因字段本身的单行脱敏原值，最长 64 字节，超长时 `kind` 降为 `other`、回复照常保存。
+- **结束原因。** 适配器把协议终态原因归一为 [FinishReason](../../reference/glossary.md)：`kind` 取 `stop`、`tool_calls`、`length`、`context_window_exceeded`、`content_filter`、`refusal`、`incomplete`、`other` 之一，`raw` 是结束原因字段本身的单行脱敏原值（规则见[文本脱敏与诊断规整](../sanitization.md)），最长 64 字节，超长时 `kind` 降为 `other`、回复照常保存。
 
   | 协议 | `raw` 来源 | `kind` 映射 |
   | --- | --- | --- |
@@ -81,7 +81,7 @@ status: active
 | 情形 | 判定位置与条件 | 性质与依据 | 错误分类与面向用户的说明 |
 | --- | --- | --- | --- |
 | 超过本地请求体预算 | 发送前检查算出编码后 HTTP 请求体 > 32 MiB | LATTICE 后台单次模型 HTTP 请求体的本地内存预算，五种协议统一适用，不代表远端服务的协议上限 | 不读取图片、不发出 HTTP 请求，不可重试（准入前映射为 `BadRequest` 并保留说明，步骤执行中作为不可重试尝试错误结束）；说明为编码后的请求超过本地预算，并建议减少图片，或执行 `lattice session context-op` 精简历史内容与图片、`lattice session rewind` 退回较早节点或新建会话 |
-| 目标服务拒绝请求大小 | 本地预算内放行发出后，远端返回 `HTTP 413` | 具体目标服务或网关的载荷上限（如 Gemini inline 20 MB 限制） | 固定标为不可重试，忽略 `x-should-retry` 与 `Retry-After`，不附等待提示；保留远端脱敏后的单行摘要，并附说明：目标服务拒绝了本次请求大小，建议同上 |
+| 目标服务拒绝请求大小 | 本地预算内放行发出后，远端返回 `HTTP 413` | 具体目标服务或网关的载荷上限（如 Gemini inline 20 MB 限制） | 固定标为不可重试，忽略 `x-should-retry` 与 `Retry-After`，不附等待提示；在 `lattice-llm` 的[诊断字符上限](../sanitization.md#组件与职责)内保留远端脱敏后的单行摘要，并附说明：目标服务拒绝了本次请求大小，建议同上；整行超限时截断摘要，说明保持完整 |
 
 ### 回放来源
 
