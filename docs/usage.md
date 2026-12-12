@@ -140,4 +140,6 @@ lattice im reload --upgrade-ledger
 lattice im auth remove telegram
 ```
 
-在 `allowed_senders` 中账号的私聊窗口里，可以发送文字、图片、贴纸与相册，以及 `/help`、`/new`、`/status`、`/usage`、`/cancel` 命令。网关的行为见 [IM 网关](architecture/im.md)。
+在 `allowed_senders` 中账号的私聊窗口里，可以发送文字、图片、贴纸与相册，以及 `/help`、`/new`、`/status`、`/usage`、`/timezone`、`/cancel` 命令。网关的行为见 [IM 网关](architecture/im.md)。
+
+发送 `/timezone Asia/Shanghai` 设置私聊时区（使用 IANA 时区名）。此后提交消息时，模型会同时收到时区和当时的当地时间。发送 `/timezone` 查看设置，发送 `/timezone clear` 清除设置。`/new` 保留时区设置；清除设置不改写历史消息。

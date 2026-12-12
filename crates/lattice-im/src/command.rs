@@ -33,7 +33,7 @@ pub(crate) struct VisibleCommandSpec {
 }
 
 /// 面向用户公开的内置命令表（单一真相源，统一驱动精确匹配、`/help` 回复与 Telegram 私聊命令菜单）。
-pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 5] = [
+pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 6] = [
     VisibleCommandSpec {
         command: ImCommand::New,
         name: "new",
@@ -55,13 +55,18 @@ pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 5] = [
         description: "查看当前绑定会话的用量与费用摘要",
     },
     VisibleCommandSpec {
+        command: ImCommand::Timezone,
+        name: "timezone",
+        description: "查看或设置时区，例如 /timezone Asia/Shanghai",
+    },
+    VisibleCommandSpec {
         command: ImCommand::Help,
         name: "help",
         description: "显示命令说明",
     },
 ];
 
-/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的固定五行中文命令说明。
+/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的中文命令说明。
 pub(crate) fn help_reply() -> &'static str {
     static REPLY: OnceLock<String> = OnceLock::new();
     REPLY.get_or_init(|| {
@@ -80,6 +85,7 @@ pub(crate) enum ImCommand {
     Cancel,
     Status,
     Usage,
+    Timezone,
     Help,
     Start,
 }
@@ -112,22 +118,21 @@ pub(crate) fn is_authorized_private_message(
 
 /// 识别文本是否命中内置命令表。
 ///
-/// `/start` 允许后跟空白分隔的深链接参数并忽略参数；其余命令仅在整条文本精确匹配时生效，
+/// `/start` 忽略深链接参数，`/timezone` 接受空白分隔的参数；其余命令仅在整条文本精确匹配时生效，
 /// 表外所有文本（如 `/unknown`、`/model`、`/new extra`）均按普通消息提交给模型。
 pub(crate) fn parse_text_input(text: &str) -> ParsedInput {
     let Some(rest) = text.strip_prefix('/') else {
         return ParsedInput::Message;
     };
+    let name = rest
+        .split_once(char::is_whitespace)
+        .map_or(rest, |(name, _)| name);
     for spec in VISIBLE_COMMANDS {
-        if rest == spec.name {
+        if rest == spec.name || (spec.command == ImCommand::Timezone && name == spec.name) {
             return ParsedInput::Command(spec.command);
         }
     }
-    if rest == "start"
-        || rest
-            .strip_prefix("start")
-            .is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace))
-    {
+    if name == "start" {
         return ParsedInput::Command(ImCommand::Start);
     }
     ParsedInput::Message
@@ -476,6 +481,7 @@ mod tests {
             "/foo",
             "/model gpt-5",
             "/starter",
+            "/timezonefoo",
             "/new extra",
             "/cancel now",
             " /new",
@@ -493,12 +499,13 @@ mod tests {
             "/cancel — 取消当前绑定会话正在执行的轮次",
             "/status — 查看当前绑定会话的状态与设置",
             "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/timezone — 查看或设置时区，例如 /timezone Asia/Shanghai",
             "/help — 显示命令说明",
         ];
         assert_eq!(
             rendered_help.lines().collect::<Vec<_>>(),
             expected_lines,
-            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成为 5 条内置命令说明"
+            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成"
         );
     }
 
@@ -507,7 +514,7 @@ mod tests {
         let names: Vec<&str> = VISIBLE_COMMANDS.iter().map(|spec| spec.name).collect();
         assert_eq!(
             names,
-            vec!["new", "cancel", "status", "usage", "help"],
+            vec!["new", "cancel", "status", "usage", "timezone", "help"],
             "可见命令表顺序与集合必须固定且不包含 start"
         );
         let mut seen = BTreeSet::new();

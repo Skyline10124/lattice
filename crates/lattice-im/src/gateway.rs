@@ -15,7 +15,7 @@ use std::{
 use chrono::Utc;
 use lattice_ipc::{
     ConfigureRequest, ConfigureSession, ConflictReason, LocalError, LocalErrorKind, SessionId,
-    TurnId, TurnLookup, TurnRequest, UserInputPart,
+    TurnId, TurnInputItem, TurnLookup, TurnRequest, UserInputPart,
 };
 use lattice_server::{InProcessTurn, Service};
 use lattice_store::StateLayout;
@@ -50,6 +50,7 @@ use crate::{
         TelegramUpdatePayload, UnsupportedMediaKind, visible_bot_commands,
     },
     telegram_http::TelegramHttpClient,
+    timezone::{TimezoneCommand, Timezones},
 };
 
 const NEW_RESET_REPLY: &str = "已清除当前会话绑定，下一条消息将新建会话";
@@ -100,6 +101,7 @@ pub struct InitializedImGateway {
     config: TelegramGatewayConfig,
     service: Service,
     ledger: Ledger,
+    timezones: Timezones,
     _publication_guard: LedgerPublicationGuard,
 }
 
@@ -130,6 +132,7 @@ impl PreparedImGateway {
         lattice_server::scoped_component_future(async move {
             let publication_latch = LedgerPublicationLatch::new();
             let publication_guard = LedgerPublicationGuard::new(publication_latch.clone());
+            let timezones = Timezones::open(self.layout.clone(), publication_latch.clone()).await?;
             let ledger = Ledger::open_and_prune_with_latch(
                 self.layout,
                 Utc::now(),
@@ -141,6 +144,7 @@ impl PreparedImGateway {
                 config: self.config,
                 service: self.service,
                 ledger,
+                timezones,
                 _publication_guard: publication_guard,
             })
         })
@@ -237,6 +241,7 @@ impl InitializedImGateway {
             config: self.config,
             service: self.service.clone(),
             ledger,
+            timezones: self.timezones,
             io,
             redactor,
             in_flight_inbound: Arc::clone(&in_flight_inbound),
@@ -749,6 +754,7 @@ struct GatewayRuntime {
     config: TelegramGatewayConfig,
     service: Service,
     ledger: Ledger,
+    timezones: Timezones,
     io: Arc<dyn TelegramIo>,
     redactor: ImRedactor,
     in_flight_inbound: Arc<StdMutex<BTreeSet<InboundId>>>,
@@ -1272,7 +1278,17 @@ impl GatewayRuntime {
                                     self.enqueue_single_ledger_event(
                                         inbound_id,
                                         chat,
-                                        LedgerInboundAction::ResetBinding,
+                                        LedgerInboundAction::Command(ChatCommand::ResetBinding),
+                                    );
+                                }
+                                ParsedInput::Command(ImCommand::Timezone) => {
+                                    self.enqueue_single_ledger_event(
+                                        inbound_id,
+                                        chat,
+                                        LedgerInboundAction::Command(ChatCommand::Timezone {
+                                            update_id,
+                                            command: TimezoneCommand::parse(&text),
+                                        }),
                                     );
                                 }
                                 ParsedInput::Message => {
@@ -1381,11 +1397,12 @@ impl GatewayRuntime {
             }
 
             let keep_going = match item.action {
-                LedgerInboundAction::ResetBinding => {
-                    self.handle_reset_command(
+                LedgerInboundAction::Command(command) => {
+                    self.handle_chat_command(
                         &mut item.in_flight_guards,
                         item.primary_inbound_id,
                         item.chat,
+                        command,
                     )
                     .await
                 }
@@ -1460,31 +1477,37 @@ impl GatewayRuntime {
         }
     }
 
-    async fn handle_reset_command(
+    async fn handle_chat_command(
         self: &Arc<Self>,
         in_flight_guards: &mut [InFlightGuard],
         inbound_id: InboundId,
         chat: ChatKey,
+        command: ChatCommand,
     ) -> bool {
         let mut backoff = INITIAL_RECOVERY_BACKOFF;
         let mut stop = self.shutdown_rx.clone();
-        loop {
+        let reply = loop {
             if self.is_stopping() {
                 return false;
             }
-            match self
-                .ledger
-                .record_reset(inbound_id.clone(), chat.clone(), Utc::now())
-                .await
-            {
-                Ok(()) => break,
+            let result = match &command {
+                ChatCommand::ResetBinding => self
+                    .ledger
+                    .record_reset(inbound_id.clone(), chat.clone(), Utc::now())
+                    .await
+                    .map(|()| Some(NEW_RESET_REPLY.to_owned())),
+                ChatCommand::Timezone { update_id, command } => {
+                    self.timezones.execute(&chat, *update_id, command).await
+                }
+            };
+            match result {
+                Ok(reply) => break reply,
                 Err(LedgerError::PublicationClosed) => return false,
                 Err(err) => {
-                    // 严格保持队首重试，绝不让同 chat 后续消息越过未落账的 /new 乱序执行。
                     tracing::warn!(
                         chat = %chat,
                         error = %err,
-                        "写入 /new 台账记录失败，保持单对话队首退避重试"
+                        "保存私聊命令结果失败，保持单对话队首退避重试"
                     );
                     tokio::select! {
                         _ = wait_stop_signal(&mut stop) => return false,
@@ -1493,20 +1516,15 @@ impl GatewayRuntime {
                     backoff = backoff.saturating_mul(2).min(MAX_RECOVERY_BACKOFF);
                 }
             }
-        }
+        };
         self.ack_update(&inbound_id);
         clear_all_guards(in_flight_guards);
 
-        // 台账重置已完成，确认提示异步投递，不阻塞同 chat 后续消息准入。
+        let Some(reply) = reply else { return true };
         let rt = Arc::clone(self);
         self.spawn_tracked(async move {
-            let res = send_text_reliably(
-                rt.io.as_ref(),
-                &chat,
-                NEW_RESET_REPLY,
-                rt.shutdown_rx.clone(),
-            )
-            .await;
+            let res =
+                send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone()).await;
             let _ = rt.clear_typing_cooldown_on_delivered(&chat, res).await;
         });
         true
@@ -1684,17 +1702,26 @@ impl GatewayRuntime {
         turn_id: TurnId,
         parts: Vec<UserInputPart>,
     ) -> Result<InProcessTurn, LocalError> {
-        self.service
-            .submit(TurnRequest::single(
-                turn_id,
-                session_id,
-                self.config.workspace.clone(),
-                telegram_channel(chat),
-                parts,
-                None,
-                None,
-            ))
-            .await
+        let mut request = TurnRequest::single(
+            turn_id,
+            session_id,
+            self.config.workspace.clone(),
+            telegram_channel(chat),
+            parts,
+            None,
+            None,
+        );
+        // 单独投喂当地时间，保留原消息的文本、图片顺序与纯图语义。
+        if let Some(text) = self.timezones.context(chat).await {
+            request.inputs.insert(
+                0,
+                TurnInputItem {
+                    channel: request.trigger_channel.clone(),
+                    parts: vec![UserInputPart::Text { text }],
+                },
+            );
+        }
+        self.service.submit(request).await
     }
 
     async fn observe_live_turn_and_deliver(
@@ -1971,8 +1998,16 @@ impl GatewayRuntime {
     }
 }
 
-enum LedgerInboundAction {
+enum ChatCommand {
     ResetBinding,
+    Timezone {
+        update_id: i64,
+        command: TimezoneCommand,
+    },
+}
+
+enum LedgerInboundAction {
+    Command(ChatCommand),
     SubmitMessage(String),
     SubmitMedia(Vec<IncomingMediaItem>),
 }

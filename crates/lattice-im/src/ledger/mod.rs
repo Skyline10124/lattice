@@ -111,13 +111,14 @@ impl Drop for LedgerPublicationGuard {
     }
 }
 
-fn replace_ledger_guarded(
+pub(super) fn replace_im_state_guarded(
     im_dir: &PrivateDirectory,
+    name: &str,
     bytes: &[u8],
     latch: &LedgerPublicationLatch,
 ) -> Result<(), LedgerError> {
     im_dir.replace_guarded(
-        OsStr::new(LEDGER_FILE_NAME),
+        OsStr::new(name),
         bytes,
         || {
             let guard = latch.open.lock().expect("台账发布门闩锁不应中毒");
@@ -216,7 +217,9 @@ pub(super) struct RawInboundEntryRead {
     pub(super) delivered_at: Option<DateTime<Utc>>,
 }
 
-fn deserialize_unique_btreemap<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+pub(super) fn deserialize_unique_btreemap<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
 where
     D: serde::Deserializer<'de>,
     K: Ord + Deserialize<'de>,
@@ -829,7 +832,7 @@ impl Ledger {
 
                 if prune_expired_delivered(&mut data, now, redelivery_window) {
                     let bytes = serialize_checked_ledger_data(&data, max_bytes)?;
-                    replace_ledger_guarded(&im_dir, &bytes, &latch_for_open)?;
+                    replace_im_state_guarded(&im_dir, LEDGER_FILE_NAME, &bytes, &latch_for_open)?;
                 }
                 Ok::<LedgerData, LedgerError>(data)
             })
@@ -1149,7 +1152,7 @@ impl Ledger {
                     }
                 }
                 let im_dir = open_im_state_dir(&layout)?;
-                replace_ledger_guarded(&im_dir, &bytes, &latch)?;
+                replace_im_state_guarded(&im_dir, LEDGER_FILE_NAME, &bytes, &latch)?;
                 let next_snapshot = Arc::new(candidate);
                 let prev_snapshot = {
                     let mut guard = snapshot.lock().expect("台账内存快照锁不应中毒");

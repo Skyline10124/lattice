@@ -1775,7 +1775,7 @@ mod tests {
             .unwrap();
         let commands = crate::telegram::visible_bot_commands();
 
-        // 1. 正常注册：核验请求行、5 条命令、scope={"type":"all_private_chats"} 且不含 language_code
+        // 1. 正常注册：核验请求行、全部可见命令、scope={"type":"all_private_chats"} 且不含 language_code
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1815,11 +1815,12 @@ mod tests {
                         {"command": "cancel", "description": "取消当前绑定会话正在执行的轮次"},
                         {"command": "status", "description": "查看当前绑定会话的状态与设置"},
                         {"command": "usage", "description": "查看当前绑定会话的用量与费用摘要"},
+                        {"command": "timezone", "description": "查看或设置时区，例如 /timezone Asia/Shanghai"},
                         {"command": "help", "description": "显示命令说明"}
                     ],
                     "scope": {"type": "all_private_chats"}
                 }),
-                "setMyCommands 请求体应严格包含 5 条可见命令与 all_private_chats 作用域"
+                "setMyCommands 请求体应严格包含 6 条可见命令与 all_private_chats 作用域"
             );
             assert!(
                 parsed.get("language_code").is_none(),

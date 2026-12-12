@@ -13,6 +13,7 @@
 | `src/album.rs` | 按对话收集与闭合相册 |
 | `src/media.rs` | 图片静态快筛、受控下载与文件头核验 |
 | `src/command.rs` | 私聊白名单、内置命令与拒绝引导文案 |
+| `src/timezone.rs` | `/timezone`、私聊时区偏好与提交时的当地时间 |
 | `src/usage.rs` | `/usage` 摘要 |
 | `src/redact.rs` | 平台凭据脱敏 |
 | `src/telegram.rs` | Telegram 更新解析、确认游标与平台接口 `TelegramIo` |

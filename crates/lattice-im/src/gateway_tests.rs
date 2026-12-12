@@ -1178,6 +1178,69 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
     harness.shutdown().await;
 }
 
+#[tokio::test]
+async fn timezone_is_private_survives_reset_and_remount_and_reaches_the_model() {
+    let harness = ImTestHarness::start(&[ALLOWED_UID, 7002]).await;
+    let io = Arc::new(FakeTelegramIo::default());
+    let (stop, task) = harness.spawn_gateway(Arc::clone(&io));
+    let text = |id, body: &str| private_text_update(id, PRIVATE_CHAT_ID, ALLOWED_UID, body);
+    let unset = "未设置时区\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai";
+    let current = "当前时区：Asia/Shanghai\n若要清除时区，请发送 /timezone clear";
+    for (index, (input, expected)) in [
+        ("/timezone", unset),
+        ("/timezone UTC", "已设置时区：UTC"),
+        ("/timezone asia/shanghai", "已设置时区：Asia/Shanghai"),
+        (
+            "/timezone Asia/Shanghai extra",
+            "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai",
+        ),
+        ("/timezone", current),
+        ("/new", "已清除当前会话绑定，下一条消息将新建会话"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        io.push_updates(vec![text(100 + index as i64, input)]);
+        assert_eq!(io.wait_message_count(index + 1).await[index].1, expected);
+    }
+    io.push_updates(vec![private_text_update(106, 7002, 7002, "/timezone")]);
+    assert_eq!(io.wait_message_count(7).await[6].1, unset);
+    assert!(io.chat_actions_snapshot().is_empty());
+    stop.send(()).unwrap();
+    bounded(task).await.unwrap().unwrap();
+
+    let io = Arc::new(FakeTelegramIo::default());
+    let (stop, task) = harness.spawn_gateway(Arc::clone(&io));
+    io.push_updates(vec![text(101, "/timezone UTC"), text(107, "/timezone")]);
+    assert_eq!(io.wait_message_count(1).await[0].1, current);
+    io.push_updates(vec![
+        text(108, "/timezone Europe/Paris"),
+        text(109, "几点了？"),
+    ]);
+    let (mut socket, _) = bounded(harness.listener.accept()).await.unwrap();
+    let body = read_http_request(&mut socket).await;
+    assert!(body.contains("Telegram 私聊时区：Europe/Paris"));
+    assert!(body.contains("提交时当地时间："));
+    assert!(body.contains("几点了？"));
+    assert!(!body.contains("/timezone"));
+    write_sse_complete(&mut socket, None, "回复", None).await;
+    io.wait_message_count(3).await;
+    io.push_updates(vec![text(110, "/timezone clear")]);
+    assert_eq!(io.wait_message_count(4).await[3].1, "已清除时区设置");
+    io.push_updates(vec![text(111, "/timezone")]);
+    assert_eq!(io.wait_message_count(5).await[4].1, unset);
+    io.push_updates(vec![text(112, "/new"), text(113, "新会话")]);
+    let (mut socket, _) = bounded(harness.listener.accept()).await.unwrap();
+    let body = read_http_request(&mut socket).await;
+    assert!(body.contains("新会话"));
+    assert!(!body.contains("Telegram 私聊时区："));
+    write_sse_complete(&mut socket, None, "回复", None).await;
+    io.wait_message_count(7).await;
+    stop.send(()).unwrap();
+    bounded(task).await.unwrap().unwrap();
+    harness.shutdown().await;
+}
+
 // 场景 2、3、8 & 10：
 // - 重复 InboundId 不重复提交；同一 chat 连发两条只建一个会话；
 // - /new 清除绑定并落账，重投同一 /new 更新不会清掉之后才建立的新绑定；
@@ -3972,6 +4035,21 @@ async fn hosted_gateway_subtask_panic_never_leaks_payload_to_stderr() {
     );
 }
 
+/// 时间由真实后台分配；核对 UTC 秒格式，其余标签、文本与图片按夹具逐项比较。
+fn context_open(content: &serde_json::Value, channel: &str) -> String {
+    let text = content
+        .as_str()
+        .or_else(|| content[0]["text"].as_str())
+        .unwrap();
+    let (_, tail) = text
+        .split_once(" accepted_at=\"")
+        .expect("输入应包含接受时间");
+    let (at, _) = tail.split_once("\">").expect("接受时间属性应闭合");
+    let utc: chrono::DateTime<Utc> = at.parse().expect("接受时间应为 RFC 3339");
+    assert_eq!(utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), at);
+    format!("<lattice-context channel=\"{channel}\" accepted_at=\"{at}\">")
+}
+
 fn test_base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -4118,7 +4196,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&user_msg1["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -4174,7 +4252,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&user_msg2["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -4214,7 +4292,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&msgs_arr3.last().unwrap()["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -4280,7 +4358,7 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
             serde_json::json!([
                 {
                     "type": "text",
-                    "text": "<lattice-context channel=\"im/telegram:7001\">"
+                    "text": context_open(&last_user["content"], "im/telegram:7001")
                 },
                 {
                     "type": "image_url",
@@ -4330,11 +4408,11 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     let last_user7 = msgs_arr7.last().unwrap();
     assert_eq!(last_user7["role"], "user");
+    let open = context_open(&last_user7["content"], "im/telegram:7001");
+    let expected = format!("{open}\n总结以上全部图片\n</lattice-context>");
     assert!(
-        last_user7["content"]
-            == "<lattice-context channel=\"im/telegram:7001\">\n总结以上全部图片\n</lattice-context>"
-            || last_user7["content"]
-                == serde_json::json!([{"type": "text", "text": "<lattice-context channel=\"im/telegram:7001\">\n总结以上全部图片\n</lattice-context>"}]),
+        last_user7["content"] == expected
+            || last_user7["content"] == serde_json::json!([{"type": "text", "text": expected}]),
         "第 7 轮末尾用户消息正文必须为包裹 channel 后的“总结以上全部图片”，实际: {}",
         last_user7["content"]
     );
@@ -4495,7 +4573,7 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&user_msg1["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -4549,7 +4627,7 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&user_msg2["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -4597,7 +4675,7 @@ async fn submits_static_and_thumbnail_stickers_and_rejects_missing_or_invalid_th
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&user_msg3["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -5537,7 +5615,7 @@ async fn merges_out_of_order_album_batches_after_600ms_and_acks_atomically_after
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&last_user["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -7932,7 +8010,7 @@ async fn replays_im_persisted_blobs_when_local_client_continues_same_session() {
         serde_json::json!([
             {
                 "type": "text",
-                "text": "<lattice-context channel=\"im/telegram:7001\">"
+                "text": context_open(&req1["messages"].as_array().unwrap().last().unwrap()["content"], "im/telegram:7001")
             },
             {
                 "type": "image_url",
@@ -7998,11 +8076,12 @@ async fn replays_im_persisted_blobs_when_local_client_continues_same_session() {
         );
         let last_user = msgs_arr.last().unwrap();
         assert_eq!(last_user["role"], "user");
+        let open = context_open(&last_user["content"], "cli");
+        let expected =
+            format!("{open}\n终端 CLI 纯文本续发：请结合上一轮图片回答\n</lattice-context>");
         assert!(
-            last_user["content"]
-                == "<lattice-context channel=\"cli\">\n终端 CLI 纯文本续发：请结合上一轮图片回答\n</lattice-context>"
-                || last_user["content"]
-                    == serde_json::json!([{"type": "text", "text": "<lattice-context channel=\"cli\">\n终端 CLI 纯文本续发：请结合上一轮图片回答\n</lattice-context>"}]),
+            last_user["content"] == expected
+                || last_user["content"] == serde_json::json!([{"type": "text", "text": expected}]),
             "末尾用户消息应为 LocalClient 提交的纯文本续发内容，实际: {}",
             last_user["content"]
         );
@@ -8996,6 +9075,7 @@ async fn startup_syncs_private_chat_command_menu_without_blocking_polling_and_re
             "/cancel — 取消当前绑定会话正在执行的轮次",
             "/status — 查看当前绑定会话的状态与设置",
             "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/timezone — 查看或设置时区，例如 /timezone Asia/Shanghai",
             "/help — 显示命令说明",
         ],
         "setMyCommands 在途阻塞期间，/help 仍应立即返回统一命令说明"

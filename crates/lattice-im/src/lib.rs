@@ -19,6 +19,7 @@ mod redact;
 mod reply;
 mod telegram;
 mod telegram_http;
+mod timezone;
 mod usage;
 
 #[cfg(test)]
