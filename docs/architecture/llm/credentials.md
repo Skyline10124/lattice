@@ -44,11 +44,11 @@ status: active
 }
 ```
 
-- **权限。** 文件与所在目录经 `lattice-store` 的 `PrivateDirectory` 核验，属于当前有效用户。配置目录（默认 `~/.lattice`）新建时为 0700，`auth.json` 为 0600；二者都不能向同组或其他用户开放（`mode & 0o077 == 0`，只读如 0500、0400 允许读取）。属主不符、权限更宽、符号链接或非普通文件时，后台拒绝使用并说明原因，不自动修改。目录不满足时，`lattice auth set` 与需要 key 的提交被拒绝。
-- **写入。** 后台进程内串行写入，经 `PrivateDirectory` 执行：先在同目录写临时文件（0600）并 fsync，发布前复核当前目标不是坏权限、符号链接或特殊文件，再改名替换，最后 fsync 目录。
-- **大小。** 文件最多 1 MiB；单个 key 1～16,384 字节，不含控制字符。
+- **权限。** 文件与所在目录须属于当前有效用户，且不向同组或其他用户开放；配置目录（默认 `~/.lattice`）新建为 0700，`auth.json` 为 0600。属主不符、权限更宽、符号链接或非普通文件时，后台拒绝使用并说明原因，不自动修改。目录不满足时，`lattice auth set` 与需要 key 的提交被拒绝。
+- **写入。** 后台进程内串行写入，经临时文件改名原子替换；发布前复核当前目标不是坏权限、符号链接或特殊文件。
+- **大小。** 文件与 key 的长度上限见[限制](README.md#限制)；key 不含控制字符。
 - **严格解析。** 不认识的 `version` 或结构错误时整个文件无效，所有需要凭据的操作按配置错误拒绝；`lattice auth status` 将依赖凭据的 provider 标为 `invalid` 并报告文件错误。`"vertex"` 键只接受 `"type": "vertex"`，其中 `account` 与 `tokens` 同存同省（未登录或登出后二者一并省略），`project`、`location` 与 `quota_project` 按[客户端材料与项目边界](#客户端材料与项目边界)校验。
-- **不外泄。** 凭据不进入会话库、会话设置、日志、诊断、公开 DTO 或 Debug 输出。模型请求、OAuth 认证与配置拒绝的文本脱敏统一委托 [`lattice-redact`](../sanitization.md)：`auth.json` 中的全部秘密值（含 `vertex` 的 `client_id`、`client_secret`、`account.subject` 与全部 token）均纳入已知凭据列表，模型请求与 OAuth 诊断使用无长度门槛替换加全量形状规则（`provider_request_id` 采用 `ExplicitOnly` 豁免不透明长串兜底），配置拒绝采用 `MinChars(8)` 门槛，见[文本脱敏与诊断规整](../sanitization.md)与[配置拒绝的原因](../session/acceptance.md#配置拒绝的原因)。
+- **不外泄。** 凭据不进入会话库、会话设置、日志、诊断、公开 DTO 或 Debug 输出。`auth.json` 中的全部秘密值（含 `vertex` 的 `client_id`、`client_secret`、`account.subject` 与全部 token）都纳入已知凭据，模型请求、OAuth 认证与配置拒绝的文本由 [`lattice-redact`](../sanitization.md) 脱敏，各处策略见[文本脱敏与诊断规整](../sanitization.md)与[配置拒绝的原因](../session/acceptance.md#配置拒绝的原因)。
 - **认证隔离。** LATTICE 不使用 ADC 默认发现链：不读取本机 ADC 文件与 GCP 相关环境变量，不访问 GCE metadata server，也不调用 `gcloud`；Vertex 只使用 `auth.json` 中的 OAuth client 与登录态。
 
 ### 凭据命令
@@ -61,15 +61,13 @@ status: active
 | `lattice auth remove <provider>` | 删除该 provider 的 key；对 `chatgpt` 先按[登出](#登出)处理，再删除 `client_id` 与账号信息，保留 host ID；对 `vertex` 有 token 时先按 [Vertex 登出与移除](#vertex-登出与移除)尝试远端撤销，再删除整条 `vertex` 记录（含 `client_id`、`client_secret`） |
 | `lattice auth login <chatgpt\|vertex>` | 对应内置 OAuth provider 的登录流程，见 [Sign in with ChatGPT](#sign-in-with-chatgpt) 与 [Vertex AI OAuth](#vertex-ai-oauth) |
 | `lattice auth logout <chatgpt\|vertex>` | 对应内置 OAuth provider 的登出流程 |
-| `lattice auth status` | 每个已注册 provider 的[可用性状态](models.md#可用性判定)：`ready`、`unconfigured`（附所缺要求 `declaration`、`api_key`、`chatgpt_login`、`vertex_client` 或 `vertex_login`）或 `invalid`（`auth.json` 无效及原因），以及后台按自身实际 `<config_dir>/providers.toml` 生成并随 `ProviderAuthStatus.diagnostic` 下发的操作提示（`ready` 时省略）；已登录的 `chatgpt` 与 `vertex` 另给账号邮箱与 access token 的到期时间。前端直接展示后台下发的 `diagnostic`，不在本地拼接配置路径；响应不返回凭据本身 |
+| `lattice auth status` | 每个已注册 provider 的[可用性状态](models.md#可用性判定)，以及后台按自身实际 `<config_dir>/providers.toml` 生成并随 `ProviderAuthStatus.diagnostic` 下发的操作提示（`ready` 时省略），前端直接展示，不在本地拼接配置路径；已登录的 `chatgpt` 与 `vertex` 另给账号邮箱与 access token 的到期时间；响应不返回凭据本身 |
 
 只有 `auth` 为 `bearer`、`x-api-key`、`x-goog-api-key` 或 `oauth:vertex`（内置 `vertex`）的 provider 能 `set`。
 
 `chatgpt` 与 `vertex` 的 logout 与 remove 都返回远端撤销状态：`confirmed`（撤销已确认）、`unconfirmed`（本地已清理，远端撤销未确认）或 `not_needed`（没有 token，无需撤销）。撤销只尝试一次，未确认时提示用户到对应账号权限设置页面断开。remove 另给 `removed`：是否存在被移除的凭据材料（`chatgpt` 仅有 host ID 时为 false；`vertex` 存在 client 材料或 token 时为 true）。API key 删除仍只报告 `removed`。本地清理失败按错误返回，不能用撤销状态代替成功确认。
 
 登录的授权 URL 只交给专用交互界面，打开浏览器失败或无头时写入 stderr；粘贴输入不回显，Ctrl-C 或输入结束取消登录。`--json` 只输出最终的非敏感结果，登录取消退出 2；授权 URL、回调 URL 和 token 不进入日志或最终 JSON。连接交换和停止顺序由[会话合同](../session/operations.md#凭据命令与私有交换)维护。
-
-原顶层命令 `lattice doctor` 只诊断环境变量与工作区 `.env` 中的凭据与 endpoint 来源，随这两个来源一起删除；按别名解析 endpoint 的 `lattice resolve` 随别名表一起删除；provider 可用性状态由 `lattice auth status` 给出，模型候选与可用性由 `lattice models` 给出。
 
 ## Sign in with ChatGPT
 
@@ -94,7 +92,7 @@ SIWC 按 OpenAI 的[开源工具接入方式](https://developers.openai.com/siwc
 ### 刷新
 
 - 有效期取 token 响应的 `expires_in`，换算成 `expires_at` 保存，不写死。
-- 凭据模块在每次使用 access token 之前检查：剩余有效期短于 300 秒（包括已经过期）时，先刷新并写回，再返回可用的 token。推理请求与账号模型列表请求都经同一个取 token 入口，调用方不接触到期时间，也没有单独的刷新入口。准入、`auth status` 与档位查询不用 token，不触发刷新；接受 Turn 时只确认已经登录。不设定时刷新。
+- 凭据模块在每次使用 access token 之前检查：剩余有效期短于 300 秒（包括已经过期）时，先刷新并写回，再返回可用的 token，并发请求合并为一次刷新；access token 的实际有效期约 1 小时，余量覆盖发请求的时间与时钟偏差。推理请求与账号模型列表请求都经同一个取 token 入口，调用方不接触到期时间，也没有单独的刷新入口。准入、`auth status` 与档位查询不用 token，不触发刷新；接受 Turn 时只确认已经登录。不设定时刷新。
 - 刷新用保存的 `client_id` 与 refresh token 请求 token 端点。成功后 access token、到期时间、scope 与新的 refresh token 一起写回 `auth.json`。
 - 刷新不校验或替换响应中的 `id_token`，保留登录时验证并保存的那份，供再次登录的 `id_token_hint` 与账号身份使用。
 - 同一时刻需要刷新的多个请求只发起一次刷新，其余等它的结果。
@@ -105,24 +103,24 @@ SIWC 按 OpenAI 的[开源工具接入方式](https://developers.openai.com/siwc
 
 ### 登出
 
-撤销 refresh token 后删除 access、refresh 与 id token，保留 `client_id`、账号信息、host ID 与账号目录缓存，供再次登录复用。撤销返回空的 HTTP 200 即成功；撤销未确认时仍删除这些 token，并告诉用户远端撤销未确认。remove 另删除注册、账号和目录缓存，保留 host ID；同一后台会拒绝清理后的旧目录请求发布缓存。
+撤销 refresh token 后删除 access、refresh 与 id token，保留 `client_id`、账号信息、host ID 与账号目录缓存，供再次登录复用。撤销返回空的 HTTP 200 即成功；撤销未确认时仍删除这些 token，并告诉用户远端撤销未确认。remove 另删除注册、账号和目录缓存，保留 host ID。已清理的登录状态不会被在途的登录或刷新写回；同一后台会拒绝清理后的旧目录请求发布缓存。
 
 ### 账号模型列表
 
-- 经统一的 `access_token()` 入口取得可用 token，请求固定 `GET https://api.openai.com/v1/models`。响应读取 `models[]`，只保留 `visibility` 为 `list` 的项，以 `slug` 作为模型名、`display_name` 作为显示名。连接复用网关的 TLS 根、地址固定、禁代理和禁重定向约束，不增加目录重试循环。
+- 经取 token 入口得到可用 token，请求固定 `GET https://api.openai.com/v1/models`。响应读取 `models[]`，只保留 `visibility` 为 `list` 的项，以 `slug` 作为模型名、`display_name` 作为显示名。连接沿用网关的 TLS 根、地址固定、禁代理和禁重定向约束，不增加目录重试循环。
 - 在登录保存成功、后台元数据自动刷新、`lattice models refresh` 时拉取；普通候选查询包含 chatgpt 且没有合法目录时也补拉。未登录不联网。登录即使已有目录也刷新；有合法旧目录时查询只读本地，合法空列表表示当前没有可列出的模型。
-- 缓存位于配置目录下的 `cache/chatgpt-models.json`，包含 `version = 1`、UTC RFC3339 的 `fetched_at` 与 `models` 数组，各模型仅含 `slug`、`display_name`。缓存不绑定账号；换账号须先 remove，logout 保留。发布沿用 models.dev 的同目录临时文件、文件同步和改名替换。
+- 缓存位于配置目录下的 `cache/chatgpt-models.json`，含 `version = 1`、`fetched_at` 与各模型的 `slug`、`display_name`。缓存不绑定账号；换账号须先 remove，logout 保留。发布与 models.dev 缓存一样原子替换。
 - 列出的 slug 使用模型 ID 的共同校验，显示名非空且不含控制字符；非法或重复 ID、坏结构和未知缓存版本使本次目录无效。拉取失败保留旧缓存；不存在或损坏的缓存按缺目录处理。合法空列表仍缓存并记录成功时间。
 - 推理档位、限制与价格按同名模型取 `openai` 条目的元数据，再按字段应用 `chatgpt` 手写覆盖。账号目录只限定普通候选集合，不成为请求准入白名单。
 
 ### 请求与错误
 
 - 请求 `POST https://api.openai.com/v1/responses`，`store: false`、`stream: true`；`response.completed` 正常完成；`response.incomplete` 的 `max_output_tokens`、`content_filter` 按[适配器职责](protocols.md#适配器的职责)保存回复并映射 finish_reason，其他原因、`response.failed` 与流中断按错误停止。
-- HTTP 429 且错误码为 `subscription_sharing_usage_limit_exceeded`，以及流中 `response.failed` 的同一码，均按不可重试的 provider 错误处理，优先于 `x-should-retry` 等重试提示。client/transport 统一分类并提示到 ChatGPT 设置查看用量，保留实际 HTTP 状态码、错误码与 request ID；协议适配器只翻译事件。其他 `subscription_sharing_*` 码沿用现有错误规则。
+- HTTP 429 且错误码为 `subscription_sharing_usage_limit_exceeded`，以及流中 `response.failed` 的同一码，均按不可重试的 provider 错误处理，优先于 `x-should-retry` 等重试提示；提示到 ChatGPT 设置查看用量，诊断保留实际 HTTP 状态码、错误码与 request ID。其他 `subscription_sharing_*` 码沿用现有错误规则。
 
 ## Vertex AI OAuth
 
-Vertex AI OAuth 按 Google [OAuth 2.0 for Native / Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app) 规范登录，只用于内置 provider `vertex`，独立于 ChatGPT 的动态注册流程；令牌的单飞刷新、代次保护、登出清理与停止排空与 SIWC 共用同一份生命周期实现。
+Vertex AI OAuth 按 Google [OAuth 2.0 for Native / Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app) 规范登录，只用于内置 provider `vertex`，独立于 ChatGPT 的动态注册流程；令牌刷新的并发合并、清理后拒绝在途写回、登出清理与停止排空与 SIWC 共用同一份生命周期实现，其中刷新与清理后的写回规则分别见 SIWC 的[刷新](#刷新)与[登出](#登出)。
 
 ### 客户端材料与项目边界
 
@@ -138,17 +136,17 @@ Vertex AI OAuth 按 Google [OAuth 2.0 for Native / Desktop Apps](https://develop
 - **前置。** `auth.json` 中已有 `"vertex"` 的 client 材料；缺失时直接失败并提示 `lattice auth set vertex`。
 - **授权。** PKCE（S256）加 `state` 与 OIDC `nonce`；回调落在 `127.0.0.1` 的临时端口，或由前端粘贴回调 URL。申请 `openid email` 与只读云 scope `cloud-platform.read-only`。
 - **验证。** 换码后用 Google JWKS 验证 ID token 的签名、issuer、audience、`nonce` 与有效期，并核对已授予的云 scope；网络沿用网关的 TLS 根、地址固定、禁代理与禁重定向约束。
-- **保存。** 通过验证后原子写入 `account` 与 `tokens`，保留 client 与项目配置；换码、回调或验证失败不改写已有凭据。`AuthLoginOutcome::SignedIn.catalog` 省略：Vertex 使用 `models.dev` 的 `google-vertex` 与手写元数据，不拉取账号私有目录。
+- **保存。** 通过验证后原子写入 `account` 与 `tokens`，保留 client 与项目配置；换码、回调或验证失败不改写已有凭据。登录结果不带账号目录：Vertex 使用 `models.dev` 的 `google-vertex` 与手写元数据，不拉取账号私有目录。
 
 ### Vertex 刷新
 
-- 每次模型请求前取得 access token：剩余有效期短于 300 秒（含已过期）时刷新，并发请求合并为一次；准入、`auth status` 与档位查询不触发刷新。
+取 token 与刷新触发的规则同 [SIWC 的刷新](#刷新)；Vertex 没有账号模型列表，只有模型请求取 token。差异如下：
+
 - Google 刷新响应通常省略 `refresh_token`：带新值时替换，未带时保留原值；登录时保存的 `id_token` 与 `account` 不被刷新替换。
 - 失败分类：
   - `invalid_grant`：清除 `account` 与 `tokens`，保留 client 材料，按不可重试的认证错误停止，提示重新登录；
   - `invalid_client`、`unauthorized_client`：保留材料，按不可重试错误停止，提示重新执行 `lattice auth set vertex`；
   - 网络故障、超时与 5xx：保留凭据，按可重试的 provider 错误交协调层重试。
-- 与登出、移除共用代次保护：已清理的登录状态不会被在途的登录或刷新写回。
 
 ### Vertex 登出与移除
 

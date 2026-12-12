@@ -39,7 +39,7 @@ provider 配置、凭据与模型元数据是用户级的全局状态，由后�
 | 部分 | 负责的工作 |
 | --- | --- |
 | 请求网关（`lattice-llm`） | 对外唯一的模型请求入口：调用方给出 provider `id`、模型 `id`、推理档位、对话与工具定义、SessionId 及取消与 deadline，得到流式事件、用量与费用估算；并提供无凭据的模型档位能力查询（`model_supported_efforts`）。协议适配、注册表、元数据、凭据与可用性判定都在网关内部 |
-| 协议适配器（网关内部） | 按协议与 features 构造请求、解析流式事件、换算用量；把线上事件翻译为部件增量，交给回复组装 |
+| 协议适配器（网关内部） | 按协议与 features 构造请求、解析流式事件、换算用量；把线上事件翻译为部件增量，交给回复累积器 |
 | provider 注册表（网关内部） | 合并内置表与 `providers.toml`，记录声明事实并校验字段，按 `id` 找到 provider |
 | 元数据（网关内部） | 合并内置快照、缓存与 `providers.toml` 中手写的元数据；后台定时刷新缓存 |
 | 凭据库（网关内部） | 读写 `auth.json`；SIWC 与 Vertex AI OAuth 的登录、刷新与撤销 |
@@ -67,15 +67,14 @@ provider 配置、凭据与模型元数据是用户级的全局状态，由后�
 | 对象 | 限制 | 依据 |
 | --- | --- | --- |
 | `providers.toml` | 最多 1 MiB；文件中的 provider 表最多 256 个（覆盖内置 provider 的表也算），每个 provider 手写的模型最多 1,024 个 | 实现常量，防止异常文件占用内存 |
-| `auth.json` | 最多 1 MiB；key 1～16,384 字节 | 沿用现有连接材料的 key 上限 |
+| `auth.json` | 最多 1 MiB；key 1～16,384 字节 | 实现常量 |
 | models.dev 拉取 | 响应最多 32 MiB，30 秒内读完 | 2026-10-24 的 `api.json` 约 5.9 MB |
 | ChatGPT 账号目录 | GET 响应最多 32 MiB，连接准备至读完不超过 30 秒；本地缓存读取和发布最多 32 MiB | 复用元数据拉取边界；凭据刷新沿用自身时限 |
-| OAuth 刷新余量 | 剩余有效期短于 300 秒时刷新 | SIWC 与 Vertex AI OAuth 的 access token 有效期均为 1 小时；余量覆盖发请求的时间与时钟偏差 |
 
 Turn deadline 的范围由[会话合同](../session/concurrency.md#输入与传输限制)维护。
 
 ## 依据与承接
 
-内置表与 features 的依据：OpenAI [推理](https://developers.openai.com/api/docs/guides/reasoning)与[缓存](https://developers.openai.com/api/docs/guides/prompt-caching)，OpenAI SIWC [登录](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)、[账户与会话](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)、[模型与推理](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)、[错误与恢复](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)，Google [Interactions API](https://ai.google.dev/api/interactions-api) 与 [generateContent](https://ai.google.dev/api/generate-content)，xAI [推理](https://docs.x.ai/docs/guides/reasoning)，Mistral [推理](https://docs.mistral.ai/capabilities/reasoning/)，DeepSeek [思考模式](https://api-docs.deepseek.com/guides/thinking_mode)与[上下文缓存](https://api-docs.deepseek.com/guides/kv_cache)，Kimi [思考模型](https://platform.kimi.ai/docs/guide/use-kimi-k2-thinking-model)，Z.ai [思考模式](https://docs.z.ai/guides/capabilities/thinking-mode)，智谱 [思考模式](https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode)，阿里云 [深度思考](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)、[上下文缓存](https://www.alibabacloud.com/help/en/model-studio/context-cache)与 [OpenAI 兼容](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope)，MiniMax [国际站](https://platform.minimax.io/docs/api-reference/text-anthropic-api)与[国内站](https://platform.minimax.cn/docs/api-reference/text-anthropic-api)，硅基流动 [推理](https://docs.siliconflow.cn/cn/userguide/capabilities/reasoning)，OpenRouter [推理](https://openrouter.ai/docs/use-cases/reasoning-tokens)，Groq [推理](https://console.groq.com/docs/reasoning)，均于 2026-10-25 查阅。火山方舟的推理参数没有取得官方文档，`volcengine` 的 features 与 Anthropic 兼容厂商的缓存支持在实现时核对，结论写回本表。
+内置表与 features 的依据：OpenAI [推理](https://developers.openai.com/api/docs/guides/reasoning)与[缓存](https://developers.openai.com/api/docs/guides/prompt-caching)，OpenAI SIWC [登录](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)、[账户与会话](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)、[模型与推理](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)、[错误与恢复](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)，Google [Interactions API](https://ai.google.dev/api/interactions-api) 与 [generateContent](https://ai.google.dev/api/generate-content)，xAI [推理](https://docs.x.ai/docs/guides/reasoning)，Mistral [推理](https://docs.mistral.ai/capabilities/reasoning/)，DeepSeek [思考模式](https://api-docs.deepseek.com/guides/thinking_mode)与[上下文缓存](https://api-docs.deepseek.com/guides/kv_cache)，Kimi [思考模型](https://platform.kimi.ai/docs/guide/use-kimi-k2-thinking-model)，Z.ai [思考模式](https://docs.z.ai/guides/capabilities/thinking-mode)，智谱 [思考模式](https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode)，阿里云 [深度思考](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)、[上下文缓存](https://www.alibabacloud.com/help/en/model-studio/context-cache)与 [OpenAI 兼容](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope)，MiniMax [国际站](https://platform.minimax.io/docs/api-reference/text-anthropic-api)与[国内站](https://platform.minimax.cn/docs/api-reference/text-anthropic-api)，硅基流动 [推理](https://docs.siliconflow.cn/cn/userguide/capabilities/reasoning)，OpenRouter [推理](https://openrouter.ai/docs/use-cases/reasoning-tokens)，Groq [推理](https://console.groq.com/docs/reasoning)，均于 2026-10-25 查阅。火山方舟的推理参数没有取得官方文档，`volcengine` 的 features 与 Anthropic 兼容厂商的缓存支持尚无官方依据。
 
 决策理由见 [ADR 0010](../../adr/0010-protocol-adapters-and-configured-providers.md)；局部细则由 [`lattice-llm`](../../../crates/lattice-llm/AGENTS.md) 入口承接。
