@@ -14,8 +14,8 @@ use std::{
 
 use chrono::Utc;
 use lattice_ipc::{
-    ConfigureRequest, ConfigureSession, ConflictReason, LocalError, LocalErrorKind, SessionId,
-    TurnId, TurnLookup, TurnRequest, UserInputPart,
+    CallerTimeZone, ConfigureRequest, ConfigureSession, ConflictReason, LocalError, LocalErrorKind,
+    SessionId, TurnId, TurnLookup, TurnRequest, UserInputPart,
 };
 use lattice_server::{InProcessTurn, Service};
 use lattice_store::StateLayout;
@@ -27,10 +27,12 @@ use tokio::{
 use crate::{
     album::{AlbumCollector, BufferedAlbumItem, ClosedAlbum, LATE_ALBUM_FRAGMENT_REPLY},
     command::{
-        ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY,
-        cancel_turn_and_format, describe_local_error, execute_cancel_command,
-        execute_status_command, execute_usage_command, help_reply, is_authorized_private_message,
-        is_not_found_or_uninitialized, parse_text_input,
+        INVALID_TIMEZONE_REPLY, ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY,
+        TimezoneAction, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format, describe_local_error,
+        execute_cancel_command, execute_status_command, execute_usage_command,
+        format_timezone_query_reply, format_timezone_updated_reply, help_reply,
+        is_authorized_private_message, is_not_found_or_uninitialized, parse_text_input,
+        parse_timezone_command,
     },
     config::TelegramGatewayConfig,
     identity::{ChatKey, InboundId, new_session_id, new_turn_id, telegram_channel},
@@ -1275,6 +1277,15 @@ impl GatewayRuntime {
                                         LedgerInboundAction::ResetBinding,
                                     );
                                 }
+                                ParsedInput::Command(ImCommand::Timezone) => {
+                                    self.enqueue_single_ledger_event(
+                                        inbound_id,
+                                        chat,
+                                        LedgerInboundAction::Timezone(parse_timezone_command(
+                                            &text,
+                                        )),
+                                    );
+                                }
                                 ParsedInput::Message => {
                                     self.enqueue_single_ledger_event(
                                         inbound_id,
@@ -1386,6 +1397,15 @@ impl GatewayRuntime {
                         &mut item.in_flight_guards,
                         item.primary_inbound_id,
                         item.chat,
+                    )
+                    .await
+                }
+                LedgerInboundAction::Timezone(action) => {
+                    self.handle_timezone_command(
+                        &mut item.in_flight_guards,
+                        item.primary_inbound_id,
+                        item.chat,
+                        action,
                     )
                     .await
                 }
@@ -1510,6 +1530,90 @@ impl GatewayRuntime {
             let _ = rt.clear_typing_cooldown_on_delivered(&chat, res).await;
         });
         true
+    }
+
+    async fn handle_timezone_command(
+        self: &Arc<Self>,
+        in_flight_guards: &mut [InFlightGuard],
+        inbound_id: InboundId,
+        chat: ChatKey,
+        action: TimezoneAction,
+    ) -> bool {
+        let reply = match action {
+            TimezoneAction::Query => {
+                let current = self.ledger.chat_timezone(&chat).await;
+                format_timezone_query_reply(current.as_ref())
+            }
+            TimezoneAction::Invalid => INVALID_TIMEZONE_REPLY.to_owned(),
+            TimezoneAction::Set(tz) => {
+                if !self
+                    .persist_timezone_update(inbound_id.clone(), chat.clone(), Some(tz.clone()))
+                    .await
+                {
+                    return false;
+                }
+                format_timezone_updated_reply(Some(&tz))
+            }
+            TimezoneAction::Clear => {
+                if !self
+                    .persist_timezone_update(inbound_id.clone(), chat.clone(), None)
+                    .await
+                {
+                    return false;
+                }
+                format_timezone_updated_reply(None)
+            }
+        };
+        self.ack_update(&inbound_id);
+        clear_all_guards(in_flight_guards);
+
+        let rt = Arc::clone(self);
+        self.spawn_tracked(async move {
+            let res =
+                send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone()).await;
+            let _ = rt.clear_typing_cooldown_on_delivered(&chat, res).await;
+        });
+        true
+    }
+
+    async fn persist_timezone_update(
+        &self,
+        inbound_id: InboundId,
+        chat: ChatKey,
+        timezone: Option<lattice_ipc::IanaTimeZone>,
+    ) -> bool {
+        let mut backoff = INITIAL_RECOVERY_BACKOFF;
+        let mut stop = self.shutdown_rx.clone();
+        loop {
+            if self.is_stopping() {
+                return false;
+            }
+            match self
+                .ledger
+                .record_timezone(
+                    inbound_id.clone(),
+                    chat.clone(),
+                    timezone.clone(),
+                    Utc::now(),
+                )
+                .await
+            {
+                Ok(()) => return true,
+                Err(LedgerError::PublicationClosed) => return false,
+                Err(err) => {
+                    tracing::warn!(
+                        chat = %chat,
+                        error = %err,
+                        "写入 /timezone 台账记录失败，保持单对话队首退避重试"
+                    );
+                    tokio::select! {
+                        _ = wait_stop_signal(&mut stop) => return false,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = backoff.saturating_mul(2).min(MAX_RECOVERY_BACKOFF);
+                }
+            }
+        }
     }
 
     async fn handle_turn_parts(
@@ -1684,16 +1788,24 @@ impl GatewayRuntime {
         turn_id: TurnId,
         parts: Vec<UserInputPart>,
     ) -> Result<InProcessTurn, LocalError> {
+        let timezone = self
+            .ledger
+            .chat_timezone(chat)
+            .await
+            .map(CallerTimeZone::user);
         self.service
-            .submit(TurnRequest::single(
-                turn_id,
-                session_id,
-                self.config.workspace.clone(),
-                telegram_channel(chat),
-                parts,
-                None,
-                None,
-            ))
+            .submit(
+                TurnRequest::single(
+                    turn_id,
+                    session_id,
+                    self.config.workspace.clone(),
+                    telegram_channel(chat),
+                    parts,
+                    None,
+                    None,
+                )
+                .with_timezone(timezone),
+            )
             .await
     }
 
@@ -1973,6 +2085,7 @@ impl GatewayRuntime {
 
 enum LedgerInboundAction {
     ResetBinding,
+    Timezone(TimezoneAction),
     SubmitMessage(String),
     SubmitMedia(Vec<IncomingMediaItem>),
 }

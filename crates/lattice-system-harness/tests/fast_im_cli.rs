@@ -831,7 +831,7 @@ fn fast_im_ledger_version_incompatible_reload_and_upgrade_ledger() {
             return Err("被拒的 `--json im reload --upgrade-ledger` 不得改动台账".into());
         }
 
-        // 4. `lattice im reload --upgrade-ledger` 原地升级 v1 -> v2、写 0600 副本、保留绑定并立即挂载成功
+        // 4. `lattice im reload --upgrade-ledger` 原地升级 v1 -> v3、写 0600 副本、保留绑定并立即挂载成功
         let upgraded = run_cli(
             &world,
             &driver,
@@ -843,7 +843,7 @@ fn fast_im_ledger_version_incompatible_reload_and_upgrade_ledger() {
         assert_exit_code(&upgraded, 0).map_err(|e| e.to_string())?;
         let backup_path = world.session_store_dir().join("im/ledger.v1.bak");
         let expected_stdout = format!(
-            "IM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\nIM：已挂载\n",
+            "IM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\nIM：已挂载\n",
             backup_path.display()
         );
         if String::from_utf8_lossy(&upgraded.stdout) != expected_stdout {
@@ -872,10 +872,13 @@ fn fast_im_ledger_version_incompatible_reload_and_upgrade_ledger() {
         let new_ledger: serde_json::Value =
             serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if new_ledger["version"] != 2
+        if new_ledger["version"] != 3
             || new_ledger["bindings"]["tg:42"] != "01960000000070008000000000000042"
+            || new_ledger["timezones"] != serde_json::json!({})
         {
-            return Err(format!("升级后 v2 台账应保留全部绑定，实际：{new_ledger}"));
+            return Err(format!(
+                "升级后 v3 台账应保留全部绑定并含空 timezones，实际：{new_ledger}"
+            ));
         }
 
         let status_after = run_cli(

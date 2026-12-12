@@ -1,0 +1,23 @@
+{
+  "version": 3,
+  "bindings": {
+    "tg:3001": "01960000000070008000000000000005"
+  },
+  "timezones": {
+    "tg:3001": "Asia/Shanghai",
+    "tg:3002": "America/New_York"
+  },
+  "inbound": {
+    "tg:30": {
+      "phase": "accepted",
+      "chat": "tg:3001",
+      "session": "01960000000070008000000000000005",
+      "turn": "01960000-0000-4000-8000-000000000030"
+    },
+    "tg:31": {
+      "phase": "delivered",
+      "chat": "tg:3002",
+      "delivered_at": "2026-12-01T08:00:00Z"
+    }
+  }
+}

@@ -21,7 +21,7 @@ status: active
 | 平台凭据存储 | `<config_dir>/im/auth.json`，保存各平台访问密钥 | `lattice-server` | 按需读取；更新时串行写入并原子替换 |
 | 身份键 | 带小写平台前缀的发送者、对话与入站事件标识（如 `tg:12345`） | `lattice-im` | 平台原始标识在平台边界转换，贯穿授权、相册、绑定、台账与草稿 |
 | 相册收集器 | 每个对话当前开放的相册缓冲与近期已闭合的相册标识 | `lattice-im` | 只在当前实例内存中；收集期间不确认平台更新，闭合后入队 |
-| 台账 | `<state-root>/lattice/im/ledger`（`version == 2`）：对话当前绑定的会话，以及入站事件的相位（`Registered`、`Accepted`、`Merged`、`DeliveredTurn`、`DeliveredReset`） | `lattice-im` | 初始化时打开并清理过期条目，版本不符或损坏时拒绝打开且不覆盖；运行中每次状态变化原子落盘 |
+| 台账 | `<state-root>/lattice/im/ledger`（`version == 3`）：对话当前绑定的会话、私聊时区偏好（规范 IANA 时区名），以及入站事件的相位（`Registered`、`Accepted`、`Merged`、`DeliveredTurn`、`DeliveredReset`） | `lattice-im` | 初始化时打开并清理过期条目，版本不符或损坏时拒绝打开且不覆盖；运行中每次状态变化原子落盘 |
 | 平台确认游标 | 已接收更新与连续已确认前缀 | `lattice-im` | 只在当前实例内存中；新实例从头拉取，由台账与内存去重吸收重投 |
 | 活跃草稿与反馈状态 | 当前实例提交的在途轮次、单对话的草稿与 `typing` 节流 | `lattice-im` | 只在当前实例内存中；重新挂载或重启后，旧轮次不再推送草稿或 `typing` |
 
@@ -34,7 +34,7 @@ status: active
 | 平台凭据存储（`lattice-server`） | `ImAuthStore` 与零化的密钥包装 | 核验目录与文件权限，严格解析，串行写入；错误不回显秘密 | `ImAuthStore` 的读取、状态、写入与删除 |
 | CLI（`lattice-cli`） | 无持久状态 | `lattice im` 命令组与 `lattice daemon status` 的组件区块；凭据只从无回显终端或标准输入读取 | 见下文命令表 |
 | 配置读取（`lattice-im`） | 已校验的平台配置 | 只读读取配置与凭据，给出未启用、缺凭据、配置违规或就绪四种结果；不启动任务、不联网、不碰台账 | `prepare_im_gateway` |
-| 台账（`lattice-im`） | 绑定与入站事件相位 | 严格读取与原子落盘；格式查询与带副本的升级；按重投窗口清理 | `query_ledger_format`、`upgrade_ledger` |
+| 台账（`lattice-im`） | 绑定、私聊时区偏好与入站事件相位 | 严格读取与原子落盘；格式查询与带副本的升级；按重投窗口清理 | `query_ledger_format`、`upgrade_ledger` |
 | 相册与媒体（`lattice-im`） | 相册收集器 | 收集与闭合相册；下载前静态快筛、受控下载与文件头核验；按序组装图片与说明文字 | 模块内 |
 | 命令与提示（`lattice-im`） | 无持久状态 | 白名单授权、内置命令、不支持媒体与后台拒绝的提示、用量摘要、凭据脱敏 | 模块内 |
 | Telegram 客户端（`lattice-im`） | 确认游标与固定连接的 HTTP 客户端 | 解析更新、注册命令菜单、发送 `typing`、草稿与消息，下载文件；固定连接已校验的公网地址，只信任后台启动期根证书，不走代理、不跟随重定向 | 平台接口 `TelegramIo` |
@@ -75,8 +75,8 @@ status: active
 
 台账沿用与会话库相同的显式迁移原则，见[格式升级](storage.md#格式升级)与 [ADR 0015](../adr/0015-retain-sessions-across-store-format-upgrades.md)：
 
-- **打开时不迁移**：版本不是 `2` 时报 `UnsupportedVersion`（较旧时提示执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`，较新时提示安装最新版本），内容不合法时报 `Corrupt`；两种情况都不覆写原台账。
-- **转换登记表**：保留起点为版本 `1`，相邻版本的转换登记在 [`ledger/migrations.rs`](../../crates/lattice-im/src/ledger/migrations.rs)，支持转换或经维护者批准的硬切；当前已登记无损的 `1 -> 2`，保留全部绑定与入站条目。
+- **打开时不迁移**：版本不是 `3` 时报 `UnsupportedVersion`（较旧时提示执行 `lattice im reload --upgrade-ledger` 或 `lattice daemon restart`，较新时提示安装最新版本），内容不合法时报 `Corrupt`；两种情况都不覆写原台账。
+- **转换登记表**：保留起点为版本 `1`，相邻版本的转换登记在 [`ledger/migrations.rs`](../../crates/lattice-im/src/ledger/migrations.rs)，支持转换或经维护者批准的硬切；当前已登记无损的 `1 -> 2` 与 `2 -> 3`，保留全部绑定与入站条目。
 - **格式查询**只读：台账不存在时返回 `NotInitialized`，不创建目录；目录中已有与副本同名的条目时返回 `BackupExists`；同时列出其他版本的旧副本。
 - **升级**：先停止当前 IM 实例；在同目录保存 `0600` 副本 `ledger.v<原版本>.bak`；按转换链转换并严格校验后原子替换；成功后清理更早的副本，并在后台未停机时重新挂载 `"im"`。替换结果不确定时重新读取核实，报告已升级、未升级或结果未知；三种情况都保留全部副本，结果未知计入 `DaemonStatus.unconfirmed_operations`。
 - **入口**：`lattice daemon restart` 与 `install` 分别检查并升级会话库与 IM 台账，互不阻断，见[后台服务命令](session/operations.md#后台服务命令)；只处理台账时用 `lattice im reload --upgrade-ledger`，不需要重启后台。
@@ -124,19 +124,20 @@ status: active
 | 未压缩的图片文档（PNG、JPEG、WebP、GIF） | 与压缩图片相同；被平台转码为视频的动图不算 |
 | 其他媒体或空消息 | 不下载、不写台账，回复只支持文本、图片与贴纸；属于相册时，在相册闭合后整组回复一次 |
 
-- **命令识别**：内置命令只对纯文本匹配，图片与相册的说明文字即使写成 `/new` 也作为说明文字提交。`/new`、`/cancel`、`/status`、`/usage`、`/help` 须整条文本精确匹配；`/start` 可以带参数且参数被忽略。其他斜杠文本作为普通消息提交给模型。
+- **命令识别**：内置命令只对纯文本匹配，图片与相册的说明文字即使写成 `/new` 也作为说明文字提交。`/new`、`/cancel`、`/status`、`/usage`、`/help` 须整条文本精确匹配；`/timezone` 可不带参数（查询）或带单个参数（规范 IANA 时区名或 `clear`）；`/start` 可以带参数且参数被忽略。其他斜杠文本作为普通消息提交给模型。
 
 | 命令 | 写台账 | 行为 |
 | --- | --- | --- |
 | `/help`、`/start` | 否 | 回复内置命令说明，不建会话、不改绑定 |
-| `/new` | 是（`DeliveredReset`） | 按对话队列顺序，在同一次台账写入中清除该对话的会话绑定并登记本事件；旧会话的在途轮次照常收尾 |
+| `/new` | 是（`DeliveredReset`） | 按对话队列顺序，在同一次台账写入中清除该对话的会话绑定并登记本事件，保留该对话的时区偏好；旧会话的在途轮次照常收尾 |
+| `/timezone` | 设置或清除时写（`DeliveredReset`）；查询与非法参数不写 | 按对话队列顺序查看、设置或清除该对话的规范 IANA 时区偏好（如 `/timezone Asia/Shanghai`、`/timezone clear`），不创建会话、不触发推理；配置存在时该对话后续提交携带 `timezone_source="user"`，见[上下文时间与时区](session/conversation.md#上下文时间与时区) |
 | `/cancel` | 否 | 取消绑定会话当前正在执行的一轮（无论由 IM、CLI 或 TUI 发起），回复已取消、已结束或结果未知；没有进行中的轮时如实回复 |
 | `/status` | 否 | 回复绑定会话的身份、执行状态、agent、模型与推理档位；没有绑定时如实回复 |
 | `/usage` | 否 | 回复四行用量摘要：轮数、用过的模型、当前路径合计与全会话合计；计数的显示同 [`session usage`](session/operations.md#当前路径的用量查询)，费用按[费用估算](llm/usage.md#费用估算)，缓存命中率同 [statusline](tui/layout.md#statusline) |
 
-`/cancel`、`/status`、`/usage` 与 `/new` 到达时，若该对话有开放的相册，先闭合它入队。
+`/cancel`、`/status`、`/usage`、`/timezone` 与 `/new` 到达时，若该对话有开放的相册，先闭合它入队。
 
-- **命令菜单同步**：每个网关实例打开台账、进入运行后，在后台任务中把 `/new`、`/cancel`、`/status`、`/usage`、`/help` 注册为 Telegram 私聊命令菜单（`/start` 不注册）。暂时性错误退避重试直至成功，永久性错误记录告警后停止；同步不阻塞轮询，失败也不影响挂载状态。
+- **命令菜单同步**：每个网关实例打开台账、进入运行后，在后台任务中把 `/new`、`/cancel`、`/status`、`/usage`、`/timezone`、`/help` 注册为 Telegram 私聊命令菜单（`/start` 不注册）。暂时性错误退避重试直至成功，永久性错误记录告警后停止；同步不阻塞轮询，失败也不影响挂载状态。
 
 ## 流程
 
@@ -160,7 +161,7 @@ sequenceDiagram
     alt 首次绑定或绑定的草稿会话已不存在
         IM->>SV: configure(New)
     end
-    IM->>SV: submit(trigger_channel="im/telegram:<chat_id>")
+    IM->>SV: submit(trigger_channel="im/telegram:<chat_id>", timezone=user?)
     SV-->>IM: InProcessTurn
     IM->>LG: 首条改为 Accepted
     IM->>TG: sendRichMessageDraft（尚无可见正文时推送思考块，带停止按钮）
@@ -187,7 +188,7 @@ sequenceDiagram
 3. **落账、提交与拒绝提示**
    - 单条消息登记一条 `Registered`；相册在同一次原子写入中把最小 `update_id` 登记为 `Registered`、其余登记为 `Merged`。落盘后再确认平台。
    - 绑定的会话已不存在时，用台账中的同一会话与轮次身份重新 `configure(New)` 并提交。
-   - 同一对话的消息、相册与 `/new` 串行得出准入结果，不同对话并行；准入后立即放行队列，观察与回复在子任务中进行。执行期间同一对话的下一条消息被后台以 `Busy` 拒绝时，回复正在忙并提示 `/cancel`。
+   - 同一对话的消息、相册、`/timezone` 与 `/new` 串行得出准入结果，不同对话并行；准入后立即放行队列，观察与回复在子任务中进行。执行期间同一对话的下一条消息被后台以 `Busy` 拒绝时，回复正在忙并提示 `/cancel`。
    - 后台因模型不支持图片、超过本地请求体预算或远端 `HTTP 413` 拒绝时，无论发生在准入、实时轮次还是恢复补发，都回复脱敏原因，并提示减少图片、发送 `/new`，或在终端用 `lattice session context-op` 精简、`lattice session rewind` 退回。
    - 会话库格式版本不符时，按较旧或较新分别提示执行 `lattice daemon restart` 或安装最新版本。
 4. **准入结果不明与启动恢复**
@@ -213,7 +214,8 @@ sequenceDiagram
 stateDiagram-v2
     [*] --> Registered: 文本、单图或相册首条分片原子写入台账（首次同时绑定会话）
     [*] --> Merged: 相册其余分片随首条在同一次原子写入中落账
-    [*] --> DeliveredReset: /new 原子清除绑定并写入台账
+    [*] --> DeliveredReset: /new 或 /timezone 设置/清除原子更新台账并登记
+
     Registered --> Accepted: 提交成功，或恢复时查到已接受
     Registered --> DeliveredTurn: 提交被明确拒绝，或恢复时查到不存在并已回复（或平台拒收）
     Accepted --> DeliveredTurn: 最终回复全部发送成功，或平台拒收
@@ -222,7 +224,7 @@ stateDiagram-v2
     DeliveredReset --> [*]: 窗口清理（送达超过 24h + 5m）
 ```
 
-台账只保存格式版本、对话到会话的绑定与入站事件记录；用户消息正文、图片字节、说明文字、回复正文、平台密钥、轮询游标与草稿编号都留在台账之外。
+台账只保存格式版本、对话到会话的绑定、私聊时区偏好与入站事件记录；用户消息正文、图片字节、说明文字、回复正文、平台密钥、轮询游标与草稿编号都留在台账之外。
 
 ## 保证
 
