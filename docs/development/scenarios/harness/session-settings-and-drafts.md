@@ -27,7 +27,7 @@ status: active
 - `turn_accepted` 崩溃并重启后，`head` 给出崩溃前 `configure` 保存的模型与档位，并带有 `settings_version`；公开视图中出现该轮 `Step 0` 条目，`session usage` 记录该轮对应的 `start_node` 与冻结模型，按 TurnId 查询得到该 `start_node` 与 `input_nodes`，以同一 TurnId 重发返回 `turn_id_used`。删除 profile 目录后，不带选择的发送照常完成，请求使用会话设置中保存的模型、档位与系统提示。新会话与已有会话两种情形结果相同。崩溃后未关闭的那一轮如何读出，见[后台崩溃与执行者消失](crash-and-vanished-executor.md)。
 - `configure_committed` 崩溃后，CLI 第一条 JSONL 为写明身份的 `submit(sending)`；CLI 读不到回复，依次输出 `configure(unknown)`（错误种类为 `transport`）与 `submit(not_accepted)`，退出码 1；之后重启后台，状态根中只有该草稿会话 S（节点数为 1），后续 `--session S` 发送正常完成，不出现第二个会话或重复轮次。
 - 非 UTF-8 项目目录下创建的会话在 `session list` 文本输出中以替换字符显示路径，在 `--json` 输出中 `project_path` 与规范路径的原始字节数组逐字节一致；同目录续发成功，跨目录以 `--session S` 发送返回 `binding_mismatch` 冲突并以退出码 2 退出。
-- TUI 中 `/model`、`/effort` 选择经 `configure` 保存后在重试、工具与重新打开会话后保持；在一轮执行中选择模型时，Dock 显示说明执行中不能修改设置的 `WARN`，后台 `head` 与 `SettingsVersion` 不变；该轮结束后切换到不支持当前档位的模型时，对话记录出现说明档位调整的 `Info`，statusline 显示新的模型与档位。
+- TUI 中 `/model`、`/effort` 选择经 `configure` 保存后在重试、工具与重新打开会话后保持；自动重试期间模型面板保持打开并保留筛选词。在一轮执行中选择模型时，Dock 显示说明执行中不能修改设置的 `WARN`，后台 `head` 与 `SettingsVersion` 不变；该轮结束后切换到不支持当前档位的模型时，对话记录出现说明档位调整的 `Info`，statusline 显示新的模型与档位。
 
 ## 相关局部验证
 

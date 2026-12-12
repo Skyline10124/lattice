@@ -393,9 +393,11 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
             text.contains("saved usage answer") && text.contains("完成")
         })
         .unwrap();
-        wait_pty_frame(&mut tui, step(), |frame| {
+        let completed = wait_pty_frame(&mut tui, step(), |frame| {
             tool_line(frame, "record_usage", 16).is_some() && frame.contains("saved usage answer")
         });
+        assert!(!completed.contains("retry usage") && !completed.contains("retry once"));
+        assert!(!completed.contains("回复不完整") && !completed.contains("WARN"));
         let initial = wait_for_usage(&mut tui, Some([600.0, 60.0, 50.0, 0.09, 330.0]), step());
         let list = query(&session, &mut evidence, &["--json", "session", "list"]);
         assert_eq!(list.as_array().unwrap().len(), 1);
@@ -428,7 +430,7 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
             "record_usage"
         );
         let middle = detail["steps"][0]["node"].as_u64().unwrap().to_string();
-        // 直接输入 `/quit` 会先关闭重试的 `Warn` 再照常输入，然后正常退出；后台也停止，重开只能读取已保存计量。
+        // 重启后台后，重开只能读取已保存计量。
         tui.send_line("/quit").unwrap();
         tui.wait_for_exit(step()).unwrap();
         evidence.record_pty(tui.output());
@@ -1109,15 +1111,13 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         });
         gate.release_next(step()).unwrap();
         gate.wait_until_stalled(2, step()).unwrap();
-        wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("WARN") && !text.contains("MODEL")
+        // 自动重试只改变运行状态，面板和已输入的筛选词保持可用。
+        let retrying = wait_pty_frame(&mut tui, step(), |text| {
+            text.contains("重试中")
+                && text.contains("MODEL")
+                && text.matches("local/preview").count() == 2
         });
-        // WARN 压在面板上时 Enter 被忽略，不会选定候选；Esc 关闭消息后面板原样露出。
-        tui.send_keys(b"\r").unwrap();
-        tui.send_keys(b"\x1b").unwrap();
-        wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("MODEL") && text.matches("local/preview").count() == 2
-        });
+        assert!(!retrying.contains("WARN") && !retrying.contains("panel retry"));
         // 一轮执行中用 `/model` 选定新模型：屏幕上出现 `Warn` 说明执行中不能修改设置，会话头不变。
         tui.send_keys(b"\r").unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
@@ -1582,7 +1582,9 @@ fn pty_tui_parks_abnormal_finish_reason_warn_and_error_in_dock() {
         tui.send_keys(b"\x1b").unwrap();
         wait_pty_frame(&mut tui, timeout(), |frame| {
             !frame.contains("ERROR")
-                && frame.contains("失败：模型未返回任何内容")
+                && frame.contains("失败")
+                && !frame.contains("模型未返回任何内容")
+                && !frame.contains("回复不完整")
                 && frame.contains("Enter 发送")
         });
         tui.send_line("/quit").unwrap();
@@ -1697,30 +1699,29 @@ fn pty_stopped_attempt_partial_text_survives_retry_reconnect_and_reopen() {
         gate.wait_until_stalled(1, timeout()).unwrap();
         gate.release_next(timeout()).unwrap();
         gate.wait_until_stalled(2, timeout()).unwrap();
-        tui.wait_for(timeout(), |frame| {
-            frame.contains("半截片段甲") && frame.contains("第 1 次请求已中断，回复不完整")
-        })
-        .unwrap();
+        let waiting = wait_pty_frame(&mut tui, timeout(), |frame| {
+            frame.contains("半截片段甲") && frame.contains("重试中")
+        });
+        assert!(!waiting.contains("WARN") && !waiting.contains("retry interruption"));
+        assert!(!waiting.contains("回复不完整"));
         gate.release_next(timeout()).unwrap();
-        tui.wait_for(timeout(), |frame| {
+        let failed = wait_pty_frame(&mut tui, timeout(), |frame| {
             frame.contains("半截片段乙")
-                && frame.contains("第 2 次请求已中断，回复不完整")
+                && frame.contains("失败 · 回复不完整")
                 && frame.contains("ERROR")
                 && frame.contains("已就绪")
-        })
-        .unwrap();
+        });
+        assert!(!failed.contains("半截片段甲"));
+        assert_eq!(failed.matches("回复不完整").count(), 1);
         tui.send_keys(b"\x1b").unwrap();
         let complete = |frame: &str| {
-            [
-                "半截片段甲",
-                "半截片段乙",
-                "第 1 次请求已中断，回复不完整",
-                "第 2 次请求已中断，回复不完整",
-                "第 1 次请求失败",
-                "失败",
-            ]
-            .iter()
-            .all(|text| frame.contains(text))
+            frame.matches("半截片段乙").count() == 1
+                && frame.matches("失败 · 回复不完整").count() == 1
+                && !frame.contains("失败 · 回复不完整：")
+                && !frame.contains("半截片段甲")
+                && !frame.contains("次请求")
+                && !frame.contains("retry interruption")
+                && !frame.contains("ERROR")
         };
         // 等待 Esc 确实释放 Dock；旧帧已有完整正文，不能仅凭正文继续发送按键。
         tui.wait_for(timeout(), |frame| {

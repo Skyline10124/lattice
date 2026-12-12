@@ -24,8 +24,8 @@ status: active
 - 生成中的文字与 Step parts 合并相邻同类后一致；重试的尝试按尝试边界重新开始，重试提示在条目中，实时与重开时相同。
 - 工具执行中重连，仍显示模型已输出的说明文字；TUI 假工具回合按实际输出字节长度显示工具块，并与 `session turn --json` 读出的持久 Step、槽位结论一致。
 - 慢观察者只少收中间版本，持久条目完整；慢读或断连时后台照常执行。预开后暂停读取的观察者可能收到内核 socket 缓冲中的 Text，允许为空或为 `unconsumed-partial` 的前缀；无条件断言持久尝试正文完整且不含推理和未完成调用。停止后新开的观察者与 `--follow --json` 必须零 Text，正文来自持久 entry；人类跟随输出完整正文及对应请求序号的不完整提示。
-- 多尝试正文与提示按请求顺序分隔，usage 与 cost 按尝试汇总。下一轮捕获请求在重试成功时只含完整回复，在最终失败时只含最后非空残片及转义中断标记，遵循[模型投影](../../../architecture/session/conversation.md#回放与跨-provider-投影)。
-- TUI 实时、`/reconnect` 与重启后台后重开均显示两段停止正文、不完整说明、重试提示和失败结局；`slow_window_and_closed_snapshot_deliver_exact_history` 另核对首次停止正文 `discarded partial`。
+- CLI 多尝试正文与提示按请求顺序分隔，usage 与 cost 按尝试汇总。下一轮捕获请求在重试成功时只含完整回复，在最终失败时只含最后非空残片及转义中断标记，遵循[模型投影](../../../architecture/session/conversation.md#回放与跨-provider-投影)。
+- TUI 等待重试时保留上一份正文，收到新正文后原位替换。失败详情关闭后、`/reconnect` 与重启后台后重开均只显示最后一份非空正文和带“回复不完整”的失败结局。`slow_window_and_closed_snapshot_deliver_exact_history` 另核对首次停止正文 `discarded partial`。
 - 最后一步关闭时，观察者已有带 `TurnSummary` 的条目。
 - `rewind` 后会话头标明路径已替换，随后是新路径上的条目。
 - 历史查询的页边界落在完整轮次单元之前（紧邻 `Step 0` 之前的前置 `Input` / `ContextOp` 与该轮一并归入同一页），并由窗口会话头的 `has_older` 与 `history` 回复的 `has_more` 显式给出是否仍有更早历史。

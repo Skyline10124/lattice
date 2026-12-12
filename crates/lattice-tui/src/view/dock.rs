@@ -215,16 +215,10 @@ impl DockState {
         self.message.as_ref().map(|(id, _)| *id)
     }
 
-    /// 对话记录据此跳过暂驻的那一条。重试提示按尝试、结局按 TurnId 识别：
+    /// 对话记录据此跳过暂驻的那一条。结局按 TurnId 识别：
     /// 条目重建后块身份变了，仍是同一条消息；其余按块身份。
     pub(crate) fn parks(&self, id: BlockId, status: &Status) -> bool {
         match &self.message {
-            Some((
-                _,
-                Status {
-                    retry: Some(key), ..
-                },
-            )) => status.retry == Some(*key),
             Some((
                 _,
                 Status {

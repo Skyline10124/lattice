@@ -119,9 +119,9 @@ cause = ProviderError { retryable }
 | 完整输出的批次校验失败 | 写入 `Stopped { InvalidBatch }`，整批拒绝、不重试，以 `Stop` 关闭 |
 | 进程突然退出，实际结果未保存 | 这次尝试停在 `Sent`，结论为 `Stopped { ProcessExit }`；Step 停在 `Requesting`，结论同为进程退出，此后没有写入，见[执行者消失后的 Turn](recovery.md#执行者消失后的-turn) |
 
-触发过重试的失败尝试留在 Step 节点里，连同为它安排的等待时长。带有等待时长的尝试就是安排过重试的尝试：Step 条目为每个这样的尝试带一条重试提示，Warn 级，文字取该尝试的诊断，并带上等待时长。视图与历史查询给出同一种条目，所以重新打开会话后看到的重试提示与实时一致。导致 Step 停止的那次尝试没有等待时长，不另给重试提示，失败原因由 Turn 结局的 notice 说明。
+触发过重试的失败尝试留在 Step 节点里，连同为它安排的等待时长。带有等待时长的尝试就是安排过重试的尝试：Step 条目为每个这样的尝试带一条重试提示，Warn 级，文字取该尝试的诊断，并带上等待时长。视图与历史查询交付相同的重试记录。[TUI](../tui/README.md#持久对话与临时文字) 选择当前显示的正文。导致 Step 停止的那次尝试没有等待时长，不另给重试提示，失败原因由 Turn 结局的 notice 说明。
 
-停止尝试将已收到的纯文本正文保存为 `partial_text: Option<String>`，按 UTF-8 字节计最多 `2 MiB`；空串归一为 `None`，非空正文原样保留（包括空白与换行）。推理、未完成工具调用和回放签名不进入 `partial_text`；工具只在完整有效回复后执行。诊断保存在 `AttemptProgressDetail::Ended.diagnostic`，公开 `AttemptEndDetail::Stopped` 同时给出 `cause`、`diagnostic` 与 `partial_text`。进程突然退出而停在 `Sent` 的孤儿尝试读作 `partial_text: None`，不从内存补写。实时观察、重连与历史查询都从持久尝试读取部分正文，前端按尝试边界展示并标明不完整；模型投影见[回放与跨 provider 投影](conversation.md#回放与跨-provider-投影)。`Deadline`（Turn 墙钟上限）与 `OutputLimit`（单次回复字节上限）沿用现有门禁，只作为原因记录；它们的数值与粒度由 [#222](https://github.com/Skyline10124/lattice/issues/222) 另行裁决。
+停止尝试将已收到的纯文本正文保存为 `partial_text: Option<String>`，按 UTF-8 字节计最多 `2 MiB`；空串归一为 `None`，非空正文原样保留（包括空白与换行）。推理、未完成工具调用和回放签名不进入 `partial_text`；工具只在完整有效回复后执行。诊断保存在 `AttemptProgressDetail::Ended.diagnostic`，公开 `AttemptEndDetail::Stopped` 同时给出 `cause`、`diagnostic` 与 `partial_text`。进程突然退出而停在 `Sent` 的孤儿尝试读作 `partial_text: None`，不从内存补写。实时观察、重连与历史查询都从持久尝试读取部分正文，前端在展示部分正文时标明不完整；模型投影见[回放与跨 provider 投影](conversation.md#回放与跨-provider-投影)。`Deadline`（Turn 墙钟上限）与 `OutputLimit`（单次回复字节上限）沿用现有门禁，只作为原因记录；它们的数值与粒度由 [#222](https://github.com/Skyline10124/lattice/issues/222) 另行裁决。
 
 模型步骤上限为 32，profile 不能放宽。每步尝试数由 profile 冻结，最多 11 次，重试不额外消耗模型步骤。达到步骤上限时保留此前已写入的节点，以步骤级原因 `Stop` 关闭 Turn。
 

@@ -1001,8 +1001,6 @@ mod tests {
                 level,
                 text: String::new(),
                 closing: Some((turn, outcome)),
-                retry: None,
-                incomplete: None,
             };
             assert_eq!(status_role(&status, in_segment), expected);
         }
@@ -1082,8 +1080,6 @@ mod tests {
                 level: NoticeLevel::Info,
                 text: "hello".into(),
                 closing: None,
-                retry: None,
-                incomplete: None,
             }));
             app.input.set_text("typed");
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
@@ -1113,8 +1109,6 @@ mod tests {
                             text: "第 3 次请求失败，250 ms 后重试：retrying\npermission denied"
                                 .into(),
                             closing: None,
-                            retry: None,
-                            incomplete: None,
                         };
                         let entry = app.blocks.identify(Block::Status(status.clone()));
                         app.dock.offer(entry.id, &status);
