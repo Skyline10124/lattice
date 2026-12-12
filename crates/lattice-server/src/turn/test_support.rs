@@ -217,6 +217,7 @@ impl TestFixture {
                 .unwrap(),
             workspace: self.root.clone(),
             request,
+            user_timezone: None,
             prepared_model: None,
             prepared_settings: None,
             io: None,

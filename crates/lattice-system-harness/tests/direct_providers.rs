@@ -167,10 +167,11 @@ fn interactions_replays_thoughts_and_two_tool_results_after_backend_restart() {
         let captures = server.captured_requests();
         assert_eq!(captures.len(), 2);
         let input = captures[1].raw["input"].as_array().unwrap();
-        assert_eq!(&input[1..6], &steps);
+        assert_eq!(input[0], captures[0].raw["input"][0]);
+        assert_eq!(&input[2..7], &steps);
         for (index, id, tool_name, sentinel) in [
-            (6, "call_a", "read_note", "sentinel-interactions"),
-            (7, "call_b", "read_second", "second-interactions-sentinel"),
+            (7, "call_a", "read_note", "sentinel-interactions"),
+            (8, "call_b", "read_second", "second-interactions-sentinel"),
         ] {
             assert_eq!(
                 input[index],
@@ -233,10 +234,11 @@ fn interactions_replays_thoughts_and_two_tool_results_after_backend_restart() {
         let captures = server.captured_requests();
         assert_eq!(captures.len(), 3);
         let reopened = captures[2].raw["input"].as_array().unwrap();
-        assert_eq!(&reopened[..input.len()], input);
+        assert_eq!(&reopened[..8], &input[1..]);
         assert_eq!(reopened[8], final_step);
+        assert!(reopened[9].to_string().contains("<lattice-runtime "));
         assert_eq!(
-            support::context_body(reopened[9]["content"][0]["text"].as_str().unwrap(), "cli"),
+            support::context_body(reopened[10]["content"][0]["text"].as_str().unwrap(), "cli"),
             "continue after restart"
         );
         let mut watcher = support::Watcher::open(&world, spec.step_timeout(), sid);
@@ -593,9 +595,10 @@ fn responses_replays_phase_reasoning_and_two_tool_results_after_backend_restart(
         let captures = server.captured_requests();
         assert_eq!(captures.len(), 2);
         let inputs = captures[1].raw["input"].as_array().unwrap();
-        assert_eq!(&inputs[1..5], &output);
+        assert_eq!(inputs[0], captures[0].raw["input"][0]);
+        assert_eq!(&inputs[2..6], &output);
         assert_eq!(
-            inputs[5],
+            inputs[6],
             json!({
                 "type": "function_call_output",
                 "call_id": "call_a",
@@ -603,7 +606,7 @@ fn responses_replays_phase_reasoning_and_two_tool_results_after_backend_restart(
             })
         );
         assert_eq!(
-            inputs[6],
+            inputs[7],
             json!({
                 "type": "function_call_output",
                 "call_id": "call_b",
@@ -659,10 +662,11 @@ fn responses_replays_phase_reasoning_and_two_tool_results_after_backend_restart(
         let captures = server.captured_requests();
         assert_eq!(captures.len(), 3);
         let reopened = captures[2].raw["input"].as_array().unwrap();
-        assert_eq!(&reopened[..inputs.len()], inputs);
+        assert_eq!(&reopened[..7], &inputs[1..]);
         assert_eq!(reopened[7], final_item);
+        assert!(reopened[8].to_string().contains("<lattice-runtime "));
         assert_eq!(
-            support::context_body(reopened[8]["content"][0]["text"].as_str().unwrap(), "cli"),
+            support::context_body(reopened[9]["content"][0]["text"].as_str().unwrap(), "cli"),
             "continue after restart"
         );
         assert_eq!(captures[2].raw["prompt_cache_key"], sid);
@@ -1255,11 +1259,11 @@ fn protocols_cache_and_usage_survive_tool_round_trip_and_backend_restart() {
                     "anthropic" => vec!["/cache_control", "/system/0/cache_control"],
                     "openai" if index == 0 => vec![
                         "/messages/0/content/0/cache_control",
-                        "/messages/1/content/0/cache_control",
+                        "/messages/2/content/0/cache_control",
                     ],
                     "openai" => vec![
                         "/messages/0/content/0/cache_control",
-                        "/messages/3/content/0/cache_control",
+                        "/messages/4/content/0/cache_control",
                     ],
                     _ => vec![],
                 };
@@ -1310,9 +1314,9 @@ fn protocols_cache_and_usage_survive_tool_round_trip_and_backend_restart() {
             require(
                 captures[1].message_roles
                     == if provider.name == "openai" {
-                        vec!["system", "user", "assistant", "tool"]
+                        vec!["system", "user", "user", "assistant", "tool"]
                     } else {
-                        vec!["user", provider.assistant_role, "user"]
+                        vec!["user", "user", provider.assistant_role, "user"]
                     },
                 format!("第二次请求角色序列异常: {:?}", captures[1].message_roles),
             )?;
@@ -1607,7 +1611,8 @@ fn implemented_builtin_protocols_accept_and_record_the_protocol_actually_sent() 
                 && item["call_id"] == "builtin-call"
                 && item.to_string().contains("builtin sentinel")));
             let replayed = captures[2].raw["input"].as_array().unwrap();
-            assert_eq!(&replayed[..input.len()], input);
+            assert!(input[0].to_string().contains("<lattice-runtime "));
+            assert_eq!(&replayed[..input.len() - 1], &input[1..]);
             assert!(
                 replayed
                     .iter()
@@ -2050,14 +2055,15 @@ fn same_protocol_provider_switch_preserves_tool_ids_and_restores_source_reasonin
                     .contains("replay sentinel")
         }));
         let restored = &captures[4].raw["messages"];
-        assert_eq!(restored.as_array().unwrap().len(), 5);
+        assert_eq!(restored.as_array().unwrap().len(), 6);
         assert_eq!(
             support::context_body(restored[1]["content"].as_str().unwrap(), "cli"),
             "read notes"
         );
         assert_eq!(restored[2]["reasoning_content"], "source-a-reasoning");
+        assert!(restored[4].to_string().contains("<lattice-runtime "));
         assert_eq!(
-            support::context_body(restored[4]["content"].as_str().unwrap(), "cli"),
+            support::context_body(restored[5]["content"].as_str().unwrap(), "cli"),
             "return to source"
         );
         for excluded in [

@@ -386,9 +386,20 @@ impl Service {
 
     /// 向后台提交新轮次并返回只读观察句柄；若接受确认不明则返回带找回需求的错误。
     pub async fn submit(&self, request: TurnRequest) -> Result<InProcessTurn> {
+        self.submit_with_timezone(request, None).await
+    }
+
+    /// 时区只随本次进程内提交传递，不写入用户输入或会话设置。
+    pub async fn submit_with_timezone(
+        &self,
+        request: TurnRequest,
+        user_timezone: Option<crate::UserTimeZone>,
+    ) -> Result<InProcessTurn> {
         let session_id = request.session;
         let turn_id = request.turn_id;
-        let (owner, outcome) = self.submit_raw(request, SubmitSource::InProcess).await?;
+        let (owner, outcome) = self
+            .submit_raw(request, SubmitSource::InProcess(user_timezone))
+            .await?;
         self.in_process_turn_from_outcome(session_id, turn_id, owner, outcome)
     }
 
@@ -396,7 +407,9 @@ impl Service {
     pub async fn trigger(&self, request: TriggerRequest) -> Result<InProcessTurn> {
         let session_id = request.session;
         let turn_id = request.turn_id;
-        let (owner, outcome) = self.trigger_raw(request, SubmitSource::InProcess).await?;
+        let (owner, outcome) = self
+            .trigger_raw(request, SubmitSource::InProcess(None))
+            .await?;
         self.in_process_turn_from_outcome(session_id, turn_id, owner, outcome)
     }
 

@@ -11,7 +11,6 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 # reqwest 已经依赖它：自有协议层重发策略要识别 h2 未处理错误以便记录 WARN 日志。
 h2 = "0.4"
-jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 lattice-ipc = { workspace = true }
 lattice-redact = { workspace = true }
 lattice-server = { workspace = true }

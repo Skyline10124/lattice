@@ -11,13 +11,40 @@ use lattice_conversation::{
 use lattice_llm::ChatRequest;
 use lattice_session::store::*;
 
+/// 在首步预检时确定时间与位置。执行锁保证本轮只能在这些输入之后追加步骤。
+#[derive(Clone)]
+pub(super) struct TurnRuntime {
+    index: usize,
+    text: String,
+}
+
+impl TurnRuntime {
+    pub(super) fn new(index: usize, at: Timestamp, zone: Option<crate::UserTimeZone>) -> Self {
+        Self {
+            index,
+            text: crate::timezone::runtime_tag(at, zone),
+        }
+    }
+
+    fn insert(&self, items: &mut Vec<ConversationItem>) {
+        let message = NativeMessage::new(
+            MessageRole::User,
+            None,
+            vec![MessagePart::semantic_only(MessageSemantic::Text {
+                text: self.text.clone(),
+            })],
+        );
+        items.insert(self.index, ConversationItem::Message(message));
+    }
+}
+
 /// 从当前执行中步骤的父节点归约并投影模型上下文历史。
 pub(super) fn step_history(
     read: &SessionRead,
     session_id: SessionId,
     turn_id: TurnId,
     step_ordinal: u32,
-    trigger_started_at: Option<Timestamp>,
+    runtime: TurnRuntime,
 ) -> lattice_session::store::Result<Vec<ConversationItem>> {
     let current = read.session(session_id)?.current;
     let step_parent = match read.node(NodeRef {
@@ -39,31 +66,15 @@ pub(super) fn step_history(
         }
     };
     let mut items = read.effective_context(session_id, step_parent)?.project();
-    if let Some(at) = trigger_started_at {
-        // 本轮已完成的每一步都含工具调用，且执行期间不能编辑。时间标记始终留在这些步骤前。
-        let index = items
-            .len()
-            .checked_sub(step_ordinal as usize)
-            .ok_or_else(|| StoreError::Corruption {
-                table: "nodes".into(),
-                key: format!("{session_id}/{}", current.0),
-                detail: "有效上下文缺少本轮已完成的工具步骤".into(),
-            })?;
-        items.insert(index, trigger_time(at));
+    if items.len() < runtime.index + step_ordinal as usize {
+        return Err(StoreError::Corruption {
+            table: "nodes".into(),
+            key: format!("{session_id}/{}", current.0),
+            detail: "有效上下文缺少预检时的历史或本轮已完成的工具步骤".into(),
+        });
     }
+    runtime.insert(&mut items);
     Ok(items)
-}
-
-/// 独立触发没有新输入，单独投影本轮时间，不写入会话树或静态系统提示。
-fn trigger_time(at: Timestamp) -> ConversationItem {
-    let time = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    ConversationItem::Message(NativeMessage::new(
-        MessageRole::User,
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::Text {
-            text: format!("<lattice-runtime turn_started_at=\"{time}\" />"),
-        })],
-    ))
 }
 
 fn tool_definitions(config: &FrozenTurnConfig) -> Vec<lattice_llm::ToolDefinition> {
@@ -106,8 +117,9 @@ pub(super) fn first_step_chat_request(
     session: SessionId,
     config: &FrozenTurnConfig,
     accepted_at: Timestamp,
+    user_timezone: Option<crate::UserTimeZone>,
     pending: &[ContextInput],
-) -> lattice_session::store::Result<ChatRequest> {
+) -> lattice_session::store::Result<(ChatRequest, TurnRuntime)> {
     let position = read.session(session)?.current;
     let mut items = read
         .effective_context_with_pending(session, position, accepted_at, pending)?
@@ -118,10 +130,10 @@ pub(super) fn first_step_chat_request(
             detail: "当前路径有效模型上下文为空，无法触发新轮次".into(),
         });
     }
-    if pending.is_empty() {
-        items.push(trigger_time(accepted_at));
-    }
-    Ok(step_request(session, config, items).chat_request())
+    // 每条待接收输入都投影为一条消息。独立触发没有新输入，标记紧跟历史。
+    let runtime = TurnRuntime::new(items.len() - pending.len(), accepted_at, user_timezone);
+    runtime.insert(&mut items);
+    Ok((step_request(session, config, items).chat_request(), runtime))
 }
 
 #[cfg(test)]
@@ -387,21 +399,37 @@ mod tests {
         .expect("构造图文交错输入");
         let (pending_context_input, _) = second_input.clone().into_context_input(channel.clone());
 
-        let preview = {
+        let (preview, runtime) = {
             let read = store.begin_read().expect("打开接受前读事务");
-            let trigger = first_step_chat_request(&read, session, &config, second_at, &[]).unwrap();
+            let zone = crate::UserTimeZone::try_from("Asia/Shanghai".to_owned()).unwrap();
+            let (trigger, _) = first_step_chat_request(
+                &read,
+                session,
+                &config,
+                second_at,
+                Some(zone.clone()),
+                &[],
+            )
+            .unwrap();
             assert!(
                 matches!(
                     trigger.messages.last(),
                     Some(ConversationItem::Message(message))
                         if matches!(&message.parts[0].semantic,
                             lattice_conversation::MessageSemantic::Text { text }
-                            if text == "<lattice-runtime turn_started_at=\"2026-12-12T09:15:00Z\" />")
+                            if text == "<lattice-runtime turn_started_at=\"2026-12-12T17:15:00+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\" />")
                 ),
                 "独立触发需要本轮时间，不能复用历史输入的接受时间"
             );
-            first_step_chat_request(&read, session, &config, second_at, &[pending_context_input])
-                .expect("构造接受前首步预览请求")
+            first_step_chat_request(
+                &read,
+                session,
+                &config,
+                second_at,
+                Some(zone),
+                &[pending_context_input],
+            )
+            .expect("构造接受前首步预览请求")
         };
 
         let second_turn =
@@ -429,7 +457,7 @@ mod tests {
             let persisted_config = read
                 .turn_config(session, second_turn)
                 .expect("读取已持久化的冻结配置");
-            let items = step_history(&read, session, second_turn, 0, None)
+            let items = step_history(&read, session, second_turn, 0, runtime)
                 .expect("读取接受后的有效模型上下文历史");
             step_request(session, &persisted_config, items).chat_request()
         };
@@ -452,6 +480,11 @@ mod tests {
         );
         assert_eq!(
             first_text(3),
+            "<lattice-runtime turn_started_at=\"2026-12-12T17:15:00+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\" />",
+            "本轮时区只出现在历史和新输入之间"
+        );
+        assert_eq!(
+            first_text(4),
             "<lattice-context channel=\"cli\" accepted_at=\"2026-12-12T09:15:00Z\">\n第一段文字",
             "待提交图文输入的时间必须与实际落库时间一致"
         );

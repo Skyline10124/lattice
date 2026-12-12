@@ -453,6 +453,7 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
     )
     .unwrap();
     accepted.config.effort = Some(lattice_conversation::Effort::High);
+    let runtime = crate::turn::request::TurnRuntime::new(0, accepted.accepted_at, None);
     seed_and_accept(&io, accepted).await;
     let coordinator = TurnCoordinator::new(io, Arc::new(RandomIdSource));
     let llm = Arc::new(Model(std::sync::Mutex::new(Vec::new())));
@@ -461,7 +462,7 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
         &coordinator,
         tid(1),
         LiveExecution {
-            trigger_started_at: None,
+            runtime,
             model: crate::turn::saga::ModelExecution::Injected {
                 driver: Arc::new(ModelStepDriver::new(
                     llm.clone(),
@@ -521,9 +522,10 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
             .iter()
             .all(|request| request.target.effort == Some(lattice_conversation::Effort::High))
     );
-    assert_eq!(requests[1].messages.len(), 3);
+    assert_eq!(requests[1].messages.len(), 4);
+    assert_eq!(&requests[1].messages[..3], requests[0].messages);
     assert!(
-        matches!(&requests[1].messages[2], lattice_conversation::ConversationItem::Step(step) if step.results.len() == 2)
+        matches!(&requests[1].messages[3], lattice_conversation::ConversationItem::Step(step) if step.results.len() == 2)
     );
 }
 
@@ -723,6 +725,7 @@ async fn stop_at_execution_boundary(boundary: StopBoundary, cancelled: bool) {
     )
     .unwrap();
     accepted.config.effort = Some(lattice_conversation::Effort::High);
+    let runtime = crate::turn::request::TurnRuntime::new(0, accepted.accepted_at, None);
     seed_and_accept(&io, accepted).await;
     let mut message = reply(tid(1)).message;
     message.parts.push(message.parts[1].clone());
@@ -768,7 +771,7 @@ async fn stop_at_execution_boundary(boundary: StopBoundary, cancelled: bool) {
     let observer = Arc::new(ObserverSink::default());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let live = LiveExecution {
-        trigger_started_at: None,
+        runtime,
         model: crate::turn::saga::ModelExecution::Injected {
             driver: Arc::new(ModelStepDriver::new(
                 llm.clone(),

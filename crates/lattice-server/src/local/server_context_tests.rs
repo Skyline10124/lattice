@@ -321,8 +321,9 @@ async fn submit_multi_channel_inputs_writes_all_inputs_in_order() {
     let at = turn
         .accepted_at
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(user_texts[0].starts_with("<lattice-runtime turn_started_at=\""));
     assert_eq!(
-        user_texts,
+        &user_texts[1..],
         vec![
             format!(
                 "<lattice-context channel=\"cli\" accepted_at=\"{at}\">\n来自 CLI 的指令\n</lattice-context>"

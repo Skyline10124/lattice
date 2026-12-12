@@ -138,7 +138,7 @@ status: active
 
 `/cancel`、`/status`、`/usage`、`/timezone` 与 `/new` 到达时，若该对话有开放的相册，先闭合它入队。
 
-- **时区生效范围**：`/timezone` 与消息按同一对话队列处理。设置或清除成功落盘后才确认更新；重投窗口内，早于或等于已处理序号的设置与清除不再执行。已设置时，网关在同一次 `submit` 中、原消息之前增加一条同渠道的独立输入，写明时区名和提交时的当地时间（含 UTC 偏移）。未设置时只提交原消息。更改时区不改写历史输入。
+- **时区生效范围**：`/timezone` 与消息按同一对话队列处理。设置或清除成功落盘后才确认更新；重投窗口内，早于或等于已处理序号的设置与清除不再执行。网关通过进程内 `Service` 随提交传递当前私聊的可选时区，供后台生成[本轮时间标记](session/conversation.md#上下文时间)。偏好不增加输入节点，不绑定到会话，也不影响从其他渠道发起的轮次。
 
 - **命令菜单同步**：每个网关实例打开台账、进入运行后，在后台任务中把 `/new`、`/cancel`、`/status`、`/usage`、`/timezone`、`/help` 注册为 Telegram 私聊命令菜单（`/start` 不注册）。暂时性错误退避重试直至成功，永久性错误记录告警后停止；同步不阻塞轮询，失败也不影响挂载状态。
 
@@ -164,7 +164,7 @@ sequenceDiagram
     alt 首次绑定或绑定的草稿会话已不存在
         IM->>SV: configure(New)
     end
-    IM->>SV: submit(trigger_channel="im/telegram:<chat_id>")
+    IM->>SV: submit(trigger_channel="im/telegram:<chat_id>", 可选私聊时区)
     SV-->>IM: InProcessTurn
     IM->>LG: 首条改为 Accepted
     IM->>TG: sendRichMessageDraft（尚无可见正文时推送思考块，带停止按钮）

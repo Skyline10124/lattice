@@ -15,7 +15,7 @@ use std::{
 use chrono::Utc;
 use lattice_ipc::{
     ConfigureRequest, ConfigureSession, ConflictReason, LocalError, LocalErrorKind, SessionId,
-    TurnId, TurnInputItem, TurnLookup, TurnRequest, UserInputPart,
+    TurnId, TurnLookup, TurnRequest, UserInputPart,
 };
 use lattice_server::{InProcessTurn, Service};
 use lattice_store::StateLayout;
@@ -1702,7 +1702,7 @@ impl GatewayRuntime {
         turn_id: TurnId,
         parts: Vec<UserInputPart>,
     ) -> Result<InProcessTurn, LocalError> {
-        let mut request = TurnRequest::single(
+        let request = TurnRequest::single(
             turn_id,
             session_id,
             self.config.workspace.clone(),
@@ -1711,17 +1711,9 @@ impl GatewayRuntime {
             None,
             None,
         );
-        // 单独投喂当地时间，保留原消息的文本、图片顺序与纯图语义。
-        if let Some(text) = self.timezones.context(chat).await {
-            request.inputs.insert(
-                0,
-                TurnInputItem {
-                    channel: request.trigger_channel.clone(),
-                    parts: vec![UserInputPart::Text { text }],
-                },
-            );
-        }
-        self.service.submit(request).await
+        self.service
+            .submit_with_timezone(request, self.timezones.get(chat).await)
+            .await
     }
 
     async fn observe_live_turn_and_deliver(

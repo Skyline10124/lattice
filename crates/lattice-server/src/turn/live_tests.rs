@@ -440,6 +440,7 @@ async fn raced_existing_turn_conflicts_across_distinct_sessions() {
         turn_id,
         workspace: fixture.root.clone(),
         request: loser_request,
+        user_timezone: None,
         prepared_model: None,
         prepared_settings: None,
         io: None,

@@ -116,14 +116,14 @@ enum DrainDecision {
 
 pub(super) enum SubmitSource {
     Ipc(UnixStream),
-    InProcess,
+    InProcess(Option<crate::UserTimeZone>),
 }
 
 impl SubmitSource {
     fn stream(&self) -> Option<&UnixStream> {
         match self {
             Self::Ipc(stream) => Some(stream),
-            Self::InProcess => None,
+            Self::InProcess(_) => None,
         }
     }
 }
@@ -1377,6 +1377,10 @@ impl Backend {
             session: api,
             turn_id,
             workspace,
+            user_timezone: match source {
+                SubmitSource::Ipc(_) => None,
+                SubmitSource::InProcess(zone) => zone,
+            },
             shutdown,
             observer: owner.observer.clone(),
             request: RunTurnRequest {

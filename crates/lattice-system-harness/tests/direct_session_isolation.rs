@@ -98,7 +98,9 @@ fn direct_session_tree_rewind_and_context_isolation() {
                 .skip(1)
                 .map(|m| {
                     let text = m["content"].as_str().unwrap();
-                    if m["role"] == "user" {
+                    if m["role"] == "user" && text.starts_with("<lattice-runtime ") {
+                        "<lattice-runtime>"
+                    } else if m["role"] == "user" {
                         context_body(text, "cli")
                     } else {
                         text
@@ -107,8 +109,8 @@ fn direct_session_tree_rewind_and_context_isolation() {
                 .collect::<Vec<_>>()
         };
         require(
-            messages(4) == ["a1", "answer", "a3 fork"]
-                && messages(5) == ["b1", "answer", "b2", "answer", "b3"],
+            messages(4) == ["a1", "answer", "<lattice-runtime>", "a3 fork"]
+                && messages(5) == ["b1", "answer", "b2", "answer", "<lattice-runtime>", "b3"],
             "发往 provider 的上下文应各自沿用本会话从根到当前位点的路径",
         )?;
         evidence.record_command("会话 A 分叉发送", &a3.command);

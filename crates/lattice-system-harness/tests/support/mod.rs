@@ -27,6 +27,14 @@ pub(crate) fn context_time(at: &Value) -> String {
     format!("{}Z", &raw[..19])
 }
 
+/// 仅用于显式以 TZ=UTC 启动后台的场景，时间来自轮次回执或输入历史。
+pub(crate) fn utc_host_runtime(at: &str) -> String {
+    let time = at.strip_suffix('Z').expect("输入时间必须为 UTC");
+    format!(
+        "<lattice-runtime turn_started_at=\"{time}+00:00\" timezone=\"UTC\" timezone_source=\"host\" />"
+    )
+}
+
 /// 不读取会话详情的场景仍须核对完整标签与 UTC 秒格式，再比较正文。
 pub(crate) fn context_body<'a>(text: &'a str, channel: &str) -> &'a str {
     let (at, body) = text

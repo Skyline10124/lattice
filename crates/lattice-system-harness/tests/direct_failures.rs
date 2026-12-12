@@ -749,7 +749,7 @@ fn direct_failure_tool_error_projects_to_model_and_continues_next_step() {
         let expected_wire =
             r#"{"error":{"code":"gate_denied","message":"simulated tool failure"}}"#;
         require(
-            captures[1].raw["messages"][3]
+            captures[1].raw["messages"][4]
                 == json!({
                     "role": "tool",
                     "tool_call_id": "call-fail",
@@ -757,7 +757,7 @@ fn direct_failure_tool_error_projects_to_model_and_continues_next_step() {
                 }),
             format!(
                 "第二步请求中的工具错误投影不匹配：{}",
-                captures[1].raw["messages"][3]
+                captures[1].raw["messages"][4]
             ),
         )?;
         require(detail.is_clean_exit(0), "查询轮次详情应返回退出码 0")?;

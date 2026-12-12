@@ -88,14 +88,19 @@ fn direct_turn_completed_reopen_contract() {
         )?;
         let messages = &captures[1].raw["messages"];
         require(
-            messages.as_array().unwrap().len() == 4
+            messages.as_array().unwrap().len() == 5
                 && messages[0]["role"] == "system"
                 && messages[1]["role"] == "user"
                 && context_body(messages[1]["content"].as_str().unwrap(), "cli") == "first prompt"
                 && messages[2]["role"] == "assistant"
                 && messages[2]["content"] == "first answer"
                 && messages[3]["role"] == "user"
-                && context_body(messages[3]["content"].as_str().unwrap(), "cli") == "second prompt",
+                && messages[3]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<lattice-runtime ")
+                && messages[4]["role"] == "user"
+                && context_body(messages[4]["content"].as_str().unwrap(), "cli") == "second prompt",
             "新输入之前必须携带经模型上下文投影的上一轮用户与助手对话",
         )?;
         let tree: Value = serde_json::from_slice(&log.stdout).unwrap();

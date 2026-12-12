@@ -1214,30 +1214,80 @@ async fn timezone_is_private_survives_reset_and_remount_and_reaches_the_model() 
     io.push_updates(vec![text(101, "/timezone UTC"), text(107, "/timezone")]);
     assert_eq!(io.wait_message_count(1).await[0].1, current);
     io.push_updates(vec![
-        text(108, "/timezone Europe/Paris"),
+        text(108, "/timezone Asia/Tokyo"),
         text(109, "几点了？"),
     ]);
     let (mut socket, _) = bounded(harness.listener.accept()).await.unwrap();
-    let body = read_http_request(&mut socket).await;
-    assert!(body.contains("Telegram 私聊时区：Europe/Paris"));
-    assert!(body.contains("提交时当地时间："));
-    assert!(body.contains("几点了？"));
-    assert!(!body.contains("/timezone"));
+    let first: serde_json::Value =
+        serde_json::from_str(&read_http_request(&mut socket).await).unwrap();
     write_sse_complete(&mut socket, None, "回复", None).await;
     io.wait_message_count(3).await;
     io.push_updates(vec![text(110, "/timezone clear")]);
     assert_eq!(io.wait_message_count(4).await[3].1, "已清除时区设置");
     io.push_updates(vec![text(111, "/timezone")]);
     assert_eq!(io.wait_message_count(5).await[4].1, unset);
-    io.push_updates(vec![text(112, "/new"), text(113, "新会话")]);
+    io.push_updates(vec![text(112, "继续")]);
     let (mut socket, _) = bounded(harness.listener.accept()).await.unwrap();
-    let body = read_http_request(&mut socket).await;
-    assert!(body.contains("新会话"));
-    assert!(!body.contains("Telegram 私聊时区："));
+    let second: serde_json::Value =
+        serde_json::from_str(&read_http_request(&mut socket).await).unwrap();
     write_sse_complete(&mut socket, None, "回复", None).await;
-    io.wait_message_count(7).await;
+    io.wait_message_count(6).await;
     stop.send(()).unwrap();
     bounded(task).await.unwrap().unwrap();
+    let ledger = Ledger::open_and_prune(
+        harness.layout.clone(),
+        Utc::now(),
+        TELEGRAM_REDELIVERY_WINDOW,
+    )
+    .await
+    .unwrap();
+    let Some(InboundRecord::DeliveredTurn { turn, .. } | InboundRecord::Accepted { turn, .. }) =
+        ledger.inbound_record(&inbound_id_from_update_id(109)).await
+    else {
+        panic!("首轮应已接受")
+    };
+    let lattice_ipc::TurnLookup::Accepted { turn } = harness.service.turn(turn).await.unwrap()
+    else {
+        panic!("首轮应可找回")
+    };
+    assert_eq!(turn.input_nodes.len(), 1, "时区不得额外写入会话树");
+    let utc = turn
+        .accepted_at
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let local = turn
+        .accepted_at
+        .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap())
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let users = |request: &serde_json::Value| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = users(&first);
+    assert_eq!(
+        first,
+        [
+            format!(
+                "<lattice-runtime turn_started_at=\"{local}\" timezone=\"Asia/Tokyo\" timezone_source=\"user\" />"
+            ),
+            format!(
+                "<lattice-context channel=\"im/telegram:7001\" accepted_at=\"{utc}\">\n几点了？\n</lattice-context>"
+            ),
+        ]
+    );
+    let second = users(&second);
+    assert_eq!(second.len(), 3);
+    assert_eq!(second[0], first[1], "历史保留原始输入，不回放运行时标记");
+    assert!(second[1].starts_with("<lattice-runtime "));
+    assert!(
+        second[1].ends_with("timezone_source=\"host\" />")
+            || second[1].ends_with("timezone_source=\"fallback\" />")
+    );
+    assert!(second[2].ends_with("\n继续\n</lattice-context>"));
     harness.shutdown().await;
 }
 

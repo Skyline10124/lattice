@@ -24,6 +24,7 @@ pub(crate) struct ExecutionInput {
     pub session: SessionApi,
     pub turn_id: TurnId,
     pub workspace: LocalWorkspaceRoot,
+    pub user_timezone: Option<crate::UserTimeZone>,
     pub request: RunTurnRequest,
     pub prepared_model: Option<PreparedModel>,
     pub prepared_settings: Option<(SessionSettings, SettingsVersion)>,
@@ -114,6 +115,7 @@ pub fn start_turn(
         session,
         turn_id,
         workspace,
+        user_timezone: None,
         request,
         prepared_model: None,
         prepared_settings: None,
@@ -194,6 +196,7 @@ async fn execute_owned(
         session,
         turn_id,
         workspace,
+        user_timezone,
         mut request,
         prepared_model,
         prepared_settings,
@@ -296,8 +299,7 @@ async fn execute_owned(
     let timeout = config.limits.timeout_secs;
     // 首步预检和接受事务共用同一时刻，跨秒也不会改变投影和请求预算。
     let accepted_at = chrono::Utc::now();
-    let needs_nonempty_check = matches!(&request.payload, TurnPayload::Trigger { .. });
-    if precheck.is_some() || needs_nonempty_check {
+    let runtime = {
         let precheck_config = config.clone();
         let pending_inputs: Vec<lattice_context::ContextInput> = match &request.payload {
             TurnPayload::Submit { inputs, .. } => inputs
@@ -306,7 +308,7 @@ async fn execute_owned(
                 .collect(),
             TurnPayload::Trigger { .. } => Vec::new(),
         };
-        let chat = coordinator
+        let (chat, runtime) = coordinator
             .io
             .read(move |read| {
                 super::request::first_step_chat_request(
@@ -314,6 +316,7 @@ async fn execute_owned(
                     session_id,
                     &precheck_config,
                     accepted_at,
+                    user_timezone,
                     &pending_inputs,
                 )
             })
@@ -328,7 +331,8 @@ async fn execute_owned(
             .map_err(|error| ApiError::Internal(format!("构造本轮模型请求失败：{error}")))?;
             check_result?;
         }
-    }
+        runtime
+    };
     if shutdown.load(Ordering::Acquire) {
         return Err(StoreError::WriteDisabled.into());
     }
@@ -461,7 +465,7 @@ async fn execute_owned(
         &coordinator,
         turn_id,
         super::saga::LiveExecution {
-            trigger_started_at: turn.input_nodes.is_empty().then_some(turn.accepted_at),
+            runtime,
             model,
             tools: turn_tools,
             observer,

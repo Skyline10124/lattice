@@ -97,7 +97,7 @@ impl ModelExecution {
 }
 
 pub(crate) struct LiveExecution {
-    pub trigger_started_at: Option<Timestamp>,
+    pub runtime: request::TurnRuntime,
     pub model: ModelExecution,
     pub tools: Arc<dyn super::tools::TurnTools>,
     pub observer: Arc<ObserverSink>,
@@ -179,12 +179,10 @@ pub(crate) async fn run_coordinator_saga(
                 .await?;
             return publish_closed(coordinator, &live.observer, closed).await;
         }
-        let trigger_started_at = live.trigger_started_at;
+        let runtime = live.runtime.clone();
         let history = coordinator
             .io
-            .read(move |read| {
-                request::step_history(read, session, turn_id, ordinal, trigger_started_at)
-            })
+            .read(move |read| request::step_history(read, session, turn_id, ordinal, runtime))
             .await?;
         let mut attempt = 0;
         let mut delay = live.retry.initial_delay_ms().min(live.retry.max_delay_ms());

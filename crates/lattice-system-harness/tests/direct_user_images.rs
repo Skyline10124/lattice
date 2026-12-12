@@ -161,6 +161,7 @@ fn user_images_replay_after_daemon_restart() {
     for (label, protocol) in protocols {
         let spec = ScenarioSpec::direct_local(format!("user-images-{label}"));
         let world = ScenarioWorld::new(&spec.name).expect("创建场景世界失败");
+        world.set_env("TZ", "UTC");
         let provider_id = format!("img-{label}");
         let fixture = ProviderFixture {
             protocol,
@@ -241,26 +242,36 @@ fn user_images_replay_after_daemon_restart() {
             require(captures.len() == 2, "两轮应恰好产生 2 次模型请求").unwrap();
             let first_request = conversation(protocol, &captures[0].raw);
             require(
-                first_request.len() == 1,
-                format!("{label} 第一次请求应只含首轮用户消息"),
+                first_request.len() == 2,
+                format!("{label} 第一次请求应只含本轮时间和首轮用户消息：{first_request:?}"),
             )
             .unwrap();
+            let runtime = content_blocks(protocol, &first_request[0]);
+            assert_eq!(
+                runtime
+                    .as_str()
+                    .or_else(|| runtime[0]["text"].as_str())
+                    .unwrap(),
+                support::utc_host_runtime(&at),
+                "{label} 本轮时间应与首轮接受时间一致"
+            );
             let expected = expected_user_blocks(protocol, "请比较这两张图", &at);
             require(
-                *content_blocks(protocol, &first_request[0]) == json!(expected),
+                *content_blocks(protocol, &first_request[1]) == json!(expected),
                 format!(
                     "{label} 首轮用户消息的内容块应与协议合同一致：{}",
-                    content_blocks(protocol, &first_request[0])
+                    content_blocks(protocol, &first_request[1])
                 ),
             )
             .unwrap();
             let second_request = conversation(protocol, &captures[1].raw);
             require(
-                second_request.len() == 3
-                    && second_request[0] == first_request[0]
+                second_request.len() == 4
+                    && second_request[0] == first_request[1]
                     && second_request[1].to_string().contains("第一轮回复")
-                    && second_request[2].to_string().contains("继续"),
-                format!("{label} 重启后的请求应按原顺序重放首轮用户消息、首轮回复与本轮文本"),
+                    && second_request[2].to_string().contains("<lattice-runtime ")
+                    && second_request[3].to_string().contains("继续"),
+                format!("{label} 重启后应重放原图文和回复，只有本轮输入前有运行时标记"),
             )
             .unwrap();
 
@@ -400,9 +411,13 @@ fn user_image_budget_recovers_after_rewind() {
         let third_len = body_len(&captures[2].raw);
         require(
             captures.len() == 3
-                && captures[2].message_roles == ["system", "user"]
+                && captures[2].message_roles == ["system", "user", "user"]
+                && captures[2].raw["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("<lattice-runtime ")
                 && third_len.abs_diff(lengths[0]) <= 1024,
-            format!("退回后的请求只含本轮用户消息，正文约 12 MiB：{third_len}"),
+            format!("退回后的系统提示之后只含本轮时间和用户消息，正文约 12 MiB：{third_len}"),
         )
         .unwrap();
         drop(captures);

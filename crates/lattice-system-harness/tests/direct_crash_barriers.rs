@@ -1962,7 +1962,7 @@ fn rewind_commit_survives_sigkill_and_keeps_both_branches() {
                     .contains("original final")
             );
             if target == 0 {
-                assert_eq!(captures[2].raw["messages"].as_array().unwrap().len(), 2);
+                assert_eq!(captures[2].raw["messages"].as_array().unwrap().len(), 3);
             }
             evidence.record_json("state-summary", &json!({"target":target,"turn":original,"tree":fork,"kept_lines":marker_lines(&kept_path),"calls_log":marker_lines(&calls_log),"provider_requests":3})).unwrap();
             evidence.record_captures(captures);
@@ -2635,6 +2635,7 @@ fn dispatch_deadline_tail_is_atomic_and_survives_crash() {
 #[test]
 fn memory_only_cancel_crash_is_process_exit_and_next_send_runs_once() {
     let (world, spec) = support::direct_world("memory-cancel-crash", "cancel", "");
+    world.set_env("TZ", "UTC");
     let budget = world.budget(&spec);
     let mut evidence = support::evidence(&world, &spec);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2750,6 +2751,9 @@ fn memory_only_cancel_crash_is_process_exit_and_next_send_runs_once() {
                     "<lattice-context channel=\"cli\" accepted_at=\"{}\">\ncancel input\n</lattice-context>",
                     support::context_time(&old["accepted_at"])
                 )),
+                json!(support::utc_host_runtime(&support::context_time(
+                    &new["accepted_at"]
+                ))),
                 json!(format!(
                     "<lattice-context channel=\"cli\" accepted_at=\"{}\">\nnew input\n</lattice-context>",
                     support::context_time(&new["accepted_at"])

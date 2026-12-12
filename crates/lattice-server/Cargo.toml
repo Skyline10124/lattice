@@ -10,6 +10,7 @@ description = "LATTICE 本地后台：准入、Owner、观察者、停机、IPC 
 async-trait = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 lattice-agent = { workspace = true }
 lattice-context = { workspace = true }
 lattice-conversation = { workspace = true }

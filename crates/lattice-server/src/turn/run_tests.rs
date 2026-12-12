@@ -231,6 +231,7 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
             let user_parts = request
                 .messages
                 .iter()
+                .rev()
                 .find_map(|item| match item {
                     ConversationItem::Message(msg) if msg.role == MessageRole::User => {
                         Some(msg.parts.clone())

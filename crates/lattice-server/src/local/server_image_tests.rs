@@ -65,6 +65,7 @@ async fn submit_with_images_via_gateway(
             #[cfg(any(test, feature = "test-utils"))]
             test_llm: None,
         },
+        user_timezone: None,
         prepared_model: Some(prepared_model),
         prepared_settings: Some((settings, settings_version)),
         io: Some(io),
@@ -492,7 +493,7 @@ async fn small_interleaved_images_are_sent_as_ordered_data_urls() {
         .expect("chat-completions 请求必须包含 messages 数组");
     let user_msg = messages
         .iter()
-        .find(|msg| msg["role"] == "user")
+        .rfind(|msg| msg["role"] == "user")
         .expect("请求中必须包含 user 消息");
     assert_eq!(
         user_msg["content"],

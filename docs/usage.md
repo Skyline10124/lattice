@@ -142,4 +142,6 @@ lattice im auth remove telegram
 
 在 `allowed_senders` 中账号的私聊窗口里，可以发送文字、图片、贴纸与相册，以及 `/help`、`/new`、`/status`、`/usage`、`/timezone`、`/cancel` 命令。网关的行为见 [IM 网关](architecture/im.md)。
 
-发送 `/timezone Asia/Shanghai` 设置私聊时区（使用 IANA 时区名）。此后提交消息时，模型会同时收到时区和当时的当地时间。发送 `/timezone` 查看设置，发送 `/timezone clear` 清除设置。`/new` 保留时区设置；清除设置不改写历史消息。
+发送 `/timezone Asia/Shanghai` 设置私聊时区（使用 IANA 时区名）。发送 `/timezone` 查看设置，发送 `/timezone clear` 清除设置。`/new` 保留时区设置。
+
+每轮对话都会向模型提供本轮开始时间和时区来源。未设置或清除私聊时区后，模型收到的是运行 LATTICE 的电脑所在时区，无法确定时使用 UTC。历史输入始终标注 UTC 接受时间，不随设置变化。

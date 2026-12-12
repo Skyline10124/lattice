@@ -8,6 +8,7 @@
 | --- | --- |
 | `src/lib.rs`、`src/root.rs` | 根模块公开面与工作区规范路径解析 |
 | `src/im_auth.rs` | IM 平台凭据文件 `im/auth.json` 的读写 |
+| `src/timezone.rs` | 用户时区校验、宿主时区检测与本轮时间标记 |
 | `src/session.rs` | 会话库的内部异步门面与 `SessionId` 解析 |
 | `src/configure.rs`、`src/profile.rs`、`src/config_rejection.rs` | 会话设置计算、profile 加载与配置拒绝原因 |
 | `src/stores.rs` | 共享会话库句柄、故障停写与重开、格式查询与升级 |

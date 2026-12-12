@@ -15,6 +15,7 @@ use serde_json::Value;
 fn first_prompt_is_the_only_session_creation_and_request() {
     let spec = ScenarioSpec::direct_local("r2-first-prompt");
     let world = ScenarioWorld::new(&spec.name).unwrap();
+    world.set_env("TZ", "Asia/Kathmandu");
     let fixture = ProviderFixture::chat_completions("reader");
     world
         .write_agent_profile("reader", &fixture.model_ref().unwrap())
@@ -72,6 +73,13 @@ fn first_prompt_is_the_only_session_creation_and_request() {
         assert_eq!(detail["steps"].as_array().unwrap().len(), 1);
         let captures = provider.captured_requests();
         assert_eq!(captures.len(), 1, "不应产生额外的引导请求");
+        let messages = captures[0].raw["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        let runtime = messages[1]["content"].as_str().unwrap();
+        assert!(runtime.starts_with("<lattice-runtime turn_started_at=\""));
+        assert!(
+            runtime.ends_with("+05:45\" timezone=\"Asia/Kathmandu\" timezone_source=\"host\" />")
+        );
         assert_eq!(
             captures[0].raw["messages"]
                 .as_array()
@@ -126,6 +134,7 @@ fn current_history(world: &ScenarioWorld, spec: &ScenarioSpec, sid: &str) -> Val
 fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
     use serde_json::json;
     let (world, spec) = support::direct_world("tree-two-agents", "alpha", "");
+    world.set_env("TZ", "UTC");
     world.set_env("LATTICE_TEST_TOOLS", "write_marker");
     world.budget(&spec);
     world.start_daemon().expect("显式启动带测试工具的后台");
@@ -522,6 +531,7 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
             {"role":"assistant","content":null,"tool_calls":[{"id":"create","type":"function","function":{
                 "name":"write_marker","arguments":serde_json::to_string(&call["arguments"]).unwrap()}}]},
             {"role":"tool","tool_call_id":"create","content":serde_json::to_string(tool_value).unwrap()},
+            {"role":"user","content":support::utc_host_runtime(&fork_at)},
             {"role":"user","content":format!("<lattice-context channel=\"cli\" accepted_at=\"{fork_at}\">\nfork\n</lattice-context>")},
         ]);
         assert_eq!(captures[2].raw["messages"], expected);
@@ -529,6 +539,7 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
             captures[4].raw["messages"],
             json!([
                 {"role":"system","content":"Beta isolated prompt."},
+                {"role":"user","content":support::utc_host_runtime(&root_at)},
                 {"role":"user","content":format!("<lattice-context channel=\"cli\" accepted_at=\"{root_at}\">\nroot input\n</lattice-context>")}
             ])
         );
@@ -746,6 +757,7 @@ fn ipc_context_feed_op_inspect_trigger_and_expected_position_end_to_end() {
     const STALE_SUBMIT_TURN: &str = "44444444-4444-4444-8444-000000000003";
 
     let (world, spec) = support::direct_world("ipc-context-ops", "reader", "");
+    world.set_env("TZ", "Invalid/NoSuchZone");
     let budget = world.budget(&spec);
     let wait = || budget.cap_timeout(spec.step_timeout());
     let mut evidence = support::evidence(&world, &spec);
@@ -952,7 +964,7 @@ fn ipc_context_feed_op_inspect_trigger_and_expected_position_end_to_end() {
         );
         assert_eq!(
             messages[2],
-            json!({"role":"user","content":format!("<lattice-runtime turn_started_at=\"{}\" />", support::context_time(&triggered["value"]["turn"]["accepted_at"]))})
+            json!({"role":"user","content":format!("<lattice-runtime turn_started_at=\"{}\" timezone=\"UTC\" timezone_source=\"fallback\" />", support::context_time(&triggered["value"]["turn"]["accepted_at"]))})
         );
         evidence.record_captures(captures);
         server.shutdown(wait()).unwrap();
