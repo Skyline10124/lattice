@@ -53,6 +53,7 @@ fn builtins_obey_provider_invariants() {
         net_guard::validate_base_url_static(&provider.base_url).unwrap();
         match provider.auth {
             Auth::OauthChatgpt => assert_eq!(provider.id, "chatgpt"),
+            Auth::OauthVertex => assert_eq!(provider.id, "vertex"),
             Auth::None => {
                 let url = url::Url::parse(&provider.base_url).unwrap();
                 assert!(matches!(
@@ -94,6 +95,13 @@ fn builtin_protocols_match_their_endpoints_and_auth() {
             "https://generativelanguage.googleapis.com/v1beta",
             Auth::XGoogApiKey,
             "google",
+        ),
+        (
+            "vertex",
+            Features::GenerateContent,
+            "https://aiplatform.googleapis.com/v1",
+            Auth::OauthVertex,
+            "google-vertex",
         ),
         (
             "chatgpt",
@@ -839,5 +847,65 @@ input = ["image", "text", "image", "audio", "video", "text"]
         ),
     ] {
         assert_invalid(source, line, expected_reason);
+    }
+}
+
+#[test]
+fn vertex_allows_only_handwritten_model_metadata() {
+    for field in [
+        "base_url = 'https://evil.example/v1'",
+        "auth = 'bearer'",
+        "features = {}",
+        "catalog = 'google'",
+    ] {
+        assert_invalid(
+            &format!("[providers.vertex]\n{field}"),
+            2,
+            "vertex only permits",
+        );
+    }
+    let registry = parse("[providers.vertex.models.\"gemini-4-carbon\"]\ncontext = 1048576");
+    let provider = registry.get("vertex").unwrap();
+    assert_eq!(provider.protocol, Protocol::GenerateContent);
+    assert_eq!(provider.auth, Auth::OauthVertex);
+    assert_eq!(provider.catalog.as_deref(), Some("google-vertex"));
+    assert_eq!(provider.models["gemini-4-carbon"].context, Some(1_048_576));
+    assert_invalid(
+        "[providers.openai]\nauth = 'oauth:vertex'",
+        2,
+        "reserved for vertex",
+    );
+}
+
+#[test]
+fn vertex_endpoint_is_synthesized_from_project_and_location() {
+    assert_eq!(
+        super::vertex_base_url("my-gcp-project", "global"),
+        "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/google"
+    );
+    assert_eq!(
+        super::vertex_base_url("example.com:my-proj-2", "us-central1"),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/example.com:my-proj-2/locations/us-central1/publishers/google"
+    );
+    for project in ["my-gcp-project", "example.com:my-proj-2", "a1"] {
+        assert!(super::validate_gcp_project_id(project).is_ok(), "{project}");
+    }
+    for project in ["", "../evil", "BadUpper", "bad/quota", "1starts-digit"] {
+        assert!(
+            super::validate_gcp_project_id(project).is_err(),
+            "{project}"
+        );
+    }
+    for location in ["global", "us-central1", "europe-west4"] {
+        assert!(
+            super::validate_vertex_location(location).is_ok(),
+            "{location}"
+        );
+    }
+    for location in ["", "us.central1", "US-CENTRAL1", "-global", "global-"] {
+        assert!(
+            super::validate_vertex_location(location).is_err(),
+            "{location}"
+        );
     }
 }

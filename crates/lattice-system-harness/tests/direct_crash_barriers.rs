@@ -1,7 +1,10 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 真实后台提交后发送 `SIGSTOP` 与 `SIGKILL`；只经 CLI 与公开 IPC 读取会话事实。
+//! 真实后台在 Turn 推进的各会话库提交点崩溃后，重开不经写入即可读到确定结局：接受回执、
+//! 取消、会话设置、分叉与槽位收尾在崩溃前后一致，随后的 `send` 与 `rewind` 直接进行。
+//!
+//! 场景在真实后台提交后发送 `SIGSTOP` 与 `SIGKILL`；只经 CLI 与公开 IPC 读取会话事实。
 mod support;
 
 use lattice_system_harness::{

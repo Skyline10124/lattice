@@ -129,8 +129,17 @@ fn format_cli_error(error: &clap::Error) -> String {
     }
 }
 
+const DEFAULT_DAEMON_LOG_LEVEL: &str = "warn";
+
+fn daemon_log_filter(configured: Option<&str>) -> EnvFilter {
+    configured
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_DAEMON_LOG_LEVEL))
+}
+
 fn init_logging() {
-    let filter = EnvFilter::try_from_env("LATTICE_LOG").unwrap_or_else(|_| EnvFilter::new("error"));
+    let env_value = std::env::var("LATTICE_LOG").ok();
+    let filter = daemon_log_filter(env_value.as_deref());
     let ansi = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -441,6 +450,19 @@ mod tests {
         assert_eq!(
             format_already_running_diagnostic(None),
             "错误：状态根已被另一个后台占用（对端进程号不可用）"
+        );
+    }
+
+    #[test]
+    fn daemon_log_filter_defaults_to_warn_and_honors_valid_override() {
+        assert_eq!(daemon_log_filter(None).to_string(), "warn");
+        assert_eq!(
+            daemon_log_filter(Some("lattice_im=debug")).to_string(),
+            "lattice_im=debug"
+        );
+        assert_eq!(
+            daemon_log_filter(Some("not=a=valid=directive")).to_string(),
+            "warn"
         );
     }
 }

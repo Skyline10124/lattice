@@ -3,6 +3,8 @@
 
 //! 安装脚本经真实 tar、SHA-256 与前后台二进制运行；下载和 systemctl 留在隔离夹具内。
 
+mod support;
+
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -55,8 +57,7 @@ esac
 "#;
 
 fn executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("写入夹具脚本失败");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("设置夹具权限失败");
+    support::write_executable_script(path, contents.as_bytes()).expect("写入夹具脚本失败");
 }
 
 fn run(

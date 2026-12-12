@@ -166,23 +166,15 @@ impl InstallRig {
         fs::create_dir_all(&fake_sys_dir).map_err(|e| format!("创建假 systemctl 目录失败：{e}"))?;
 
         let lattice_bin = bin_dir.join("lattice");
-        fs::copy(&src_lattice, &lattice_bin).map_err(|e| format!("复制 lattice 失败：{e}"))?;
-        fs::set_permissions(&lattice_bin, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("设置 lattice 可执行权限失败：{e}"))?;
+        support::copy_executable(&src_lattice, &lattice_bin)?;
 
         let daemon_bin = bin_dir.join("lattice-daemon");
         if copy_daemon {
-            fs::copy(&src_daemon, &daemon_bin)
-                .map_err(|e| format!("复制 lattice-daemon 失败：{e}"))?;
-            fs::set_permissions(&daemon_bin, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("设置 lattice-daemon 可执行权限失败：{e}"))?;
+            support::copy_executable(&src_daemon, &daemon_bin)?;
         }
 
         let fake_systemctl = fake_sys_dir.join("systemctl");
-        fs::write(&fake_systemctl, FAKE_SYSTEMCTL_SCRIPT)
-            .map_err(|e| format!("写入假 systemctl 失败：{e}"))?;
-        fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("设置假 systemctl 权限失败：{e}"))?;
+        support::write_executable_script(&fake_systemctl, FAKE_SYSTEMCTL_SCRIPT.as_bytes())?;
 
         // 将 PATH 仅设为假 systemctl 目录，彻底阻断落入宿主真实 systemctl 的可能。
         world.set_env("PATH", fake_sys_dir.display().to_string());
@@ -1854,12 +1846,8 @@ fn fast_daemon_install_distinguishes_exec_path_and_arg_escaping_and_rejects_inva
         fs::create_dir_all(&dollar_pct_bin_dir).map_err(|e| e.to_string())?;
         let dollar_pct_lattice = dollar_pct_bin_dir.join("lattice");
         let dollar_pct_daemon = dollar_pct_bin_dir.join("lattice-daemon");
-        fs::copy(&rig.lattice_bin, &dollar_pct_lattice).map_err(|e| e.to_string())?;
-        fs::copy(&rig.daemon_bin, &dollar_pct_daemon).map_err(|e| e.to_string())?;
-        fs::set_permissions(&dollar_pct_lattice, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        fs::set_permissions(&dollar_pct_daemon, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        support::copy_executable(&rig.lattice_bin, &dollar_pct_lattice)?;
+        support::copy_executable(&rig.daemon_bin, &dollar_pct_daemon)?;
 
         let out_unquoted = run_binary(
             &world,
@@ -1913,12 +1901,8 @@ WantedBy=default.target\n"
         fs::create_dir_all(&space_bin_dir).map_err(|e| e.to_string())?;
         let space_lattice = space_bin_dir.join("lattice");
         let space_daemon = space_bin_dir.join("lattice-daemon");
-        fs::copy(&rig.lattice_bin, &space_lattice).map_err(|e| e.to_string())?;
-        fs::copy(&rig.daemon_bin, &space_daemon).map_err(|e| e.to_string())?;
-        fs::set_permissions(&space_lattice, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        fs::set_permissions(&space_daemon, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        support::copy_executable(&rig.lattice_bin, &space_lattice)?;
+        support::copy_executable(&rig.daemon_bin, &space_daemon)?;
 
         let out_space = run_binary(
             &world,
@@ -1978,11 +1962,9 @@ WantedBy=default.target\n"
             fs::create_dir_all(&bad_bin_dir).map_err(|e| format!("{label}: {e}"))?;
             let bad_lattice = bad_bin_dir.join("lattice");
             let bad_daemon = bad_bin_dir.join("lattice-daemon");
-            fs::copy(&rig.lattice_bin, &bad_lattice).map_err(|e| format!("{label}: {e}"))?;
-            fs::copy(&rig.daemon_bin, &bad_daemon).map_err(|e| format!("{label}: {e}"))?;
-            fs::set_permissions(&bad_lattice, fs::Permissions::from_mode(0o755))
+            support::copy_executable(&rig.lattice_bin, &bad_lattice)
                 .map_err(|e| format!("{label}: {e}"))?;
-            fs::set_permissions(&bad_daemon, fs::Permissions::from_mode(0o755))
+            support::copy_executable(&rig.daemon_bin, &bad_daemon)
                 .map_err(|e| format!("{label}: {e}"))?;
 
             let isolated_cfg = world.root().join(format!("reject-exec-cfg-{idx}"));

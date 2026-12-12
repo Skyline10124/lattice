@@ -510,6 +510,7 @@ fn only_successful_interaction_statuses_complete_and_errors_use_codes() {
         ("service_unavailable", true),
         ("aborted", true),
         ("deadline_exceeded", true),
+        ("malformed_response", true),
         ("quota_exceeded", false),
         ("authentication", false),
         ("invalid_request", false),

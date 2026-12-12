@@ -495,6 +495,14 @@ pub(crate) enum TelegramBotCommandScope {
     AllPrivateChats,
 }
 
+/// Telegram `sendChatAction` 的对话状态动作（对应 Bot API `action` 字段）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TelegramChatAction {
+    /// 正在输入文本（`"typing"`），在 Telegram 客户端约 5 秒内有效。
+    Typing,
+}
+
 /// 由平台无关的 [`VISIBLE_COMMANDS`] 投影出需注册到 Telegram 私聊菜单的命令列表。
 pub(crate) fn visible_bot_commands() -> Vec<TelegramBotCommand> {
     VISIBLE_COMMANDS
@@ -529,11 +537,28 @@ pub(crate) trait TelegramIo: Send + Sync {
 
     async fn send_message(&self, chat: &ChatKey, text: &str) -> Result<(), TelegramApiError>;
 
+    /// 向 Telegram Bot API 发送对话状态动作（`sendChatAction`），用于在首字到达前展示输入中反馈。
+    async fn send_chat_action(
+        &self,
+        chat: &ChatKey,
+        action: TelegramChatAction,
+    ) -> Result<(), TelegramApiError>;
+
     async fn send_message_draft(
         &self,
         chat: &ChatKey,
         draft_id: i64,
         text: &str,
+        can_stop: bool,
+    ) -> Result<(), TelegramApiError>;
+
+    async fn send_rich_message(&self, chat: &ChatKey, html: &str) -> Result<(), TelegramApiError>;
+
+    async fn send_rich_message_draft(
+        &self,
+        chat: &ChatKey,
+        draft_id: i64,
+        html: &str,
         can_stop: bool,
     ) -> Result<(), TelegramApiError>;
 

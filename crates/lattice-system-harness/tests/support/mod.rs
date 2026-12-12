@@ -390,7 +390,7 @@ pub(crate) fn cli(world: &ScenarioWorld, spec: &ScenarioSpec, args: &[&str]) -> 
 }
 
 /// 与 `lattice_local::test_support::FRAME_MAGIC` 相同；测试框架不能依赖产品 crate，用同一版本号拼出帧魔数。
-const PROTOCOL_VERSION: u8 = 74;
+const PROTOCOL_VERSION: u8 = 75;
 const FRAME_MAGIC: &[u8; 8] = &[b'L', b'T', b'L', b'O', b'C', b'A', b'L', PROTOCOL_VERSION];
 
 /// 公开本地 IPC 的一条连接：请求写成一帧，回复按当前帧魔数重组为逻辑消息。
@@ -739,4 +739,67 @@ pub(crate) fn turn_closed(view: &ViewState, turn_id: &str) -> bool {
                     .is_some_and(|summary| summary.progress.is_closed())
             })
     })
+}
+
+/// 经短生命周期 `tee` 子进程写出并设 `0755` 权限，避免多线程测试进程持有可写 fd 时，
+/// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
+pub(crate) fn write_executable_script(path: &Path, contents: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut child = std::process::Command::new("tee")
+        .arg("--")
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动写入可执行脚本子进程失败：{e}"))?;
+    let write_err = {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "写入可执行脚本子进程缺少 stdin 管道".to_owned())?;
+        stdin.write_all(contents).err()
+    };
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待写入可执行脚本子进程失败：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "写入可执行脚本 {} 失败（{}）：{}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Some(err) = write_err {
+        return Err(format!("向写入子进程传输 {} 失败：{err}", path.display()));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置可执行脚本 {} 权限失败：{e}", path.display()))?;
+    Ok(())
+}
+
+/// 经短生命周期 `install` 子进程复制可执行文件并设 `0755` 权限，避免父测试进程持有目标可写 fd 时，
+/// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
+pub(crate) fn copy_executable(src: &Path, dst: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("install")
+        .args(["-m", "0755", "--"])
+        .arg(src)
+        .arg(dst)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("启动复制可执行文件子进程失败：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "复制可执行文件 {} 到 {} 失败（{}）：{}",
+            src.display(),
+            dst.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }

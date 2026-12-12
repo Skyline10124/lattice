@@ -474,3 +474,504 @@ fn fast_dotenv_cannot_redirect_state_root() {
     evidence.record_captures(server.captured_requests());
     finish_evidence(evidence, result);
 }
+
+/// 有效系统 ADC 文件、GCP 环境变量、本地 metadata 模拟服务与 PATH 中的假 gcloud 同时存在时，
+/// Vertex provider 仍严格受 providers.toml 与 auth.json 控制，零请求 metadata、零调用 gcloud，
+/// 且录入的 Desktop OAuth client 材料以 0600 落盘并在配置拒绝中完整脱敏。
+#[test]
+fn fast_vertex_ignores_adc_env_metadata_and_gcloud_and_protects_client_secrets() {
+    use std::{
+        fs,
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
+
+    let spec = ScenarioSpec::fast("fast-vertex-auth-isolation");
+    let world = ScenarioWorld::new(&spec.name).expect("创建场景世界");
+    let budget = world.budget(&spec);
+
+    // 1. 准备假 GCE metadata HTTP 服务，记录任何入站连接。
+    let metadata_listener = TcpListener::bind("127.0.0.1:0").expect("绑定假 metadata 监听");
+    metadata_listener
+        .set_nonblocking(true)
+        .expect("设置假 metadata 非阻塞");
+    let metadata_addr = metadata_listener.local_addr().unwrap();
+    let metadata_hits = Arc::new(AtomicUsize::new(0));
+    let metadata_stop = Arc::new(AtomicBool::new(false));
+    let metadata_thread = {
+        let hits = metadata_hits.clone();
+        let stop = metadata_stop.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match metadata_listener.accept() {
+                    Ok((stream, _)) => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    // 2. 准备合法形状的系统 ADC 文件（默认路径与 GOOGLE_APPLICATION_CREDENTIALS）。
+    let adc_json = serde_json::json!({
+        "type": "authorized_user",
+        "client_id": "adc-system-client.apps.googleusercontent.com",
+        "client_secret": "GOCSPX-adc-system-secret-9001",
+        "refresh_token": "1//adc-system-refresh-token-9001",
+        "quota_project_id": "adc-quota-project"
+    })
+    .to_string();
+    let default_adc = world
+        .home()
+        .join(".config/gcloud/application_default_credentials.json");
+    fs::create_dir_all(default_adc.parent().unwrap()).expect("创建 gcloud 配置目录");
+    fs::write(&default_adc, &adc_json).expect("写入默认 ADC 文件");
+    let env_adc = world.root().join("env-adc.json");
+    fs::write(&env_adc, &adc_json).expect("写入环境变量 ADC 文件");
+
+    // 2.5 使用内核 inotify 监听两份 ADC 文件的 open/access 事件，不依赖文件系统 atime 挂载策略。
+    struct AdcWatch {
+        fd: std::os::fd::RawFd,
+    }
+    impl AdcWatch {
+        fn new(paths: &[&std::path::Path]) -> Self {
+            // SAFETY: inotify_init1 仅创建本测试持有的非阻塞文件描述符。
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0, "初始化 inotify 失败");
+            for path in paths {
+                let cpath = std::ffi::CString::new(path.to_str().expect("合法 UTF-8 路径"))
+                    .expect("路径不含 NUL");
+                // SAFETY: fd 有效且 cpath 为以 NUL 结尾的合法 C 字符串。
+                let wd = unsafe {
+                    libc::inotify_add_watch(fd, cpath.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS)
+                };
+                assert!(
+                    wd >= 0,
+                    "添加 ADC 文件 inotify 监听失败：{}",
+                    path.display()
+                );
+            }
+            Self { fd }
+        }
+
+        fn event_bytes(&self) -> usize {
+            let mut buf = [0u8; 4096];
+            let mut total = 0usize;
+            loop {
+                // SAFETY: fd 有效，buf 在栈上且长度明确。
+                let n = unsafe {
+                    libc::read(self.fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                };
+                if n > 0 {
+                    total += n as usize;
+                } else {
+                    break;
+                }
+            }
+            total
+        }
+    }
+    impl Drop for AdcWatch {
+        fn drop(&mut self) {
+            // SAFETY: 关闭本结构体独占的 inotify fd。
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+    let adc_watch = AdcWatch::new(&[&default_adc, &env_adc]);
+
+    // 3. 在 PATH 最前方放置假 gcloud 可执行脚本，被调用即写标记文件。
+    let fake_bin = world.root().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("创建假 bin 目录");
+    let gcloud_marker = world.root().join("gcloud-invoked.marker");
+    let fake_gcloud = fake_bin.join("gcloud");
+    fs::write(
+        &fake_gcloud,
+        format!(
+            "#!/bin/sh\necho invoked > '{}'\necho ya29.fake-gcloud-token\n",
+            gcloud_marker.display()
+        ),
+    )
+    .expect("写入假 gcloud 脚本");
+    fs::set_permissions(&fake_gcloud, fs::Permissions::from_mode(0o700)).expect("授权假 gcloud");
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    world.set_env("PATH", format!("{}:{current_path}", fake_bin.display()));
+    world.set_env("GOOGLE_APPLICATION_CREDENTIALS", env_adc.to_str().unwrap());
+    world.set_env("GOOGLE_CLOUD_PROJECT", "env-gcp-project");
+    world.set_env("GOOGLE_VERTEX_PROJECT", "env-vertex-project");
+    world.set_env("GOOGLE_VERTEX_LOCATION", "us-central1");
+    world.set_env("CLOUD_ML_REGION", "us-central1");
+    world.set_env("GCE_METADATA_HOST", metadata_addr.to_string());
+    world.set_env("GCE_METADATA_ROOT", metadata_addr.to_string());
+
+    let vertex_client_id = "vertex-sentinel-id-7319.apps.googleusercontent.com";
+    let vertex_client_secret = "vertex-sentinel-secret-7319";
+    let vertex_access_token = "ya29.vertex-sentinel-access-7319";
+    let vertex_refresh_token = "1//vertex-sentinel-refresh-7319";
+    let mut evidence = ScenarioEvidence::new(
+        &world,
+        &spec.name,
+        [
+            vertex_client_id.to_owned(),
+            vertex_client_secret.to_owned(),
+            vertex_access_token.to_owned(),
+            vertex_refresh_token.to_owned(),
+        ],
+    )
+    .expect("创建场景证据");
+
+    // 隔离外部公网 CA：无论离线沙箱还是联网 CI，假凭据都绝不会真正与 Google 服务器完成 TLS 握手。
+    let isolated_ca = world.root().join("isolated-ca.pem");
+    fs::write(&isolated_ca, TlsIdentity::generate().unwrap().ca_pem()).expect("写入隔离 CA");
+    world
+        .start_daemon_with(
+            &DaemonOptions::new().env("SSL_CERT_FILE", isolated_ca.display().to_string()),
+        )
+        .expect("启动隔离 TLS 的后台");
+    world.init_git_project().expect("初始化项目");
+    let vertex_probe_dir = world.project_dir().join(".lattice/agents/vertex-probe");
+    fs::create_dir_all(&vertex_probe_dir).expect("创建 vertex 探测 agent 目录");
+    fs::write(
+        vertex_probe_dir.join("agent.toml"),
+        "schema_version = 1\n[agent]\nname = \"vertex-probe\"\nmodel = \"vertex/gemini-2.5-flash\"\n[prompt]\nsystem = \"hi\"\n[llm.retry]\nmax_retries = 0\n",
+    )
+    .expect("写入 vertex 探测 agent.toml");
+
+    let driver = lattice_system_harness::cli::driver();
+    let find_vertex = |stdout: &[u8]| -> Result<serde_json::Value, AssertError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(stdout).expect("解析 auth status JSON");
+        value["providers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["provider"] == "vertex").cloned())
+            .ok_or_else(|| AssertError::StdoutMissing {
+                expected: "providers 列表中包含 vertex".into(),
+            })
+    };
+
+    let result = (|| -> Result<(), AssertError> {
+        let config_dir = world.home().join(".lattice");
+        let providers_path = config_dir.join("providers.toml");
+        let providers_before = fs::read(&providers_path).ok();
+        require(
+            providers_before
+                .as_deref()
+                .is_none_or(|bytes| !String::from_utf8_lossy(bytes).contains("vertex")),
+            "初始测试夹具 providers.toml 不应包含 vertex 声明",
+        )?;
+        // 阶段 A：未在 providers.toml 声明 vertex；虽有 ADC/metadata/gcloud 与 GCP 环境变量，仍必须报告缺少 vertex_client。
+        let status_no_client = run(&world, &spec, &["--json", "auth", "status"]);
+        evidence.record_command(
+            "无 providers.toml 且未录入 client 时查询 auth status",
+            &status_no_client,
+        );
+        assert_exit_success(&status_no_client)?;
+        let row = find_vertex(&status_no_client.stdout)?;
+        require(
+            row["availability"]
+                == serde_json::json!({"status": "unconfigured", "requirement": "vertex_client"}),
+            format!("未录入 client 时应要求 vertex_client，实际：{row}"),
+        )?;
+
+        // 阶段 B：通过标准输入管道录入多行 Google Desktop client (`installed`) JSON（自动读取 project_id 并默认 global，无需 providers.toml）。
+        let installed_json = format!(
+            "{{\n  \"installed\": {{\n    \"client_id\": \"{vertex_client_id}\",\n    \"project_id\": \"oauth-client-proj\",\n    \"client_secret\": \"{vertex_client_secret}\",\n    \"redirect_uris\": [\"http://localhost\"]\n  }}\n}}\n"
+        );
+        let set_out = driver
+            .run_with_stdin(
+                &world,
+                &lattice_system_harness::LatticeCommand {
+                    args: vec![
+                        "--json".into(),
+                        "auth".into(),
+                        "set".into(),
+                        "vertex".into(),
+                    ],
+                    timeout: Some(budget.cap_timeout(spec.step_timeout())),
+                },
+                installed_json.as_bytes(),
+            )
+            .expect("运行 lattice auth set vertex");
+        evidence.record_command("录入 vertex Desktop OAuth client", &set_out);
+        assert_exit_success(&set_out)?;
+        let set_json: serde_json::Value =
+            serde_json::from_slice(&set_out.stdout).expect("解析 auth set JSON");
+        require(
+            set_json == serde_json::json!({"type": "auth", "action": "set", "provider": "vertex"}),
+            format!("auth set vertex JSON 响应不符：{set_json}"),
+        )?;
+        let auth_mode = fs::metadata(config_dir.join("auth.json"))
+            .expect("读取 auth.json 权限")
+            .permissions()
+            .mode()
+            & 0o777;
+        require(
+            auth_mode == 0o600,
+            format!("auth.json 权限必须为 0600，实际：{auth_mode:#o}"),
+        )?;
+        let saved_auth: serde_json::Value = serde_json::from_slice(
+            &fs::read(config_dir.join("auth.json")).expect("读取 auth.json"),
+        )
+        .expect("解析 auth.json");
+        require(
+            saved_auth["providers"]["vertex"]["project"] == "oauth-client-proj"
+                && saved_auth["providers"]["vertex"]["location"] == "global",
+            format!(
+                "auth set vertex 必须自动提取 installed.project_id 并默认 location=global，实际：{}",
+                saved_auth["providers"]["vertex"]
+            ),
+        )?;
+        require(
+            fs::read(&providers_path).ok() == providers_before,
+            "auth set vertex 绝不得创建或改写用户配置文件 providers.toml",
+        )?;
+
+        let status_no_login = run(&world, &spec, &["--json", "auth", "status"]);
+        evidence.record_command("录入 client 后查询 auth status", &status_no_login);
+        assert_exit_success(&status_no_login)?;
+        let row = find_vertex(&status_no_login.stdout)?;
+        require(
+            row["availability"]
+                == serde_json::json!({"status": "unconfigured", "requirement": "vertex_login"}),
+            format!("未登录时即使存在有效 ADC 也必须要求 vertex_login，实际：{row}"),
+        )?;
+
+        // 状态 1（未登录）：尝试用 vertex 模型运行必须在流前被配置拒绝，不退回 ADC。
+        let unauthed_run = run(
+            &world,
+            &spec,
+            &[
+                "--json",
+                "run",
+                "probe unauthenticated",
+                "--agent",
+                "vertex-probe",
+            ],
+        );
+        evidence.record_command("未登录状态下尝试运行 vertex 模型", &unauthed_run);
+        assert_exit_code(&unauthed_run, 2)?;
+        require(
+            String::from_utf8_lossy(&unauthed_run.stdout).contains("lattice auth login vertex"),
+            "未登录运行 vertex 应提示执行 lattice auth login vertex",
+        )?;
+
+        // 状态 2（应用内有效凭据）：写入未过期 auth.json 记录，核验 ready/email/expires_at、
+        // 触发模型请求不读取 ADC、以及 logout 保留 client 材料并退回 vertex_login。
+        let write_vertex_auth = |expires_at: &str| {
+            let auth_path = config_dir.join("auth.json");
+            fs::write(
+                &auth_path,
+                serde_json::json!({
+                    "version": 1,
+                    "providers": {
+                        "vertex": {
+                            "type": "vertex",
+                            "client_id": vertex_client_id,
+                            "client_secret": vertex_client_secret,
+                            "project": "oauth-client-proj",
+                            "location": "global",
+                            "account": {
+                                "subject": "google-sub-7319",
+                                "email": "vertex-user@example.com"
+                            },
+                            "tokens": {
+                                "access_token": vertex_access_token,
+                                "refresh_token": vertex_refresh_token,
+                                "id_token": "vertex-sentinel-id-token-7319",
+                                "expires_at": expires_at,
+                                "scopes": [
+                                    "openid",
+                                    "email",
+                                    "https://www.googleapis.com/auth/cloud-platform.read-only"
+                                ]
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("写入 vertex auth.json");
+            fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600))
+                .expect("设置 auth.json 权限");
+        };
+        write_vertex_auth("2099-01-01T00:00:00Z");
+        let status_ready = run(&world, &spec, &["--json", "auth", "status"]);
+        evidence.record_command("有效凭据状态下查询 auth status", &status_ready);
+        assert_exit_success(&status_ready)?;
+        let row = find_vertex(&status_ready.stdout)?;
+        require(
+            row["availability"] == serde_json::json!({"status": "ready"})
+                && row["email"] == "vertex-user@example.com"
+                && row["expires_at"] == "2099-01-01T00:00:00Z",
+            format!("有效应用凭据应报告 ready、email 与 expires_at，实际：{row}"),
+        )?;
+        let valid_run = run(
+            &world,
+            &spec,
+            &[
+                "--json",
+                "run",
+                "probe valid app creds",
+                "--agent",
+                "vertex-probe",
+            ],
+        );
+        evidence.record_command(
+            "有效凭据状态下发起 vertex 模型请求（隔离 CA 阻断公网）",
+            &valid_run,
+        );
+        assert_exit_code(&valid_run, 1)?;
+        let valid_sent =
+            lattice_system_harness::parse_send_stdout(&valid_run.stdout, valid_run.exit_code());
+        require(
+            valid_sent.accepted_turn_id().is_some(),
+            "有效应用凭据下轮次应获后台接受并进入发送路径",
+        )?;
+
+        // 状态 3（过期 / 刷新失败）：写入已过期 token，触发按需刷新失败，不得回落到 ADC、metadata 或 gcloud。
+        write_vertex_auth("2020-01-01T00:00:00Z");
+        let expired_run = run(
+            &world,
+            &spec,
+            &[
+                "--json",
+                "run",
+                "probe expired refresh",
+                "--agent",
+                "vertex-probe",
+            ],
+        );
+        evidence.record_command("过期凭据状态下触发刷新失败", &expired_run);
+        assert_exit_code(&expired_run, 1)?;
+        let expired_sent =
+            lattice_system_harness::parse_send_stdout(&expired_run.stdout, expired_run.exit_code());
+        require(
+            expired_sent.accepted_turn_id().is_some(),
+            "过期应用凭据下轮次应获后台接受并在发送前触发按需刷新",
+        )?;
+        let expired_stdout = String::from_utf8_lossy(&expired_run.stdout);
+        let expired_stderr = String::from_utf8_lossy(&expired_run.stderr);
+        for secret in [
+            vertex_client_id,
+            vertex_client_secret,
+            vertex_access_token,
+            vertex_refresh_token,
+        ] {
+            require(
+                !expired_stdout.contains(secret) && !expired_stderr.contains(secret),
+                format!("刷新失败输出不得泄漏 vertex 秘密哨兵 {secret}"),
+            )?;
+        }
+
+        // auth logout vertex 清除 token 并保留 client 材料（隔离网络下远端撤销报告 unconfirmed）。
+        let logout = run(&world, &spec, &["--json", "auth", "logout", "vertex"]);
+        evidence.record_command("登出 vertex 账号并保留 client 材料", &logout);
+        assert_exit_success(&logout)?;
+        let logout_json: serde_json::Value =
+            serde_json::from_slice(&logout.stdout).expect("解析 auth logout JSON");
+        require(
+            logout_json
+                == serde_json::json!({
+                    "type": "auth",
+                    "action": "logout",
+                    "provider": "vertex",
+                    "revocation": "unconfirmed"
+                }),
+            format!("auth logout vertex 响应不符：{logout_json}"),
+        )?;
+        let status_after_logout = run(&world, &spec, &["--json", "auth", "status"]);
+        evidence.record_command("登出后查询 auth status", &status_after_logout);
+        assert_exit_success(&status_after_logout)?;
+        let row = find_vertex(&status_after_logout.stdout)?;
+        require(
+            row["availability"]
+                == serde_json::json!({"status": "unconfigured", "requirement": "vertex_login"}),
+            format!("登出后应保留 client 材料并退回 vertex_login，实际：{row}"),
+        )?;
+
+        // 阶段 D：含哨兵秘密的配置拒绝必须完整脱敏 client_id 与 client_secret。
+        let bad_profile_dir = world.project_dir().join(".lattice/agents/bad-vertex");
+        fs::create_dir_all(&bad_profile_dir).expect("创建测试 agent 目录");
+        fs::write(
+            bad_profile_dir.join("agent.toml"),
+            format!(
+                "schema_version = 1\n[agent]\nname = \"{vertex_client_id} {vertex_client_secret}\"\nmodel = \"vertex/gemini-4-carbon\"\n[prompt]\nsystem = \"hi\"\n[unknown_section]\nflag = true\n"
+            ),
+        )
+        .expect("写入非法 agent.toml");
+        let rejected = run(
+            &world,
+            &spec,
+            &["--json", "run", "test redaction", "--agent", "bad-vertex"],
+        );
+        evidence.record_command("触发包含 vertex client 哨兵的配置拒绝", &rejected);
+        assert_exit_code(&rejected, 2)?;
+        let stdout_text = String::from_utf8_lossy(&rejected.stdout);
+        let stderr_text = String::from_utf8_lossy(&rejected.stderr);
+        for secret in [vertex_client_id, vertex_client_secret] {
+            require(
+                !stdout_text.contains(secret) && !stderr_text.contains(secret),
+                format!("公开输出泄漏了 vertex 凭据哨兵 {secret}"),
+            )?;
+        }
+
+        // 阶段 E：auth remove vertex 清除 client 材料并返回 not_needed，状态退回 vertex_client。
+        let removed = run(&world, &spec, &["--json", "auth", "remove", "vertex"]);
+        evidence.record_command("删除 vertex 凭据材料", &removed);
+        assert_exit_success(&removed)?;
+        let removed_json: serde_json::Value =
+            serde_json::from_slice(&removed.stdout).expect("解析 auth remove JSON");
+        require(
+            removed_json
+                == serde_json::json!({
+                    "type": "auth",
+                    "action": "remove",
+                    "provider": "vertex",
+                    "removed": true,
+                    "revocation": "not_needed"
+                }),
+            format!("auth remove vertex 响应不符：{removed_json}"),
+        )?;
+        let status_after_remove = run(&world, &spec, &["--json", "auth", "status"]);
+        evidence.record_command("删除后查询 auth status", &status_after_remove);
+        assert_exit_success(&status_after_remove)?;
+        let row = find_vertex(&status_after_remove.stdout)?;
+        require(
+            row["availability"]
+                == serde_json::json!({"status": "unconfigured", "requirement": "vertex_client"}),
+            format!("删除后应回到 vertex_client，实际：{row}"),
+        )?;
+
+        require(
+            adc_watch.event_bytes() == 0,
+            "未登录、有效应用凭据与刷新失败三种状态下均不得打开或读取任何系统 ADC 文件",
+        )?;
+        require(
+            metadata_hits.load(Ordering::SeqCst) == 0,
+            format!(
+                "后台与前端不得向 GCE metadata server 发起任何请求（实际收到 {} 次）",
+                metadata_hits.load(Ordering::SeqCst)
+            ),
+        )?;
+        require(
+            !gcloud_marker.exists(),
+            "后台与前端不得调用 PATH 中的 gcloud 命令",
+        )
+    })();
+
+    metadata_stop.store(true, Ordering::SeqCst);
+    let _ = metadata_thread.join();
+    finish_evidence(evidence, result);
+}

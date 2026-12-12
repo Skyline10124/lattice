@@ -2359,6 +2359,9 @@ async fn gateway_and_all_turns_share_the_same_credential_lifecycle() {
     assert!(first.configuration.chatgpt_auth.logout().await.is_err());
     assert!(second.configuration.chatgpt_auth.remove().await.is_err());
     assert!(gateway.chatgpt_auth().logout().await.is_err());
+    gateway.vertex_auth().shutdown().await.unwrap();
+    assert!(first.configuration.vertex_auth.logout().await.is_err());
+    assert!(second.configuration.vertex_auth.remove().await.is_err());
 }
 
 #[tokio::test]
@@ -3983,4 +3986,84 @@ async fn finish_reason_logs_completion_absence_and_redaction() {
             }
         }
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn vertex_oauth_request_uses_current_token_and_quota_project() {
+    use serde_json::json;
+    let directory = private_dir();
+    let path = directory.path().join("auth.json");
+    // project / location / quota_project 单一归属 auth.json，无需 providers.toml。
+    let save = |token: &str, expiry: chrono::DateTime<chrono::Utc>| {
+        std::fs::write(
+            &path,
+            json!({"version": 1, "providers": {"vertex": {
+                "type": "vertex",
+                "client_id": "vertex-client-e2e.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-vertex-secret-e2e",
+                "project": "demo-proj",
+                "location": "global",
+                "quota_project": "quota-proj-42",
+                "account": {"subject": "google-sub-e2e", "email": "e2e@example.com"},
+                "tokens": {
+                    "access_token": token,
+                    "refresh_token": "1//vertex-e2e-refresh",
+                    "id_token": "vertex-e2e-id",
+                    "expires_at": expiry.to_rfc3339(),
+                    "scopes": ["openid", "email", "https://www.googleapis.com/auth/cloud-platform.read-only"]
+                }
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    save(
+        "expired-snapshot",
+        chrono::Utc::now() - chrono::TimeDelta::hours(1),
+    );
+    let gateway = RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()]).unwrap();
+    let mut resolved = gateway
+        .open_turn()
+        .resolve(&ModelTarget::test_target("vertex", "model-id"))
+        .await
+        .expect("过期但已登录的 Vertex 应通过准入解析，刷新延迟到发送前");
+    assert_eq!(
+        resolved.provider.base_url,
+        "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/google",
+        "生产配置必须按 (project, location) 生成官方 Vertex 端点"
+    );
+
+    let mut server = Server::start(true).await;
+    // 仅测试内部发送入口；生产固定官方 endpoint 不提供改写开关。
+    resolved.provider.base_url = server.url.clone();
+    save(
+        "ya29.live-vertex-bearer",
+        chrono::Utc::now() + chrono::TimeDelta::hours(1),
+    );
+    complete(
+        resolved
+            .stream_chat(
+                request("vertex"),
+                Arc::new(crate::NoImages),
+                StreamControl::default(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let received = server.next().await;
+    assert_eq!(
+        received.path,
+        "/v1/models/model-id:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        received.headers["authorization"],
+        "Bearer ya29.live-vertex-bearer"
+    );
+    assert_eq!(received.headers["x-goog-user-project"], "quota-proj-42");
+    assert!(
+        !received.headers.contains_key("x-goog-api-key"),
+        "Vertex OAuth 请求不得附带 AI Studio 的 x-goog-api-key 头"
+    );
 }

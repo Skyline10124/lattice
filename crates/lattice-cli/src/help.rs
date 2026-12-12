@@ -429,9 +429,9 @@ pub(crate) fn parse_invocation_id(value: &str) -> Result<lattice_local::Invocati
 }
 
 pub(crate) fn parse_login_provider(value: &str) -> Result<String, String> {
-    if value == "chatgpt" {
+    if matches!(value, "chatgpt" | "vertex") {
         Ok(value.to_owned())
     } else {
-        Err("不支持的登录 provider，当前仅支持 chatgpt".to_owned())
+        Err("不支持的登录 provider，当前仅支持 chatgpt、vertex".to_owned())
     }
 }

@@ -126,6 +126,6 @@ IM 网关（[ADR 0011](0011-im-gateway-inside-backend.md)）把 Telegram 私聊�
 
 - **代码**：`lattice-session` 增加转换登记表、升级函数、格式查询与门禁测试；`lattice-ipc` 增加两项操作并递增协议版本；`lattice-server` 转交请求，并在升级期间协调 `StoreManager`；`lattice-cli` 的 `restart`、`install` 在核对协议之后，经用户确认（终端提示或 `--upgrade-store`）触发升级。
 - **数据**：会话库目录只保留最近一次升级前的副本，更早的副本在下一次升级成功后自动删除。
-- **合同**：修订[身份、版本与打开](../architecture/storage.md#身份版本与打开)中的打开与升级规则；[实现模块与公开操作](../architecture/session/operations.md)补 `restart`、`install` 的升级行为；场景卡片[后台与升级](../development/scenarios/manual/daemon-and-upgrade.md)同步。
+- **合同**：修订[身份、版本与打开](../architecture/storage.md#身份版本与打开)中的打开与升级规则；[实现模块与公开操作](../architecture/session/operations.md)补 `restart`、`install` 的升级行为；场景卡片[后台与升级](https://github.com/Skyline10124/lattice/blob/8b39170ae4cd5c558990b33aa90c8fe158ce63c8/docs/development/scenarios/manual/daemon-and-upgrade.md)同步。
 - **流程**：每个递增会话库格式版本的 PR 都附转换、新增一版的旧格式夹具与预期结果，并更新已有夹具的预期结果；做不到转换时附维护者批准的硬切登记。
 - **存储增长**：保留之后会话库只增不减，`blobs` 不回收；打开时整库扫描的耗时与常驻内存随之增长，见 #441。

@@ -50,7 +50,7 @@ fn build_auth_headers(
         Auth::XApiKey => "x-api-key",
         Auth::XGoogApiKey => "x-goog-api-key",
         // OAuth 的认证头由每次发送前取得的 token 构造。
-        Auth::None | Auth::OauthChatgpt => return Ok(Vec::new()),
+        Auth::None | Auth::OauthChatgpt | Auth::OauthVertex => return Ok(Vec::new()),
     };
     // 面向用户的可用性已在网关 resolve 阶段统一判定，此处保留为内部不变量。
     let key = api_key.ok_or_else(|| LlmError::Config {
@@ -742,10 +742,12 @@ pub(crate) struct RequestEndpoint<'a> {
     pub(crate) provider: &'a lattice_conversation::ProviderId,
     pub(crate) model: &'a lattice_conversation::ModelId,
     pub(crate) base_url: &'a str,
+    pub(crate) quota_project: Option<&'a str>,
     pub(crate) protocol: Protocol,
     pub(crate) auth: Auth,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) chatgpt_auth: &'a crate::auth::ChatgptAuth,
+    pub(crate) vertex_auth: &'a crate::auth::VertexAuth,
     pub(crate) roots: &'a [reqwest::Certificate],
     pub(crate) client: Arc<TurnClient>,
 }
@@ -838,10 +840,10 @@ pub(crate) async fn dispatch(
     images: Arc<dyn crate::ImageSource>,
     control: StreamControl,
 ) -> Result<LlmStream, LlmError> {
-    let access_token = if endpoint.auth == Auth::OauthChatgpt {
-        Some(endpoint.chatgpt_auth.access_token().await?)
-    } else {
-        None
+    let access_token = match endpoint.auth {
+        Auth::OauthChatgpt => Some(endpoint.chatgpt_auth.access_token().await?),
+        Auth::OauthVertex => Some(endpoint.vertex_auth.access_token().await?),
+        _ => None,
     };
     let credentials = access_token.as_ref().map_or_else(
         || endpoint.credentials.clone(),
@@ -913,6 +915,9 @@ pub(crate) async fn dispatch(
     }
     if let Some(id) = client_request_id {
         req_builder = req_builder.header("x-client-request-id", id);
+    }
+    if let Some(quota_project) = endpoint.quota_project {
+        req_builder = req_builder.header("x-goog-user-project", quota_project);
     }
     for (name, value) in headers {
         req_builder = req_builder.header(name, value);

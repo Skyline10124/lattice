@@ -13,6 +13,7 @@ mod config;
 mod gateway;
 mod identity;
 mod ledger;
+mod markdown;
 mod media;
 mod redact;
 mod reply;

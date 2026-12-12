@@ -49,6 +49,26 @@ impl Document {
                         ]);
                     }
                 }
+                Credential::Vertex {
+                    client_id,
+                    client_secret,
+                    account,
+                    tokens,
+                    ..
+                } => {
+                    values.push(client_id.0.as_str());
+                    values.push(client_secret.0.as_str());
+                    if let Some(account) = account {
+                        values.push(account.subject.0.as_str());
+                    }
+                    if let Some(tokens) = tokens {
+                        values.extend([
+                            tokens.access_token.0.as_str(),
+                            tokens.refresh_token.0.as_str(),
+                            tokens.id_token.0.as_str(),
+                        ]);
+                    }
+                }
             }
         }
         // 先替换长值，避免较短凭据遮住长凭据的一部分后留下后缀。
@@ -89,6 +109,26 @@ pub(super) enum Credential {
         host_id: Secret,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         client_id: Option<Secret>,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            default,
+            deserialize_with = "optional_object"
+        )]
+        account: Option<Account>,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            default,
+            deserialize_with = "optional_object"
+        )]
+        tokens: Option<Tokens>,
+    },
+    Vertex {
+        client_id: Secret,
+        client_secret: Secret,
+        project: String,
+        location: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        quota_project: Option<String>,
         #[serde(
             skip_serializing_if = "Option::is_none",
             default,
@@ -194,6 +234,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Document, AuthError> {
                 if id == "chatgpt" {
                     return Err(AuthError::InvalidFile("chatgpt requires a chatgpt entry"));
                 }
+                if id == "vertex" {
+                    return Err(AuthError::InvalidFile("vertex requires a vertex entry"));
+                }
                 validate_key(&key.0).map_err(|_| AuthError::InvalidFile("invalid API key"))?;
             }
             Credential::Chatgpt {
@@ -222,6 +265,42 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Document, AuthError> {
                     .any(|value| value.0.is_empty())
                 }) {
                     return Err(AuthError::InvalidFile("invalid chatgpt tokens"));
+                }
+            }
+            Credential::Vertex {
+                client_id,
+                client_secret,
+                project,
+                location,
+                quota_project,
+                account,
+                tokens,
+            } => {
+                if id != "vertex"
+                    || validate_key(&client_id.0).is_err()
+                    || validate_key(&client_secret.0).is_err()
+                    || crate::provider::validate_gcp_project_id(project).is_err()
+                    || crate::provider::validate_vertex_location(location).is_err()
+                    || quota_project
+                        .as_deref()
+                        .is_some_and(|qp| crate::provider::validate_gcp_project_id(qp).is_err())
+                    || account.is_some() != tokens.is_some()
+                    || account
+                        .as_ref()
+                        .is_some_and(|value| value.subject.0.is_empty() || value.email.is_empty())
+                {
+                    return Err(AuthError::InvalidFile("invalid vertex entry"));
+                }
+                if tokens.as_ref().is_some_and(|tokens| {
+                    [
+                        &tokens.access_token,
+                        &tokens.refresh_token,
+                        &tokens.id_token,
+                    ]
+                    .iter()
+                    .any(|value| value.0.is_empty())
+                }) {
+                    return Err(AuthError::InvalidFile("invalid vertex tokens"));
                 }
             }
         }

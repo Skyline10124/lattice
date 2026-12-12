@@ -2503,6 +2503,37 @@ fn main() {
         let _ = listener_child.wait();
     }
 
+    /// 经短生命周期 `tee` 子进程写出并设可执行位，避免多线程测试进程短暂持有可写 fd 时，
+    /// 与同进程其他并发 `spawn` 撞出 Linux `ETXTBSY`。
+    fn write_executable_script(path: &Path, contents: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut child = Command::new("tee")
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动假 CLI 脚本写入子进程");
+        let write_err = {
+            let mut stdin = child.stdin.take().expect("写入子进程 stdin 应为管道");
+            std::io::Write::write_all(&mut stdin, contents).err()
+        };
+        let output = child.wait_with_output().expect("等待假 CLI 脚本写入子进程");
+        assert!(
+            output.status.success(),
+            "写入假 CLI 脚本失败（{}）：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        if let Some(err) = write_err {
+            panic!("向假 CLI 脚本写入子进程传输内容失败：{err}");
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("设置假 CLI 脚本可执行权限");
+    }
+
     #[test]
     fn external_daemon_winning_after_precheck_is_rejected_without_stopping_it() {
         let dir = short_tempdir();
@@ -2518,12 +2549,7 @@ fn main() {
             "#!/bin/sh\nCOORD='{}'\nif [ \"${{1:-}}\" = '--json' ] && [ \"${{2:-}}\" = 'daemon' ] && [ \"${{3:-}}\" = 'status' ]; then\n  if [ -e \"$COORD/external-listening\" ]; then\n    : > \"$COORD/status-probed\"\n    printf '{{\"stopping\":false}}\\n'\n    exit 0\n  fi\n  printf '{{\"type\":\"error\",\"kind\":\"not_running\"}}\\n'\n  exit 1\nfi\nif [ \"${{1:-}}\" = '--json' ] && [ \"${{2:-}}\" = 'daemon' ] && [ \"${{3:-}}\" = 'stop' ]; then\n  : > \"$COORD/stop-invoked\"\n  printf '{{\"owners\":0}}\\n'\n  exit 0\nfi\nexit 2\n",
             coord.display(),
         );
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&wrapper, script).expect("写入假 CLI 脚本");
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-                .expect("设置脚本可执行权限");
-        }
+        write_executable_script(&wrapper, script.as_bytes());
         let wrapper = std::fs::canonicalize(&wrapper).expect("规范化假 CLI 路径");
         let daemon_binary = fake_daemon_binary();
         let exe = std::env::current_exe().expect("当前测试二进制");

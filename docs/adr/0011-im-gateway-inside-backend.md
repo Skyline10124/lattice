@@ -4,6 +4,8 @@ status: accepted
 
 # ADR 0011：IM 网关作为本地后台的可选组件，首个平台为 Telegram
 
+- 部分被取代：ADR 0016（第 3 节中 systemd unit 的 `KillMode`：增加 `KillMode=mixed`，停机时 SIGTERM 只发给后台主进程；范围见 ADR 0016 的[与其他 ADR 的关系](0016-context-exchange-protocol.md#与其他-adr-的关系)）
+
 ## 背景
 
 ### 现状
