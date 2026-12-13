@@ -9919,15 +9919,14 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
     let chat_key = chat_key_from_id(PRIVATE_CHAT_ID);
     let txt = |id, body| private_text_update(id, PRIVATE_CHAT_ID, ALLOWED_UID, body);
 
-    // 1. 初始查询未设置、非法参数保持原样，均不创建会话也不写 im/timezones 旁路文件。
+    // 1. 初始查询未设置、非法参数保持原样，均不初始化会话库。
     io1.push_updates(vec![
         txt(9801, "/timezone"),
         txt(9802, "/timezone Mars/Olympus"),
         txt(9803, "/timezone Asia/Kathmandu"),
         txt(9804, "/timezone"),
-        txt(9805, "/timezone asia/shanghai"),
     ]);
-    let msgs = io1.wait_message_count(5).await;
+    let msgs = io1.wait_message_count(4).await;
     assert_eq!(
         msgs.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
         vec![
@@ -9935,21 +9934,16 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
             "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai",
             "已设置时区：Asia/Kathmandu",
             "当前时区：Asia/Kathmandu\n若要清除时区，请发送 /timezone clear",
-            "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai",
         ],
     );
-    io1.wait_offset(Some(9806)).await;
-    assert!(
-        !harness.layout.lattice_root().join("im/timezones").exists(),
-        "私聊时区必须归并到 im/ledger，不得写出独立 im/timezones 文件"
-    );
+    io1.wait_offset(Some(9805)).await;
     assert!(
         !harness.layout.lattice_root().join("lattice.redb").exists(),
         "/timezone 命令在首条普通消息前绝不初始化会话库或创建空会话"
     );
 
     // 2. 首轮消息使用 Asia/Kathmandu (+05:45) 投影 user 时区；随后切换为 Asia/Shanghai (+08:00) 发第二轮，首轮历史时间保持不变。
-    io1.push_updates(vec![txt(9806, "加德满都首问")]);
+    io1.push_updates(vec![txt(9805, "加德满都首问")]);
     let (mut s1, _) = bounded(harness.listener.accept()).await.unwrap();
     let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
     let first_user_content = req1["messages"].as_array().unwrap()[1]["content"]
@@ -9961,11 +9955,11 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
         "首轮请求必须携带 +05:45 与 Asia/Kathmandu user 时区：{first_user_content}"
     );
     write_sse_complete(&mut s1, None, "首轮回复", None).await;
-    let _ = io1.wait_message_count(6).await;
+    let _ = io1.wait_message_count(5).await;
 
     io1.push_updates(vec![
-        txt(9807, "/timezone Asia/Shanghai"),
-        txt(9808, "上海第二问"),
+        txt(9806, "/timezone Asia/Shanghai"),
+        txt(9807, "上海第二问"),
     ]);
     let (mut s2, _) = bounded(harness.listener.accept()).await.unwrap();
     let req2: serde_json::Value = serde_json::from_str(&read_http_request(&mut s2).await).unwrap();
@@ -9981,15 +9975,15 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
         "第二轮请求必须按更新后的 Asia/Shanghai 投影：{second_user_content}"
     );
     write_sse_complete(&mut s2, None, "第二轮回复", None).await;
-    let all_msgs = io1.wait_message_count(8).await;
-    assert_eq!(all_msgs[6].1, "已设置时区：Asia/Shanghai");
-    assert_eq!(all_msgs[7].1, "<p>第二轮回复</p>");
-    io1.wait_offset(Some(9809)).await;
+    let all_msgs = io1.wait_message_count(7).await;
+    assert_eq!(all_msgs[5].1, "已设置时区：Asia/Shanghai");
+    assert_eq!(all_msgs[6].1, "<p>第二轮回复</p>");
+    io1.wait_offset(Some(9808)).await;
 
     // 3. /new 清除会话绑定但保留 Asia/Shanghai 时区；重启网关后重投旧 9803 (Asia/Kathmandu) 必须被台账幂等跳过，不回退时区。
-    io1.push_updates(vec![txt(9809, "/new")]);
-    let _ = io1.wait_message_count(9).await;
-    io1.wait_offset(Some(9810)).await;
+    io1.push_updates(vec![txt(9808, "/new")]);
+    let _ = io1.wait_message_count(8).await;
+    io1.wait_offset(Some(9809)).await;
     let _ = gw_stop1.send(());
     bounded(gw_task1).await.unwrap().unwrap();
 

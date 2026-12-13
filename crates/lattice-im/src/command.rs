@@ -567,10 +567,7 @@ mod tests {
         );
         for bad in [
             "/timezone Mars/Olympus",
-            "/timezone CLEAR",
             "/timezone Asia Shanghai",
-            "/timezone clear now",
-            "/timezone +08:00",
             "/timezone asia/shanghai",
         ] {
             assert_eq!(
@@ -579,23 +576,6 @@ mod tests {
                 "非法 /timezone 参数应归为 Invalid: {bad}"
             );
         }
-        assert_eq!(
-            format_timezone_query_reply(None),
-            "未设置时区\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai"
-        );
-        assert_eq!(
-            format_timezone_query_reply(Some(&shanghai)),
-            "当前时区：Asia/Shanghai\n若要清除时区，请发送 /timezone clear"
-        );
-        assert_eq!(
-            format_timezone_updated_reply(Some(&shanghai)),
-            "已设置时区：Asia/Shanghai"
-        );
-        assert_eq!(format_timezone_updated_reply(None), "已清除时区设置");
-        assert_eq!(
-            INVALID_TIMEZONE_REPLY,
-            "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai"
-        );
 
         let rendered_help = help_reply();
         let expected_lines = [

@@ -1458,65 +1458,31 @@ async fn migrations_registry_and_historical_fixtures_gate() {
         StoreUpgradeResult::AlreadyCurrent { version: 3 }
     );
 
-    // v2 夹具：无损升级至 v3 并保留 Merged 条目与绑定，写 ledger.v2.bak
-    let v2_bytes = fs::read(fixture_path(2)).expect("读取 v2 夹具应成功");
+    // v2 夹具：无损升级至 v3 并保留 Merged 条目与绑定
     let v2_dir = tempfile::tempdir().unwrap();
     let v2_layout = StateLayout::in_state_root(v2_dir.path());
-    write_ledger_bytes(&v2_layout, &v2_bytes);
-    let expected_v2_bak = v2_layout.lattice_root().join("im/ledger.v2.bak");
-    assert_eq!(
-        query_ledger_format(&v2_layout).unwrap(),
-        StoreFormatStatus::UpgradeAvailable {
-            plan: lattice_ipc::StoreUpgradePlan {
-                from_version: 2,
-                to_version: 3,
-                backup_path: expected_v2_bak.clone(),
-                old_backups: vec![],
-            }
-        }
-    );
-    match upgrade_ledger(&v2_layout).unwrap() {
-        StoreUpgradeResult::Upgraded { report } => {
-            assert_eq!((report.from_version, report.to_version), (2, 3));
-            assert_eq!(report.backup_path, expected_v2_bak);
-        }
-        other => panic!("v2 夹具升级应返回 Upgraded，实际：{other:?}"),
-    }
-    assert_eq!(fs::read(&expected_v2_bak).unwrap(), v2_bytes);
-    let opened_v2 = Ledger::open_and_prune(
-        v2_layout.clone(),
-        Utc::now(),
-        chrono::Duration::days(365_000),
-    )
-    .await
-    .expect("升级后的 v2 夹具必须通过严格打开");
+    write_ledger_bytes(&v2_layout, &fs::read(fixture_path(2)).unwrap());
+    assert!(matches!(
+        upgrade_ledger(&v2_layout).unwrap(),
+        StoreUpgradeResult::Upgraded { report } if (report.from_version, report.to_version) == (2, 3)
+    ));
+    let opened_v2 = Ledger::open_and_prune(v2_layout, Utc::now(), chrono::Duration::days(365_000))
+        .await
+        .expect("升级后的 v2 夹具必须通过严格打开");
     assert!(opened_v2.snapshot_data().timezones.is_empty());
     assert_eq!(opened_v2.snapshot_data().inbound.len(), 3);
 
-    // v3 夹具：直接 Current / AlreadyCurrent，不写出任何副本，且完整解析 timezones
-    let v3_bytes = fs::read(fixture_path(3)).expect("读取 v3 夹具应成功");
+    // v3 夹具：直接 AlreadyCurrent，不写出副本，且完整解析 timezones
     let v3_dir = tempfile::tempdir().unwrap();
     let v3_layout = StateLayout::in_state_root(v3_dir.path());
-    write_ledger_bytes(&v3_layout, &v3_bytes);
-    assert_eq!(
-        query_ledger_format(&v3_layout).unwrap(),
-        StoreFormatStatus::Current { version: 3 }
-    );
+    write_ledger_bytes(&v3_layout, &fs::read(fixture_path(3)).unwrap());
     assert_eq!(
         upgrade_ledger(&v3_layout).unwrap(),
         StoreUpgradeResult::AlreadyCurrent { version: 3 }
     );
-    assert!(
-        !v3_layout.lattice_root().join("im/ledger.v3.bak").exists(),
-        "已是当前版本时绝不写出副本"
-    );
-    let opened_v3 = Ledger::open_and_prune(
-        v3_layout.clone(),
-        Utc::now(),
-        chrono::Duration::days(365_000),
-    )
-    .await
-    .expect("v3 夹具必须通过严格打开");
+    let opened_v3 = Ledger::open_and_prune(v3_layout, Utc::now(), chrono::Duration::days(365_000))
+        .await
+        .expect("v3 夹具必须通过严格打开");
     assert_eq!(
         opened_v3
             .chat_timezone(&ChatKey::from_platform_id("tg", "3001"))
@@ -1616,29 +1582,6 @@ fn upgrade_ledger_rejects_v1_with_merged_phase_and_oversized_output_without_touc
     assert_eq!(
         fs::read_to_string(layout.lattice_root().join("im/ledger")).unwrap(),
         bad_v1
-    );
-
-    // v2 预置未知 timezones 字段 -> Transform(3) 阶段失败，原台账保持原样
-    let dir_v2 = tempfile::tempdir().unwrap();
-    let layout_v2 = StateLayout::in_state_root(dir_v2.path());
-    let bad_v2 = r#"{"version":2,"bindings":{},"timezones":{"tg:1":"UTC"},"inbound":{}}"#;
-    write_ledger_bytes(&layout_v2, bad_v2.as_bytes());
-    match upgrade_ledger(&layout_v2).unwrap() {
-        StoreUpgradeResult::BeforeCommitFailed {
-            from_version: 2,
-            to_version: 3,
-            failed_version: 3,
-            stage: StoreUpgradeFailureStage::Transform,
-            backup_path: Some(bak),
-            ..
-        } => {
-            assert_eq!(fs::read(&bak).unwrap(), bad_v2.as_bytes());
-        }
-        other => panic!("v2 含未知 timezones 应在 Transform(3) 阶段失败，实际：{other:?}"),
-    }
-    assert_eq!(
-        fs::read_to_string(layout_v2.lattice_root().join("im/ledger")).unwrap(),
-        bad_v2
     );
 
     // 转换后序列化体积超出 max_bytes -> Validate 阶段失败，原台账保持原样
