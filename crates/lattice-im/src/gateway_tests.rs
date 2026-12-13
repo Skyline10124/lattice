@@ -9941,24 +9941,15 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
     let io1 = Arc::new(FakeTelegramIo::default());
     let (gw_stop1, gw_task1) = harness.spawn_gateway(Arc::clone(&io1));
     let chat_key = chat_key_from_id(PRIVATE_CHAT_ID);
+    let txt = |id, body| private_text_update(id, PRIVATE_CHAT_ID, ALLOWED_UID, body);
 
     // 1. 初始查询未设置、非法参数保持原样，均不创建会话也不写 im/timezones 旁路文件。
     io1.push_updates(vec![
-        private_text_update(9801, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone"),
-        private_text_update(9802, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone Mars/Olympus"),
-        private_text_update(
-            9803,
-            PRIVATE_CHAT_ID,
-            ALLOWED_UID,
-            "/timezone Asia/Kathmandu",
-        ),
-        private_text_update(9804, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone"),
-        private_text_update(
-            9805,
-            PRIVATE_CHAT_ID,
-            ALLOWED_UID,
-            "/timezone asia/shanghai",
-        ),
+        txt(9801, "/timezone"),
+        txt(9802, "/timezone Mars/Olympus"),
+        txt(9803, "/timezone Asia/Kathmandu"),
+        txt(9804, "/timezone"),
+        txt(9805, "/timezone asia/shanghai"),
     ]);
     let msgs = io1.wait_message_count(5).await;
     assert_eq!(
@@ -9982,12 +9973,7 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
     );
 
     // 2. 首轮消息使用 Asia/Kathmandu (+05:45) 投影 user 时区；随后切换为 Asia/Shanghai (+08:00) 发第二轮，首轮历史时间保持不变。
-    io1.push_updates(vec![private_text_update(
-        9806,
-        PRIVATE_CHAT_ID,
-        ALLOWED_UID,
-        "加德满都首问",
-    )]);
+    io1.push_updates(vec![txt(9806, "加德满都首问")]);
     let (mut s1, _) = bounded(harness.listener.accept()).await.unwrap();
     let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
     let first_user_content = req1["messages"].as_array().unwrap()[1]["content"]
@@ -10002,13 +9988,8 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
     let _ = io1.wait_message_count(6).await;
 
     io1.push_updates(vec![
-        private_text_update(
-            9807,
-            PRIVATE_CHAT_ID,
-            ALLOWED_UID,
-            "/timezone Asia/Shanghai",
-        ),
-        private_text_update(9808, PRIVATE_CHAT_ID, ALLOWED_UID, "上海第二问"),
+        txt(9807, "/timezone Asia/Shanghai"),
+        txt(9808, "上海第二问"),
     ]);
     let (mut s2, _) = bounded(harness.listener.accept()).await.unwrap();
     let req2: serde_json::Value = serde_json::from_str(&read_http_request(&mut s2).await).unwrap();
@@ -10030,12 +10011,7 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
     io1.wait_offset(Some(9809)).await;
 
     // 3. /new 清除会话绑定但保留 Asia/Shanghai 时区；重启网关后重投旧 9803 (Asia/Kathmandu) 必须被台账幂等跳过，不回退时区。
-    io1.push_updates(vec![private_text_update(
-        9809,
-        PRIVATE_CHAT_ID,
-        ALLOWED_UID,
-        "/new",
-    )]);
+    io1.push_updates(vec![txt(9809, "/new")]);
     let _ = io1.wait_message_count(9).await;
     io1.wait_offset(Some(9810)).await;
     let _ = gw_stop1.send(());
@@ -10044,18 +10020,8 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
     let io2 = Arc::new(FakeTelegramIo::default());
     let (gw_stop2, gw_task2) = harness.spawn_gateway(Arc::clone(&io2));
     io2.push_updates(vec![
-        private_text_update(
-            9803,
-            PRIVATE_CHAT_ID,
-            ALLOWED_UID,
-            "/timezone Asia/Kathmandu",
-        ),
-        private_text_update(
-            9810,
-            PRIVATE_CHAT_ID,
-            ALLOWED_UID,
-            "重置并重启后的新会话提问",
-        ),
+        txt(9803, "/timezone Asia/Kathmandu"),
+        txt(9810, "重置并重启后的新会话提问"),
     ]);
     let (mut s3, _) = bounded(harness.listener.accept()).await.unwrap();
     let req3: serde_json::Value = serde_json::from_str(&read_http_request(&mut s3).await).unwrap();
@@ -10074,8 +10040,8 @@ async fn timezone_command_persists_in_ledger_survives_new_restart_and_projects_u
 
     // 4. /timezone clear 清除偏好后，后续消息不再携带 timezone_source="user"。
     io2.push_updates(vec![
-        private_text_update(9811, PRIVATE_CHAT_ID, ALLOWED_UID, "/timezone clear"),
-        private_text_update(9812, PRIVATE_CHAT_ID, ALLOWED_UID, "清除时区后提问"),
+        txt(9811, "/timezone clear"),
+        txt(9812, "清除时区后提问"),
     ]);
     let (mut s4, _) = bounded(harness.listener.accept()).await.unwrap();
     let req4: serde_json::Value = serde_json::from_str(&read_http_request(&mut s4).await).unwrap();

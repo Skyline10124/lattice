@@ -34,6 +34,8 @@ pub(crate) struct VisibleCommandSpec {
     pub(crate) description: &'static str,
 }
 
+const TIMEZONE_USAGE: &str = "请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai";
+
 /// `/timezone` 参数无效时的固定双行中文提示。
 pub(crate) const INVALID_TIMEZONE_REPLY: &str = "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai";
 
@@ -99,8 +101,7 @@ pub(crate) enum ImCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TimezoneAction {
     Query,
-    Set(IanaTimeZone),
-    Clear,
+    Change(Option<IanaTimeZone>),
     Invalid,
 }
 
@@ -143,21 +144,14 @@ pub(crate) fn parse_text_input(text: &str) -> ParsedInput {
             return ParsedInput::Command(spec.command);
         }
     }
-    if rest == "timezone"
-        || rest
-            .strip_prefix("timezone")
-            .is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace))
+    match rest
+        .split_once(char::is_whitespace)
+        .map_or(rest, |(cmd, _)| cmd)
     {
-        return ParsedInput::Command(ImCommand::Timezone);
+        "timezone" => ParsedInput::Command(ImCommand::Timezone),
+        "start" => ParsedInput::Command(ImCommand::Start),
+        _ => ParsedInput::Message,
     }
-    if rest == "start"
-        || rest
-            .strip_prefix("start")
-            .is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace))
-    {
-        return ParsedInput::Command(ImCommand::Start);
-    }
-    ParsedInput::Message
 }
 
 /// 解析已命中 `/timezone` 命令的文本参数。
@@ -167,9 +161,9 @@ pub(crate) fn parse_timezone_command(text: &str) -> TimezoneAction {
     debug_assert_eq!(first, Some("/timezone"));
     match (parts.next(), parts.next()) {
         (None, _) => TimezoneAction::Query,
-        (Some("clear"), None) => TimezoneAction::Clear,
+        (Some("clear"), None) => TimezoneAction::Change(None),
         (Some(raw), None) => match IanaTimeZone::parse(raw) {
-            Ok(tz) => TimezoneAction::Set(tz),
+            Ok(tz) => TimezoneAction::Change(Some(tz)),
             Err(_) => TimezoneAction::Invalid,
         },
         (Some(_), Some(_)) => TimezoneAction::Invalid,
@@ -180,9 +174,7 @@ pub(crate) fn parse_timezone_command(text: &str) -> TimezoneAction {
 pub(crate) fn format_timezone_query_reply(current: Option<&IanaTimeZone>) -> String {
     match current {
         Some(tz) => format!("当前时区：{tz}\n若要清除时区，请发送 /timezone clear"),
-        None => {
-            "未设置时区\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai".into()
-        }
+        None => format!("未设置时区\n{TIMEZONE_USAGE}"),
     }
 }
 
@@ -567,11 +559,11 @@ mod tests {
         assert_eq!(parse_timezone_command("/timezone"), TimezoneAction::Query);
         assert_eq!(
             parse_timezone_command("/timezone Asia/Shanghai"),
-            TimezoneAction::Set(shanghai.clone())
+            TimezoneAction::Change(Some(shanghai.clone()))
         );
         assert_eq!(
             parse_timezone_command("/timezone   clear  "),
-            TimezoneAction::Clear
+            TimezoneAction::Change(None)
         );
         for bad in [
             "/timezone Mars/Olympus",
