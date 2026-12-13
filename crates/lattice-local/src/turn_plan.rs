@@ -369,9 +369,7 @@ mod tests {
                     ],
                 },
             ],
-            timezone: Some(crate::CallerTimeZone::client(
-                crate::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
-            )),
+            timezone: None,
             expected_settings: None,
             expected_position: Some(NodeId(1)),
         };
@@ -398,9 +396,7 @@ mod tests {
                 },
                 UserInputPart::Image { image: img1 },
             ],
-            timezone: Some(crate::CallerTimeZone::client(
-                crate::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
-            )),
+            timezone: None,
             expected_position: None,
         };
         assert!(check_feed_plan(&ok_feed).is_ok(), "合法 feed 计划应通过");

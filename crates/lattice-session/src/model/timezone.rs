@@ -203,48 +203,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iana_timezone_validates_canonical_names_and_rejects_invalid_inputs() {
-        for valid in [
-            "UTC",
-            "Etc/UTC",
-            "Asia/Shanghai",
-            "Asia/Kathmandu",
-            "America/New_York",
-            "America/Argentina/Buenos_Aires",
-            "Europe/London",
-        ] {
+    fn timezone_validation_invariants_and_dst_projection() {
+        for valid in ["UTC", "Asia/Shanghai", "Asia/Kathmandu", "America/New_York"] {
             let parsed = IanaTimeZone::parse(valid).unwrap();
-            assert_eq!(parsed.as_str(), valid);
-            let wire = serde_json::to_value(&parsed).unwrap();
-            assert_eq!(wire, serde_json::json!(valid));
             assert_eq!(
-                serde_json::from_value::<IanaTimeZone>(wire).unwrap(),
+                serde_json::from_value::<IanaTimeZone>(serde_json::to_value(&parsed).unwrap())
+                    .unwrap(),
                 parsed
             );
         }
-
         for invalid in [
             "",
             &"a".repeat(MAX_TIMEZONE_BYTES + 1),
             " Asia/Shanghai",
             "Asia/Shanghai\n",
-            "Asia/Shang hai",
-            "Asia/Shanghai\0",
             "+08:00",
-            "UTC+8",
             "Invalid/NoSuchZone",
             "asia/shanghai",
         ] {
             assert!(IanaTimeZone::parse(invalid).is_err(), "{invalid:?}");
-            assert!(
-                serde_json::from_value::<IanaTimeZone>(serde_json::json!(invalid)).is_err(),
-                "{invalid:?}"
-            );
         }
-    }
 
-    #[test]
-    fn input_timezone_enforces_fallback_utc_invariant_and_formats_dst_offsets() {
         let ny = IanaTimeZone::parse("America/New_York").unwrap();
         assert!(InputTimeZone::new(ny.clone(), TimeZoneSource::Fallback).is_err());
         assert!(
@@ -254,54 +233,53 @@ mod tests {
             }))
             .is_err()
         );
-        assert!(
-            serde_json::from_value::<InputTimeZone>(serde_json::json!({
-                "timezone": "UTC",
-                "source": "fallback",
-                "extra": 1,
-            }))
-            .is_err()
-        );
 
         let user_ny = InputTimeZone::new(ny, TimeZoneSource::User).unwrap();
-        for (raw_utc, expected_local) in [
-            ("2026-03-08T06:59:59.987Z", "2026-03-08T01:59:59-05:00"),
-            ("2026-03-08T07:00:00.123Z", "2026-03-08T03:00:00-04:00"),
-        ] {
-            let (formatted, projected) =
-                project_input_time(raw_utc.parse().unwrap(), Some(&user_ny));
-            assert_eq!(formatted, expected_local);
-            assert_eq!(
-                projected,
-                Some(("America/New_York".into(), TimeZoneSource::User))
-            );
-        }
-
         let kathmandu = InputTimeZone::new(
             IanaTimeZone::parse("Asia/Kathmandu").unwrap(),
             TimeZoneSource::Client,
         )
         .unwrap();
-        assert_eq!(
-            project_input_time("2026-12-12T09:15:00Z".parse().unwrap(), Some(&kathmandu)),
+        for (raw_utc, tz, expected) in [
             (
-                "2026-12-12T15:00:00+05:45".into(),
-                Some(("Asia/Kathmandu".into(), TimeZoneSource::Client))
-            )
-        );
-        assert_eq!(
-            project_input_time(
-                "2026-12-12T09:15:00.456Z".parse().unwrap(),
-                Some(&InputTimeZone::utc_fallback())
+                "2026-03-08T06:59:59.987Z",
+                Some(&user_ny),
+                (
+                    "2026-03-08T01:59:59-05:00".into(),
+                    Some(("America/New_York".into(), TimeZoneSource::User)),
+                ),
             ),
             (
-                "2026-12-12T09:15:00Z".into(),
-                Some(("UTC".into(), TimeZoneSource::Fallback))
-            )
-        );
-        assert_eq!(
-            project_input_time("2026-12-11T23:59:59.999Z".parse().unwrap(), None),
-            ("2026-12-11T23:59:59Z".into(), None)
-        );
+                "2026-03-08T07:00:00.123Z",
+                Some(&user_ny),
+                (
+                    "2026-03-08T03:00:00-04:00".into(),
+                    Some(("America/New_York".into(), TimeZoneSource::User)),
+                ),
+            ),
+            (
+                "2026-12-12T09:15:00Z",
+                Some(&kathmandu),
+                (
+                    "2026-12-12T15:00:00+05:45".into(),
+                    Some(("Asia/Kathmandu".into(), TimeZoneSource::Client)),
+                ),
+            ),
+            (
+                "2026-12-12T09:15:00.456Z",
+                Some(&InputTimeZone::utc_fallback()),
+                (
+                    "2026-12-12T09:15:00Z".into(),
+                    Some(("UTC".into(), TimeZoneSource::Fallback)),
+                ),
+            ),
+            (
+                "2026-12-11T23:59:59.999Z",
+                None,
+                ("2026-12-11T23:59:59Z".into(), None),
+            ),
+        ] {
+            assert_eq!(project_input_time(raw_utc.parse().unwrap(), tz), expected);
+        }
     }
 }

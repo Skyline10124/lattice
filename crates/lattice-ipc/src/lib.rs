@@ -33,7 +33,7 @@ pub use lattice_conversation::{
 };
 pub use lattice_session::{
     AgentName, AgentNameError, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone, InputTimeZone,
-    ProjectPath, RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError, project_input_time,
+    ProjectPath, RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError,
     store::{
         AttemptDetail, AttemptEndDetail, AttemptProgressDetail, ConversationEntry, MaterialSummary,
         NodeId, NodeKind, NodeRef, Notice, NoticeLevel, Page, PublicTurnOutcome, RetryNotice,

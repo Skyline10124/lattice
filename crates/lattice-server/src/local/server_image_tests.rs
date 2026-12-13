@@ -57,7 +57,7 @@ async fn submit_with_images_via_gateway(
                 trigger_channel: cli.clone(),
                 inputs: vec![(cli, input)],
                 timezone: Some(lattice_session::CallerTimeZone::client(
-                    lattice_session::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+                    lattice_session::IanaTimeZone::utc(),
                 )),
             },
             session_id,
@@ -499,15 +499,14 @@ async fn small_interleaved_images_are_sent_as_ordered_data_urls() {
         .expect("请求中必须包含 user 消息");
     let expected_at = detail
         .accepted_at
-        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     assert_eq!(
         user_msg["content"],
         serde_json::json!([
             {
                 "type": "text",
                 "text": format!(
-                    "<lattice-context channel=\"cli\" accepted_at=\"{expected_at}\" timezone=\"Asia/Shanghai\" timezone_source=\"client\">\n第一段文字"
+                    "<lattice-context channel=\"cli\" accepted_at=\"{expected_at}\" timezone=\"UTC\" timezone_source=\"client\">\n第一段文字"
                 )
             },
             {

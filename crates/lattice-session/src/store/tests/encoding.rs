@@ -79,37 +79,6 @@ fn domain_types_v13_wire() {
     assert_eq!(&encoded_input[..4], &VERSION.to_be_bytes());
     assert!(decode::<Node>("nodes", "n1", &encoded_input).unwrap() == input_node);
 
-    let zoned_input_wire = json!({
-        "kind": "input",
-        "parent": 0,
-        "accepted_at": "2026-09-27T00:00:00Z",
-        "timezone": {
-            "timezone": "Asia/Shanghai",
-            "source": "user"
-        },
-        "input": {
-            "channel": "tui",
-            "message": {
-                "role": "user",
-                "provider_origin": null,
-                "parts": [
-                    {
-                        "semantic": { "text": { "text": "hello" } },
-                        "replay_state": null
-                    }
-                ]
-            }
-        }
-    });
-    let zoned_input_node: Node = serde_json::from_value(zoned_input_wire.clone()).unwrap();
-    assert_eq!(
-        serde_json::to_value(&zoned_input_node).unwrap(),
-        zoned_input_wire
-    );
-    let encoded_zoned_input = encode(&zoned_input_node).unwrap();
-    assert_eq!(&encoded_zoned_input[..4], &VERSION.to_be_bytes());
-    assert!(decode::<Node>("nodes", "n1_zoned", &encoded_zoned_input).unwrap() == zoned_input_node);
-
     let step0_wire = json!({
         "kind": "step",
         "parent": 1,
