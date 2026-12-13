@@ -712,12 +712,14 @@ pub(super) async fn execute_feed(
         planned_refs.push(image);
         plan_parts.push(lattice_local::UserInputPart::Image { image });
     }
+    let timezone = lattice_local::CallerTimeZone::detect_client();
     let placeholder = lattice_local::new_session_id();
     let local_plan = lattice_local::PlannedFeedRequest {
         session: placeholder,
         workspace: workspace.clone(),
         channel: args.channel.clone(),
         parts: plan_parts.clone(),
+        timezone: timezone.clone(),
         expected_position: args.expected_position,
     };
     lattice_local::check_feed_plan(&local_plan)?;
@@ -736,6 +738,7 @@ pub(super) async fn execute_feed(
         workspace: workspace.clone(),
         channel: args.channel.clone(),
         parts: plan_parts,
+        timezone: timezone.clone(),
         expected_position: args.expected_position,
     };
     lattice_local::check_feed_plan(&verified_plan)?;
@@ -754,6 +757,7 @@ pub(super) async fn execute_feed(
             workspace,
             channel: args.channel,
             parts,
+            timezone,
             expected_position: args.expected_position,
         })
         .await?;

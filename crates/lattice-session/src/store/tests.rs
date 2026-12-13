@@ -103,6 +103,10 @@ fn channel(name: &str) -> Channel {
     Channel::parse(name).expect("构造测试 Channel")
 }
 
+fn tz_fallback() -> InputTimeZone {
+    InputTimeZone::utc_fallback()
+}
+
 fn accept(s: SessionId, t: TurnId) -> AcceptTurn {
     let cfg = config();
     AcceptTurn {
@@ -117,6 +121,7 @@ fn accept(s: SessionId, t: TurnId) -> AcceptTurn {
         settings_version: SessionSettings::for_test(&cfg).version().unwrap(),
         config: cfg,
         accepted_at: now(),
+        timezone: tz_fallback(),
         expected_position: None,
     }
 }

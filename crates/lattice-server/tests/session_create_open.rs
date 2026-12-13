@@ -75,6 +75,7 @@ async fn first_acceptance_reopen_preserves_identity_without_observers_or_configu
                 lattice_session::store::TurnInput::text(" original \n".into())
                     .expect("构造测试输入"),
             )],
+            timezone: None,
         },
         session_id,
         expected_settings: None,

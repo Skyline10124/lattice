@@ -88,7 +88,7 @@ impl EffectiveContext {
             }
 
             match &entry.data {
-                EntryData::Input { channel, state } => {
+                EntryData::Input { channel, state, .. } => {
                     let InputState::Active { parts } = state else {
                         continue;
                     };

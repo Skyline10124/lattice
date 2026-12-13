@@ -301,6 +301,9 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
     fixture.request.payload = super::types::TurnPayload::Submit {
         trigger_channel: ch.clone(),
         inputs: vec![(ch, input)],
+        timezone: Some(lattice_session::CallerTimeZone::user(
+            lattice_session::IanaTimeZone::utc(),
+        )),
     };
 
     let result = super::execute::run_turn(
@@ -323,7 +326,9 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         .expect("日志应包含输入节点")
         .node
         .id;
-    let Node::Input { input, .. } = read
+    let Node::Input {
+        accepted_at, input, ..
+    } = read
         .node(NodeRef {
             session_id: result.turn.session_id,
             node: input_node_id,
@@ -355,6 +360,7 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
     );
 
     // 验证模型客户端收到的请求片段与通过 SessionImages 借出的原始字节一致。
+    let expected_at = accepted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let seen_parts = client
         .seen_user_parts
         .lock()
@@ -365,7 +371,9 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         seen_parts,
         vec![
             MessagePart::semantic_only(MessageSemantic::Text {
-                text: "<lattice-context channel=\"ipc\">\n图一之前".into()
+                text: format!(
+                    "<lattice-context channel=\"ipc\" accepted_at=\"{expected_at}\" timezone=\"UTC\" timezone_source=\"user\">\n图一之前"
+                )
             }),
             MessagePart::semantic_only(MessageSemantic::Image { image: ref_png }),
             MessagePart::semantic_only(MessageSemantic::Text {

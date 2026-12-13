@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 mod defs {
-    pub const PROTOCOL_VERSION: u8 = 74;
+    pub const PROTOCOL_VERSION: u8 = 75;
     pub const MAGIC: &[u8; 8] = &magic_for_version(PROTOCOL_VERSION);
     /// 版本无关控制帧魔数：固定为 `LTCTRL\0\x01`，不随业务 `PROTOCOL_VERSION` 变更。
     pub const CONTROL_MAGIC: &[u8; 8] = b"LTCTRL\0\x01";
@@ -1462,11 +1462,19 @@ mod frame_tests {
                 });
             }
 
+            let tz = if expected_position.is_some() {
+                Some(lattice_session::CallerTimeZone::client(
+                    lattice_session::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+                ))
+            } else {
+                None
+            };
             let feed_real = FeedRequest {
                 session: sid,
                 workspace: workspace.clone(),
                 channel: real_inputs[0].channel.clone(),
                 parts: real_inputs[0].parts.clone(),
+                timezone: tz.clone(),
                 expected_position,
             };
             let feed_plan = PlannedFeedRequest {
@@ -1474,6 +1482,7 @@ mod frame_tests {
                 workspace: workspace.clone(),
                 channel: plan_inputs[0].channel.clone(),
                 parts: plan_inputs[0].parts.clone(),
+                timezone: tz.clone(),
                 expected_position,
             };
             let actual_feed_len = serde_json::to_vec(&Request::Feed { request: feed_real })
@@ -1491,6 +1500,7 @@ mod frame_tests {
                 workspace: workspace.clone(),
                 trigger_channel: cli_channel.clone(),
                 inputs: real_inputs,
+                timezone: tz.clone(),
                 expected_settings,
                 expected_position,
             };
@@ -1500,6 +1510,7 @@ mod frame_tests {
                 workspace,
                 trigger_channel: cli_channel.clone(),
                 inputs: plan_inputs,
+                timezone: tz,
                 expected_settings,
                 expected_position,
             };

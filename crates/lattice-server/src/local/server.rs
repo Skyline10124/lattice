@@ -1160,6 +1160,7 @@ impl Backend {
                 channel: request.channel,
                 input,
                 accepted_at: chrono::Utc::now(),
+                timezone: lattice_session::InputTimeZone::resolve(request.timezone),
                 expected_position: request.expected_position,
             })
             .await
@@ -1265,6 +1266,7 @@ impl Backend {
             TurnPayload::Submit {
                 trigger_channel: request.trigger_channel,
                 inputs,
+                timezone: request.timezone,
             },
             request.expected_settings,
             request.expected_position,

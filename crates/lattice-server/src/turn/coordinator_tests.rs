@@ -50,6 +50,7 @@ fn input() -> AcceptTurn {
             TurnInput::text("原始输入\n".into()).expect("构造测试输入"),
         )],
         accepted_at: chrono::Utc::now(),
+        timezone: lattice_session::InputTimeZone::utc_fallback(),
         config,
         expected_position: None,
     }
@@ -631,6 +632,7 @@ async fn first_acceptance_reopens_with_frozen_facts_and_used_turn_conflicts() {
                 cli,
                 TurnInput::text(" original \n".into()).expect("构造测试输入"),
             )],
+            timezone: None,
         },
         session_id,
         expected_settings: None,

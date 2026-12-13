@@ -5,7 +5,9 @@
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use lattice_ipc::{ConflictReason, LocalError, LocalErrorKind, SessionId, StoreDiagnostic, TurnId};
+use lattice_ipc::{
+    ConflictReason, IanaTimeZone, LocalError, LocalErrorKind, SessionId, StoreDiagnostic, TurnId,
+};
 use lattice_server::Service;
 
 use crate::{
@@ -32,8 +34,13 @@ pub(crate) struct VisibleCommandSpec {
     pub(crate) description: &'static str,
 }
 
+const TIMEZONE_USAGE: &str = "请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai";
+
+/// `/timezone` 参数无效时的固定双行中文提示。
+pub(crate) const INVALID_TIMEZONE_REPLY: &str = "错误：无法识别时区，时区设置保持原样\n请发送 /timezone 加上 IANA 时区名，例如 /timezone Asia/Shanghai";
+
 /// 面向用户公开的内置命令表（单一真相源，统一驱动精确匹配、`/help` 回复与 Telegram 私聊命令菜单）。
-pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 5] = [
+pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 6] = [
     VisibleCommandSpec {
         command: ImCommand::New,
         name: "new",
@@ -55,13 +62,18 @@ pub(crate) const VISIBLE_COMMANDS: [VisibleCommandSpec; 5] = [
         description: "查看当前绑定会话的用量与费用摘要",
     },
     VisibleCommandSpec {
+        command: ImCommand::Timezone,
+        name: "timezone",
+        description: "查看或设置时区，例如 /timezone Asia/Shanghai",
+    },
+    VisibleCommandSpec {
         command: ImCommand::Help,
         name: "help",
         description: "显示命令说明",
     },
 ];
 
-/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的固定五行中文命令说明。
+/// 按 [`VISIBLE_COMMANDS`] 生成 `/help` 与 `/start` 共用的固定六行中文命令说明。
 pub(crate) fn help_reply() -> &'static str {
     static REPLY: OnceLock<String> = OnceLock::new();
     REPLY.get_or_init(|| {
@@ -80,8 +92,17 @@ pub(crate) enum ImCommand {
     Cancel,
     Status,
     Usage,
+    Timezone,
     Help,
     Start,
+}
+
+/// `/timezone` 命令解析后的操作种类。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TimezoneAction {
+    Query,
+    Change(Option<IanaTimeZone>),
+    Invalid,
 }
 
 /// 授权私聊文本消息的分类结果。
@@ -123,14 +144,46 @@ pub(crate) fn parse_text_input(text: &str) -> ParsedInput {
             return ParsedInput::Command(spec.command);
         }
     }
-    if rest == "start"
-        || rest
-            .strip_prefix("start")
-            .is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace))
+    match rest
+        .split_once(char::is_whitespace)
+        .map_or(rest, |(cmd, _)| cmd)
     {
-        return ParsedInput::Command(ImCommand::Start);
+        "timezone" => ParsedInput::Command(ImCommand::Timezone),
+        "start" => ParsedInput::Command(ImCommand::Start),
+        _ => ParsedInput::Message,
     }
-    ParsedInput::Message
+}
+
+/// 解析已命中 `/timezone` 命令的文本参数。
+pub(crate) fn parse_timezone_command(text: &str) -> TimezoneAction {
+    let mut parts = text.split_whitespace();
+    let first = parts.next();
+    debug_assert_eq!(first, Some("/timezone"));
+    match (parts.next(), parts.next()) {
+        (None, _) => TimezoneAction::Query,
+        (Some("clear"), None) => TimezoneAction::Change(None),
+        (Some(raw), None) => match IanaTimeZone::parse(raw) {
+            Ok(tz) => TimezoneAction::Change(Some(tz)),
+            Err(_) => TimezoneAction::Invalid,
+        },
+        (Some(_), Some(_)) => TimezoneAction::Invalid,
+    }
+}
+
+/// 生成 `/timezone` 查询回复。
+pub(crate) fn format_timezone_query_reply(current: Option<&IanaTimeZone>) -> String {
+    match current {
+        Some(tz) => format!("当前时区：{tz}\n若要清除时区，请发送 /timezone clear"),
+        None => format!("未设置时区\n{TIMEZONE_USAGE}"),
+    }
+}
+
+/// 生成 `/timezone <IANA>` 或 `/timezone clear` 更新成功后的回复。
+pub(crate) fn format_timezone_updated_reply(updated: Option<&IanaTimeZone>) -> String {
+    match updated {
+        Some(tz) => format!("已设置时区：{tz}"),
+        None => "已清除时区设置".into(),
+    }
 }
 
 /// 判定后台错误是否表示目标会话或轮次在持久库中不存在（含会话库尚未首次初始化）。
@@ -455,6 +508,18 @@ mod tests {
             ParsedInput::Command(ImCommand::Usage)
         );
         assert_eq!(
+            parse_text_input("/timezone"),
+            ParsedInput::Command(ImCommand::Timezone)
+        );
+        assert_eq!(
+            parse_text_input("/timezone Asia/Shanghai"),
+            ParsedInput::Command(ImCommand::Timezone)
+        );
+        assert_eq!(
+            parse_text_input("/timezone\tclear"),
+            ParsedInput::Command(ImCommand::Timezone)
+        );
+        assert_eq!(
             parse_text_input("/help"),
             ParsedInput::Command(ImCommand::Help)
         );
@@ -476,14 +541,39 @@ mod tests {
             "/foo",
             "/model gpt-5",
             "/starter",
+            "/timezones",
+            "/timezone_extra",
             "/new extra",
             "/cancel now",
             " /new",
+            " /timezone Asia/Shanghai",
         ] {
             assert_eq!(
                 parse_text_input(ordinary),
                 ParsedInput::Message,
                 "表外文本必须作为普通消息处理: {ordinary}"
+            );
+        }
+
+        let shanghai = IanaTimeZone::parse("Asia/Shanghai").unwrap();
+        assert_eq!(parse_timezone_command("/timezone"), TimezoneAction::Query);
+        assert_eq!(
+            parse_timezone_command("/timezone Asia/Shanghai"),
+            TimezoneAction::Change(Some(shanghai.clone()))
+        );
+        assert_eq!(
+            parse_timezone_command("/timezone   clear  "),
+            TimezoneAction::Change(None)
+        );
+        for bad in [
+            "/timezone Mars/Olympus",
+            "/timezone Asia Shanghai",
+            "/timezone asia/shanghai",
+        ] {
+            assert_eq!(
+                parse_timezone_command(bad),
+                TimezoneAction::Invalid,
+                "非法 /timezone 参数应归为 Invalid: {bad}"
             );
         }
 
@@ -493,12 +583,13 @@ mod tests {
             "/cancel — 取消当前绑定会话正在执行的轮次",
             "/status — 查看当前绑定会话的状态与设置",
             "/usage — 查看当前绑定会话的用量与费用摘要",
+            "/timezone — 查看或设置时区，例如 /timezone Asia/Shanghai",
             "/help — 显示命令说明",
         ];
         assert_eq!(
             rendered_help.lines().collect::<Vec<_>>(),
             expected_lines,
-            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成为 5 条内置命令说明"
+            "/help 与 /start 回复应由 VISIBLE_COMMANDS 统一生成为 6 条内置命令说明"
         );
     }
 
@@ -507,7 +598,7 @@ mod tests {
         let names: Vec<&str> = VISIBLE_COMMANDS.iter().map(|spec| spec.name).collect();
         assert_eq!(
             names,
-            vec!["new", "cancel", "status", "usage", "help"],
+            vec!["new", "cancel", "status", "usage", "timezone", "help"],
             "可见命令表顺序与集合必须固定且不包含 start"
         );
         let mut seen = BTreeSet::new();

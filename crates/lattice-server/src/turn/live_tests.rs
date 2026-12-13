@@ -59,6 +59,7 @@ fn seed(
                     TurnInput::text("old request".into()).expect("构造测试输入"),
                 )],
                 accepted_at: chrono::Utc::now(),
+                timezone: lattice_session::InputTimeZone::utc_fallback(),
                 config,
                 settings_version,
                 expected_position: None,
@@ -273,6 +274,7 @@ async fn used_turn_conflicts_before_configuration_and_never_runs_twice() {
     retry.payload = TurnPayload::Submit {
         trigger_channel: ch.clone(),
         inputs: vec![(ch, TurnInput::text("hello ".into()).expect("构造测试输入"))],
+        timezone: None,
     };
     let conflict = start_turn(
         fixture.api.clone(),

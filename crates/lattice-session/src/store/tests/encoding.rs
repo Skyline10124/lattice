@@ -223,7 +223,7 @@ fn keys_versions_and_encoding() {
         let meta = read.tx.open_table(META).unwrap();
         assert_eq!(
             meta.get("store_format_version").unwrap().unwrap().value(),
-            b"\x00\x00\x00\x0d13"
+            b"\x00\x00\x00\x0e14"
         );
     }
     let (_lock, _calls) = running(&db, sid(1), tid(1), 1, 1);

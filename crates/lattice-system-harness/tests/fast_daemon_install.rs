@@ -2759,7 +2759,7 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         assert_full_output(
             &out_ok.stdout,
             &format!(
-                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\n",
                 backup_path.display()
             ),
             "stdout",
@@ -2794,7 +2794,7 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         assert_full_output(
             &out_dual.stdout,
             &format!(
-                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\n",
                 backup_path.display()
             ),
             "stdout",
@@ -2810,9 +2810,9 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         let upgraded_ledger: serde_json::Value =
             serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if upgraded_ledger["version"] != 2 {
+        if upgraded_ledger["version"] != 3 {
             return Err(format!(
-                "会话库受阻时 IM 台账仍应升级到 v2，实际：{upgraded_ledger}"
+                "会话库受阻时 IM 台账仍应升级到 v3，实际：{upgraded_ledger}"
             ));
         }
         let status_dual = rig.run_lattice(

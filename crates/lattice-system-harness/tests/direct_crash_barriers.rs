@@ -2741,15 +2741,9 @@ fn memory_only_cancel_crash_is_process_exit_and_next_send_runs_once() {
             .unwrap()
             .iter()
             .filter(|m| m["role"] == "user")
-            .map(|m| m["content"].clone())
+            .map(|m| support::context_body(m["content"].as_str().unwrap(), "cli"))
             .collect();
-        assert_eq!(
-            users,
-            vec![
-                json!("<lattice-context channel=\"cli\">\ncancel input\n</lattice-context>"),
-                json!("<lattice-context channel=\"cli\">\nnew input\n</lattice-context>"),
-            ]
-        );
+        assert_eq!(users, vec!["cancel input", "new input"]);
         let tree = read_json(
             &world,
             &spec,

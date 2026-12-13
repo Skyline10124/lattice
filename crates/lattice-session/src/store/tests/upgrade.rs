@@ -843,22 +843,25 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
             query_store_format(&layout).unwrap(),
             StoreFormatStatus::UpgradeAvailable(UpgradePlan {
                 from_version,
-                to_version: 13,
+                to_version: VERSION,
                 backup_path: backup(&layout, from_version),
                 old_backups: vec![],
             })
         );
         let UpgradeOutcome::Upgraded(report) = upgrade_store(&layout).unwrap() else {
-            panic!("v{from_version} 夹具应经生产转换链成功升至 v13");
+            panic!("v{from_version} 夹具应经生产转换链成功升至当前版本");
         };
-        assert_eq!((report.from_version, report.to_version), (from_version, 13));
+        assert_eq!(
+            (report.from_version, report.to_version),
+            (from_version, VERSION)
+        );
         let upgraded_raw = raw_records(&path);
         assert_eq!(
             upgraded_raw["blob_meta"].len(),
             upgraded_raw["blobs"].len(),
             "v{from_version} 升级后 blob_meta 条目数必须与 blobs 一致"
         );
-        let db = SessionStore::open(&layout).expect("升级后的 v13 库必须通过严格打开");
+        let db = SessionStore::open(&layout).expect("升级后的会话库必须通过严格打开");
         let projection = upgrade_gate::project_store(&db);
         assert_eq!(projection.blobs.len(), 2);
     }
@@ -893,7 +896,7 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
                 err,
                 UpgradeError::BeforeCommit {
                     from_version: actual_from,
-                    to_version: 13,
+                    to_version: VERSION,
                     failed_version: 13,
                     stage: UpgradeFailureStage::Transform,
                     backup_path: Some(_),
@@ -905,7 +908,7 @@ fn production_upgrade_to_v13_builds_blob_meta_and_rejects_corrupt_old_blob() {
         assert_eq!(
             raw_records(&path),
             before,
-            "v{from_version} -> v13 升级失败后原库记录不得改变"
+            "v{from_version} -> v{VERSION} 升级失败后原库记录不得改变"
         );
     }
 }

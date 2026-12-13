@@ -237,6 +237,9 @@ fn turn_request_full() -> TurnRequest {
         workspace: non_utf8_workspace_path(),
         trigger_channel: channel_cli(),
         inputs: vec![turn_input_item_full(), turn_input_item_minimal()],
+        timezone: Some(crate::CallerTimeZone::user(
+            crate::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+        )),
         expected_settings: Some(settings_version_fixed()),
         expected_position: Some(NodeId(2)),
     }
@@ -269,6 +272,9 @@ fn feed_request_full() -> FeedRequest {
                 image: b"\x89PNG\r\n\x1a\n".to_vec(),
             },
         ],
+        timezone: Some(crate::CallerTimeZone::client(
+            crate::IanaTimeZone::parse("America/New_York").unwrap(),
+        )),
         expected_position: Some(NodeId(3)),
     }
 }
@@ -281,6 +287,7 @@ fn feed_request_minimal() -> FeedRequest {
         parts: vec![UserInputPart::Text {
             text: "先记录一条观察结论".to_owned(),
         }],
+        timezone: None,
         expected_position: None,
     }
 }
