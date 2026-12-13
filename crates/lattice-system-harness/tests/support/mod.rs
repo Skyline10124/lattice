@@ -20,11 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 将公开 JSON 中的 UTC 时间戳按给定分钟偏移独立换算为秒级 `<lattice-context>` 开标签。
+/// 将公开 JSON 中的 UTC 时间戳按系统 `TZ` 独立换算为秒级 `<lattice-context>` 开标签。
 pub(crate) fn context_open_at(
     channel: &str,
     utc_value: &Value,
-    offset_minutes: i64,
     timezone: &str,
     source: &str,
 ) -> String {
@@ -33,50 +32,17 @@ pub(crate) fn context_open_at(
         raw.ends_with('Z') && raw.len() >= 20,
         "无效的 UTC 时间：{raw}"
     );
-    let head = &raw[..19];
-    let year: i64 = head[0..4].parse().expect("年份");
-    let month: u32 = head[5..7].parse().expect("月份");
-    let day: u32 = head[8..10].parse().expect("日期");
-    let hour: i64 = head[11..13].parse().expect("小时");
-    let min: i64 = head[14..16].parse().expect("分钟");
-    let sec: i64 = head[17..19].parse().expect("秒");
-
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-
-    let local_secs = days * 86_400 + hour * 3_600 + min * 60 + sec + offset_minutes * 60;
-    let local_days = local_secs.div_euclid(86_400);
-    let rem = local_secs.rem_euclid(86_400);
-    let lh = rem / 3_600;
-    let lm = (rem % 3_600) / 60;
-    let ls = rem % 60;
-
-    let z = local_days + 719_468;
-    let l_era = z.div_euclid(146_097);
-    let l_doe = z.rem_euclid(146_097);
-    let l_yoe = (l_doe - l_doe / 1_460 + l_doe / 36_524 - l_doe / 146_096) / 365;
-    let l_y = l_yoe + l_era * 400;
-    let l_doy = l_doe - (365 * l_yoe + l_yoe / 4 - l_yoe / 100);
-    let mp = (5 * l_doy + 2) / 153;
-    let ld = l_doy - (153 * mp + 2) / 5 + 1;
-    let lm_month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let l_year = l_y + i64::from(lm_month <= 2);
-
-    let accepted_at = if timezone == "UTC" && offset_minutes == 0 {
-        format!("{l_year:04}-{lm_month:02}-{ld:02}T{lh:02}:{lm:02}:{ls:02}Z")
+    let utc = format!("{}Z", &raw[..19]);
+    let accepted_at = if timezone == "UTC" {
+        utc
     } else {
-        let sign = if offset_minutes >= 0 { '+' } else { '-' };
-        let abs = offset_minutes.abs();
-        format!(
-            "{l_year:04}-{lm_month:02}-{ld:02}T{lh:02}:{lm:02}:{ls:02}{sign}{:02}:{:02}",
-            abs / 60,
-            abs % 60
-        )
+        let out = std::process::Command::new("date")
+            .env("TZ", timezone)
+            .args(["-d", &utc, "+%Y-%m-%dT%H:%M:%S%:z"])
+            .output()
+            .expect("调用系统 date 换算时区");
+        assert!(out.status.success(), "date 换算失败：{timezone} {utc}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
     format!(
         "<lattice-context channel=\"{channel}\" accepted_at=\"{accepted_at}\" timezone=\"{timezone}\" timezone_source=\"{source}\">"

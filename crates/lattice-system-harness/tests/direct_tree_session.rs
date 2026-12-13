@@ -75,13 +75,8 @@ fn first_prompt_is_the_only_session_creation_and_request() {
         assert_eq!(detail["steps"].as_array().unwrap().len(), 1);
         let captures = provider.captured_requests();
         assert_eq!(captures.len(), 1, "不应产生额外的引导请求");
-        let expected_open = support::context_open_at(
-            "cli",
-            &detail["accepted_at"],
-            5 * 60 + 45,
-            "Asia/Kathmandu",
-            "client",
-        );
+        let expected_open =
+            support::context_open_at("cli", &detail["accepted_at"], "Asia/Kathmandu", "client");
         assert_eq!(
             captures[0].raw["messages"]
                 .as_array()
@@ -523,37 +518,13 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
             .values()
             .rfind(|e| e.is_input())
             .expect("分叉视图应含最新输入");
-        let first_open = {
-            let tz = &first_entry["timezone"];
-            assert_eq!(tz["source"], "client");
-            let raw_msgs = captures[2].raw["messages"].as_array().unwrap();
-            let line = raw_msgs[1]["content"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap();
-            assert_eq!(
-                support::context_body(raw_msgs[1]["content"].as_str().unwrap(), "cli"),
-                first_text
-            );
-            line.to_owned()
+        let open_of = |entry: &Value| {
+            assert_eq!(entry["timezone"]["source"], "client");
+            let tz = entry["timezone"]["timezone"].as_str().unwrap();
+            support::context_open_at("cli", &entry["accepted_at"], tz, "client")
         };
-        let fork_open = {
-            assert_eq!(fork_input_entry.raw["timezone"]["source"], "client");
-            let raw_msgs = captures[2].raw["messages"].as_array().unwrap();
-            let line = raw_msgs[4]["content"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap();
-            assert_eq!(
-                support::context_body(raw_msgs[4]["content"].as_str().unwrap(), "cli"),
-                "fork"
-            );
-            line.to_owned()
-        };
+        let first_open = open_of(first_entry);
+        let fork_open = open_of(&fork_input_entry.raw);
         let expected = json!([
             {"role":"system","content":"Beta isolated prompt."},
             {"role":"user","content":format!("{first_open}\n{first_text}\n</lattice-context>")},
@@ -993,7 +964,7 @@ fn ipc_context_feed_op_inspect_trigger_and_expected_position_end_to_end() {
             "无客户端时区且宿主机时区无效时必须回退为 UTC fallback"
         );
         let expected_open2 =
-            support::context_open_at("im", &node2_raw["accepted_at"], 0, "UTC", "fallback");
+            support::context_open_at("im", &node2_raw["accepted_at"], "UTC", "fallback");
         assert_eq!(
             messages[1]["content"],
             format!("{expected_open2}\nrewritten prompt\n</lattice-context>"),

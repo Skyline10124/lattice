@@ -479,17 +479,10 @@ pub(super) fn input_record<'a>(
     }
 }
 
-pub(super) struct PendingPathInputs<'a> {
-    pub next_id: NodeId,
-    pub accepted_at: Timestamp,
-    pub timezone: &'a InputTimeZone,
-    pub inputs: &'a [ContextInput],
-}
-
 pub(super) fn resolve_path_with_loader(
     session: SessionId,
     position: NodeId,
-    pending: Option<PendingPathInputs<'_>>,
+    pending: Option<(NodeId, Timestamp, &InputTimeZone, &[ContextInput])>,
     mut load_node: impl FnMut(NodeId) -> Result<Option<Node>>,
 ) -> Result<EffectiveContext> {
     let mut cursor = position;
@@ -528,7 +521,7 @@ pub(super) fn resolve_path_with_loader(
     }
     chain.reverse();
 
-    let pending_len = pending.as_ref().map_or(0, |p| p.inputs.len());
+    let pending_len = pending.map_or(0, |(_, _, _, inputs)| inputs.len());
     let mut records = Vec::with_capacity(chain.len() + pending_len);
     for (id, node) in &chain {
         match node {
@@ -557,15 +550,9 @@ pub(super) fn resolve_path_with_loader(
             }
         }
     }
-    if let Some(pending) = pending {
-        let mut next = pending.next_id;
-        for input in pending.inputs {
-            records.push(input_record(
-                next,
-                pending.accepted_at,
-                Some(pending.timezone),
-                input,
-            ));
+    if let Some((mut next, accepted_at, timezone, inputs)) = pending {
+        for input in inputs {
+            records.push(input_record(next, accepted_at, Some(timezone), input));
             next = next_sequence(next.0, "node").map(NodeId)?;
         }
     }
@@ -1234,14 +1221,7 @@ impl SessionRead {
         session: SessionId,
         position: NodeId,
     ) -> Result<EffectiveContext> {
-        self.find_session(session)?
-            .ok_or_else(|| missing("session", session))?;
-        if self.find_node(session, position)?.is_none() {
-            return Err(missing("node", position.0));
-        }
-        resolve_path_with_loader(session, position, None, |node_id| {
-            self.find_node(session, node_id)
-        })
+        self.resolve_context(session, position, None)
     }
 
     /// 路径二：沿 `Root -> position` 并在末尾追加待提交 `pending` 输入后归约有效模型上下文（全程不读取 `blobs` 表）。
@@ -1253,38 +1233,49 @@ impl SessionRead {
         timezone: &InputTimeZone,
         pending: &[ContextInput],
     ) -> Result<EffectiveContext> {
-        if pending.is_empty() {
-            return self.effective_context(session, position);
-        }
+        self.resolve_context(
+            session,
+            position,
+            (!pending.is_empty()).then_some((accepted_at, timezone, pending)),
+        )
+    }
+
+    fn resolve_context(
+        &self,
+        session: SessionId,
+        position: NodeId,
+        pending: Option<(Timestamp, &InputTimeZone, &[ContextInput])>,
+    ) -> Result<EffectiveContext> {
         self.find_session(session)?
             .ok_or_else(|| missing("session", session))?;
-        let table = self.tx.open_table(NODES).map_err(table_error)?;
-        let tip = table
-            .range(
-                node_key(session, NodeId(0)).as_slice()
-                    ..=node_key(session, NodeId(u64::MAX)).as_slice(),
-            )?
-            .next_back()
-            .transpose()?
-            .map(|(k, _)| attach_path(&self.path, decode_node_key(k.value())))
-            .transpose()?
-            .map(|(_, node_id)| node_id)
-            .ok_or_else(|| corrupt("nodes", &format!("{session}/0"), "missing root node"))?;
-        let next_id = next_sequence(tip.0, "node").map(NodeId)?;
+        let pending = if let Some((accepted_at, timezone, inputs)) = pending {
+            let table = self.tx.open_table(NODES).map_err(table_error)?;
+            let tip = table
+                .range(
+                    node_key(session, NodeId(0)).as_slice()
+                        ..=node_key(session, NodeId(u64::MAX)).as_slice(),
+                )?
+                .next_back()
+                .transpose()?
+                .map(|(k, _)| attach_path(&self.path, decode_node_key(k.value())))
+                .transpose()?
+                .map(|(_, node_id)| node_id)
+                .ok_or_else(|| corrupt("nodes", &format!("{session}/0"), "missing root node"))?;
+            Some((
+                NodeId(next_sequence(tip.0, "node")?),
+                accepted_at,
+                timezone,
+                inputs,
+            ))
+        } else {
+            None
+        };
         if self.find_node(session, position)?.is_none() {
             return Err(missing("node", position.0));
         }
-        resolve_path_with_loader(
-            session,
-            position,
-            Some(PendingPathInputs {
-                next_id,
-                accepted_at,
-                timezone,
-                inputs: pending,
-            }),
-            |node_id| self.find_node(session, node_id),
-        )
+        resolve_path_with_loader(session, position, pending, |node_id| {
+            self.find_node(session, node_id)
+        })
     }
 
     /// 路径二：检视指定位置（`None` 时取会话当前位置）的有效模型上下文客观统计（全程不读取 `blobs` 表）。

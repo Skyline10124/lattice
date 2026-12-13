@@ -25,6 +25,5 @@ pub use resolve::{
 };
 pub use types::{
     ContextEdit, ContextInput, ContextOp, ContextText, EmptyContextOpError,
-    InvalidUserMessageError, NormalizedUserMessage, ProjectedTimeZone, TextBoundError,
-    TimeZoneSource, ToolResultText,
+    InvalidUserMessageError, NormalizedUserMessage, TextBoundError, TimeZoneSource, ToolResultText,
 };

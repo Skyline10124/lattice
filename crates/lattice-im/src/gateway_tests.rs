@@ -4422,12 +4422,11 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
                         let tz = timezone.expect("新写入的输入条目必须携带冻结时区");
                         let (at_str, proj) =
                             lattice_ipc::project_input_time(accepted_at, Some(&tz));
-                        let proj = proj.unwrap();
+                        let (name, source) = proj.unwrap();
                         opens.push(format!(
-                            "<lattice-context channel=\"{}\" accepted_at=\"{at_str}\" timezone=\"{}\" timezone_source=\"{}\">",
+                            "<lattice-context channel=\"{}\" accepted_at=\"{at_str}\" timezone=\"{name}\" timezone_source=\"{}\">",
                             input.channel(),
-                            proj.name,
-                            proj.source,
+                            source.as_str(),
                         ));
                         msgs.push(input.message().clone());
                     }

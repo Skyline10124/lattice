@@ -238,7 +238,7 @@ impl<'de> Deserialize<'de> for ToolResultText {
 }
 
 /// 输入接受时时区信息的来源分类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeZoneSource {
     /// 用户显式设置的时区偏好（例如 Telegram `/timezone`）。
@@ -261,20 +261,6 @@ impl TimeZoneSource {
             Self::Fallback => "fallback",
         }
     }
-}
-
-impl fmt::Display for TimeZoneSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// 输入节点接受时冻结的时区与来源，供模型投影阶段写入 `<lattice-context>` 属性。
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectedTimeZone {
-    pub name: String,
-    pub source: TimeZoneSource,
 }
 
 /// 一次通用多模态上下文输入，绑定来源通道与规范化用户消息。
