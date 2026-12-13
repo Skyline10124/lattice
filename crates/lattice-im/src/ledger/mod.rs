@@ -17,7 +17,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use lattice_ipc::{SessionId, TurnId};
+use lattice_ipc::{IanaTimeZone, SessionId, TurnId};
 use lattice_store::{PrivateDirectory, PrivateFileError, PrivateFileOperation, StateLayout};
 use serde::{
     Deserialize, Serialize,
@@ -31,7 +31,7 @@ pub use upgrade::{query_ledger_format, upgrade_ledger};
 
 pub(super) const IM_STATE_SUBDIR: &str = "im";
 pub(super) const LEDGER_FILE_NAME: &str = "ledger";
-pub(super) const LEDGER_VERSION: u32 = 2;
+pub(super) const LEDGER_VERSION: u32 = 3;
 pub(super) const MAX_LEDGER_BYTES: usize = 16 * 1024 * 1024;
 
 fn format_unsupported_version(found: u32, supported: u32) -> &'static str {
@@ -161,7 +161,7 @@ pub(crate) enum InboundRecord {
         turn: TurnId,
         delivered_at: DateTime<Utc>,
     },
-    /// `/new` 命令已在同一次写入中清除会话绑定并完成登记。
+    /// 不创建轮次的落账命令（`/new`、`/timezone` 设置与清除）已在同一次写入中更新状态并完成登记。
     DeliveredReset {
         chat: ChatKey,
         delivered_at: DateTime<Utc>,
@@ -171,6 +171,7 @@ pub(crate) enum InboundRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct LedgerData {
     pub(super) bindings: BTreeMap<ChatKey, SessionId>,
+    pub(super) timezones: BTreeMap<ChatKey, IanaTimeZone>,
     pub(super) inbound: BTreeMap<InboundId, InboundRecord>,
 }
 
@@ -178,6 +179,7 @@ pub(super) struct LedgerData {
 struct LedgerWireWrite<'a> {
     version: u32,
     bindings: &'a BTreeMap<ChatKey, SessionId>,
+    timezones: &'a BTreeMap<ChatKey, IanaTimeZone>,
     inbound: BTreeMap<&'a InboundId, RawInboundEntryWrite<'a>>,
 }
 
@@ -196,6 +198,18 @@ struct RawInboundEntryWrite<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LedgerWireRead {
+    pub(super) version: u32,
+    #[serde(deserialize_with = "deserialize_unique_btreemap")]
+    pub(super) bindings: BTreeMap<ChatKey, SessionId>,
+    #[serde(deserialize_with = "deserialize_unique_btreemap")]
+    pub(super) timezones: BTreeMap<ChatKey, IanaTimeZone>,
+    #[serde(deserialize_with = "deserialize_unique_btreemap")]
+    pub(super) inbound: BTreeMap<InboundId, RawInboundEntryRead>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LedgerWireReadV2 {
     pub(super) version: u32,
     #[serde(deserialize_with = "deserialize_unique_btreemap")]
     pub(super) bindings: BTreeMap<ChatKey, SessionId>,
@@ -437,6 +451,7 @@ pub(super) fn parse_ledger_bytes(bytes: &[u8]) -> Result<LedgerData, LedgerError
     }
     Ok(LedgerData {
         bindings: wire.bindings,
+        timezones: wire.timezones,
         inbound,
     })
 }
@@ -504,6 +519,7 @@ fn serialize_ledger_data(data: &LedgerData) -> Result<Vec<u8>, LedgerError> {
     let wire = LedgerWireWrite {
         version: LEDGER_VERSION,
         bindings: &data.bindings,
+        timezones: &data.timezones,
         inbound,
     };
     let mut bytes = serde_json::to_vec_pretty(&wire)
@@ -865,6 +881,12 @@ impl Ledger {
         snapshot.bindings.get(chat).copied()
     }
 
+    /// 查询指定对话当前配置的 IANA 时区偏好。
+    pub(crate) async fn chat_timezone(&self, chat: &ChatKey) -> Option<IanaTimeZone> {
+        let snapshot = self.current_snapshot();
+        snapshot.timezones.get(chat).cloned()
+    }
+
     /// 查询指定入站事件在台账中的现有相位记录。
     pub(crate) async fn inbound_record(&self, id: &InboundId) -> Option<InboundRecord> {
         let snapshot = self.current_snapshot();
@@ -955,6 +977,32 @@ impl Ledger {
     ) -> Result<(), LedgerError> {
         self.mutate(move |data| {
             data.bindings.remove(&chat);
+            data.inbound.insert(
+                inbound_id,
+                InboundRecord::DeliveredReset { chat, delivered_at },
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// 在同一次原子替换中设置或清除指定对话的时区偏好，并将该 `/timezone` 事件记为 `DeliveredReset`。
+    pub(crate) async fn record_timezone(
+        &self,
+        inbound_id: InboundId,
+        chat: ChatKey,
+        timezone: Option<IanaTimeZone>,
+        delivered_at: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        self.mutate(move |data| {
+            match timezone {
+                Some(tz) => {
+                    data.timezones.insert(chat.clone(), tz);
+                }
+                None => {
+                    data.timezones.remove(&chat);
+                }
+            }
             data.inbound.insert(
                 inbound_id,
                 InboundRecord::DeliveredReset { chat, delivered_at },

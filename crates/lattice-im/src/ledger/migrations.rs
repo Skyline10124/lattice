@@ -5,7 +5,7 @@
 
 use lattice_ipc::{StoreHardCutInfo, StoreNoMigrationPathInfo, StoreNoMigrationReason};
 
-use super::{LedgerError, LedgerWireRead};
+use super::{LedgerError, LedgerWireReadV2};
 
 /// IM 台账格式保留起点：从版本 `1` 起保留全部会话绑定与入站去重/恢复记录。
 pub(super) const MIN_UPGRADE_VERSION: u32 = 1;
@@ -29,11 +29,18 @@ pub(super) struct VersionStep {
     pub transition: VersionTransition,
 }
 
-pub(super) const REGISTRY: &[VersionStep] = &[VersionStep {
-    from: 1,
-    to: 2,
-    transition: VersionTransition::Migrate(migrate_v1_to_v2),
-}];
+pub(super) const REGISTRY: &[VersionStep] = &[
+    VersionStep {
+        from: 1,
+        to: 2,
+        transition: VersionTransition::Migrate(migrate_v1_to_v2),
+    },
+    VersionStep {
+        from: 2,
+        to: 3,
+        transition: VersionTransition::Migrate(migrate_v2_to_v3),
+    },
+];
 
 pub(super) struct MigrationStep {
     pub to: u32,
@@ -103,9 +110,10 @@ fn migrate_v1_to_v2(value: &mut serde_json::Value) -> Result<(), String> {
     if object.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
         return Err("版本 1 台账的 version 字段必须为 1".into());
     }
-    let wire: LedgerWireRead = serde_json::from_value(serde_json::Value::Object(object.clone()))
+    let wire: LedgerWireReadV2 = serde_json::from_value(serde_json::Value::Object(object.clone()))
         .map_err(|_| "版本 1 台账字段或键约束校验失败".to_owned())?;
     debug_assert_eq!(wire.version, 1);
+    let _ = wire.bindings.len();
     for raw in wire.inbound.into_values() {
         if raw.phase == "merged" {
             return Err("版本 1 台账不支持 merged 相位".into());
@@ -113,5 +121,28 @@ fn migrate_v1_to_v2(value: &mut serde_json::Value) -> Result<(), String> {
         raw.into_record().map_err(|err| err.to_string())?;
     }
     object.insert("version".to_owned(), serde_json::Value::from(2u32));
+    Ok(())
+}
+
+/// `v2 -> v3` 确定性格式转换：严格核验 `v2` 结构（拒绝预先存在的未知字段如 `timezones`），
+/// 完整保留全部 `bindings` 与 `inbound` 记录，补入空 `timezones` 映射并将顶层 `version` 升至 `3`。
+fn migrate_v2_to_v3(value: &mut serde_json::Value) -> Result<(), String> {
+    let Some(object) = value.as_object_mut() else {
+        return Err("版本 2 台账顶层必须是 JSON 对象".into());
+    };
+    if object.get("version").and_then(serde_json::Value::as_u64) != Some(2) {
+        return Err("版本 2 台账的 version 字段必须为 2".into());
+    }
+    let wire: LedgerWireReadV2 = serde_json::from_value(serde_json::Value::Object(object.clone()))
+        .map_err(|_| "版本 2 台账字段或键约束校验失败".to_owned())?;
+    debug_assert_eq!(wire.version, 2);
+    for raw in wire.inbound.into_values() {
+        raw.into_record().map_err(|err| err.to_string())?;
+    }
+    object.insert(
+        "timezones".to_owned(),
+        serde_json::Value::Object(serde_json::Map::new()),
+    );
+    object.insert("version".to_owned(), serde_json::Value::from(3u32));
     Ok(())
 }
