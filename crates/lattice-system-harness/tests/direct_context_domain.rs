@@ -279,14 +279,12 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         let seed_open = support::context_open_at(
             "cli/seed",
             &view_entries[&1].raw["accepted_at"],
-            5 * 60 + 45,
             "Asia/Kathmandu",
             "client",
         );
         let note_open = support::context_open_at(
             "cli/note",
             &view_entries[&note_node].raw["accepted_at"],
-            8 * 60,
             "Asia/Shanghai",
             "host",
         );

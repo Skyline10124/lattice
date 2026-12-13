@@ -4,9 +4,8 @@
 use super::binding::{BindingIdentity, InvocationBinding};
 use super::hex_digest;
 pub use crate::model::{
-    AgentName, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone, IanaTimeZoneError,
-    InputTimeZone, InputTimeZoneError, MAX_TIMEZONE_BYTES, ProjectPath, ProjectPathError,
-    RetryPolicy, TurnTimeout, project_input_time,
+    AgentName, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone, InputTimeZone, ProjectPath,
+    ProjectPathError, RetryPolicy, TurnTimeout, project_input_time,
 };
 use lattice_conversation::{
     BoundToolCall, InvocationId, ModelAttemptKey, ModelId, ModelMessageAddress, NativeMessage,
@@ -25,7 +24,7 @@ pub use lattice_context::{
     Channel, ChannelError, ContextEdit, ContextError, ContextInput, ContextInspection, ContextOp,
     ContextText, EffectiveContext, EffectiveEntrySummary, EmptyContextOpError,
     InvalidUserMessageError, MAX_CHANNEL_BYTES, NodeStatus, NormalizedUserMessage, OperatedNode,
-    PathNodeKind, PathRecord, ProjectedTimeZone, TextBoundError, TimeZoneSource, ToolResultText,
+    PathNodeKind, PathRecord, TextBoundError, TimeZoneSource, ToolResultText,
 };
 pub use lattice_conversation::MAX_TOOL_CONTENT_BYTES;
 pub type ConfigDigest = [u8; 32];

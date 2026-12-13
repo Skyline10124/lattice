@@ -9,7 +9,7 @@ use lattice_conversation::{
 
 use crate::channel::Channel;
 use crate::resolve::{EffectiveContext, EntryData, InputState, PathEntry, StepState};
-use crate::types::ProjectedTimeZone;
+use crate::types::TimeZoneSource;
 
 const CLOSE_TAG: &str = "</lattice-context>";
 
@@ -76,16 +76,16 @@ impl EffectiveContext {
 fn project_input(
     channel: &Channel,
     accepted_at: &str,
-    timezone: Option<&ProjectedTimeZone>,
+    timezone: Option<&(String, TimeZoneSource)>,
     parts: &[MessagePart<BoundToolCall>],
 ) -> NativeMessage<BoundToolCall> {
     let open = match timezone {
-        Some(tz) => format!(
+        Some((name, source)) => format!(
             "<lattice-context channel=\"{}\" accepted_at=\"{}\" timezone=\"{}\" timezone_source=\"{}\">",
             escape_attr(channel.as_str()),
             escape_attr(accepted_at),
-            escape_attr(&tz.name),
-            tz.source.as_str(),
+            escape_attr(name),
+            source.as_str(),
         ),
         None => format!(
             "<lattice-context channel=\"{}\" accepted_at=\"{}\">",

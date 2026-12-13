@@ -4,8 +4,7 @@
 //! 全局事务会话库：Session、会话树、Step/Turn、调用槽位与只读投影。
 
 pub use lattice_context::{
-    Channel, ContextEdit, ContextError, ContextInput, ContextOp, EffectiveContext,
-    ProjectedTimeZone, TimeZoneSource,
+    Channel, ContextEdit, ContextError, ContextInput, ContextOp, EffectiveContext, TimeZoneSource,
 };
 pub use lattice_store::StateLayout;
 
@@ -15,10 +14,10 @@ pub mod store;
 pub use store::current_format_version as current_store_format_version;
 
 pub use model::{
-    AgentName, AgentNameError, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone,
-    IanaTimeZoneError, InputTimeZone, InputTimeZoneError, MAX_AGENT_NAME_BYTES, MAX_MODEL_ATTEMPTS,
-    MAX_RETRY_DELAY_MS, MAX_TIMEZONE_BYTES, MAX_TURN_TIMEOUT_SECS, ProjectPath, ProjectPathError,
-    RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError, project_input_time,
+    AgentName, AgentNameError, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone, InputTimeZone,
+    MAX_AGENT_NAME_BYTES, MAX_MODEL_ATTEMPTS, MAX_RETRY_DELAY_MS, MAX_TURN_TIMEOUT_SECS,
+    ProjectPath, ProjectPathError, RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError,
+    project_input_time,
 };
 
 /// Shared typed transcript helpers for tests.

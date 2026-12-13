@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::channel::Channel;
 use crate::inspect::NodeStatus;
 use crate::project::entry_is_projected;
-use crate::types::{ContextEdit, ContextInput, ContextOp, ProjectedTimeZone};
+use crate::types::{ContextEdit, ContextInput, ContextOp, TimeZoneSource};
 
 /// 沿根到当前位置收集的单条路径记录。
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +30,7 @@ pub enum PathRecord<'a> {
         /// 由会话库按接受时刻与冻结时区格式化为秒级 RFC 3339 的时间字符串。
         accepted_at: String,
         /// 输入接受时冻结的时区与来源；旧版迁移记录无冻结时区时为 `None`。
-        timezone: Option<ProjectedTimeZone>,
+        timezone: Option<(String, TimeZoneSource)>,
         input: &'a ContextInput,
     },
     /// 一条已有完整回复的 `Step` 节点。
@@ -126,7 +126,7 @@ pub(crate) enum EntryData {
     Input {
         channel: Channel,
         accepted_at: String,
-        timezone: Option<ProjectedTimeZone>,
+        timezone: Option<(String, TimeZoneSource)>,
         state: InputState,
     },
     Step {
@@ -323,7 +323,7 @@ impl ContextCursor {
         &mut self,
         id: NodeId,
         accepted_at: String,
-        timezone: Option<ProjectedTimeZone>,
+        timezone: Option<(String, TimeZoneSource)>,
         input: &ContextInput,
     ) -> Result<(), ContextError> {
         ensure_unique_node(&self.state, id)?;

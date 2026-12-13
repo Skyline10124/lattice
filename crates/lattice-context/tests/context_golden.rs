@@ -10,8 +10,8 @@ use lattice_context::{
     Channel, ChannelError, ContextCursor, ContextEdit, ContextError, ContextInput,
     ContextInspection, ContextOp, ContextText, EffectiveEntrySummary, EmptyContextOpError,
     InvalidUserMessageError, MAX_CHANNEL_BYTES, NodeStatus, NormalizedUserMessage, OperatedNode,
-    PathNodeKind, PathRecord, ProjectedTimeZone, TextBoundError, TimeZoneSource, ToolResultOutcome,
-    ToolResultText, resolve,
+    PathNodeKind, PathRecord, TextBoundError, TimeZoneSource, ToolResultOutcome, ToolResultText,
+    resolve,
 };
 use lattice_conversation::{
     BoundToolCall, ConversationItem, ImageMediaType, ImageRef, IndeterminateCause, InvocationId,
@@ -2006,10 +2006,7 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
         PathRecord::Input {
             id: NodeId(2),
             accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
-            timezone: Some(ProjectedTimeZone {
-                name: "Asia/Shanghai".to_owned(),
-                source: TimeZoneSource::User,
-            }),
+            timezone: Some(("Asia/Shanghai".to_owned(), TimeZoneSource::User)),
             input: &input_2,
         },
         PathRecord::Op {
@@ -2073,10 +2070,7 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
         PathRecord::Input {
             id: NodeId(2),
             accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
-            timezone: Some(ProjectedTimeZone {
-                name: "Asia/Shanghai".to_owned(),
-                source: TimeZoneSource::User,
-            }),
+            timezone: Some(("Asia/Shanghai".to_owned(), TimeZoneSource::User)),
             input: &input_2,
         },
         PathRecord::Op {
@@ -2365,28 +2359,19 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
         PathRecord::Input {
             id: NodeId(2),
             accepted_at: "2026-12-12T04:15:00-05:00".to_owned(),
-            timezone: Some(ProjectedTimeZone {
-                name: "America/New_York".to_owned(),
-                source: TimeZoneSource::Client,
-            }),
+            timezone: Some(("America/New_York".to_owned(), TimeZoneSource::Client)),
             input: &input_img_only,
         },
         PathRecord::Input {
             id: NodeId(3),
             accepted_at: "2026-12-12T01:15:00-08:00".to_owned(),
-            timezone: Some(ProjectedTimeZone {
-                name: "America/Los_Angeles".to_owned(),
-                source: TimeZoneSource::Host,
-            }),
+            timezone: Some(("America/Los_Angeles".to_owned(), TimeZoneSource::Host)),
             input: &input_text_img,
         },
         PathRecord::Input {
             id: NodeId(4),
             accepted_at: SAMPLE_AT.to_owned(),
-            timezone: Some(ProjectedTimeZone {
-                name: "UTC".to_owned(),
-                source: TimeZoneSource::Fallback,
-            }),
+            timezone: Some(("UTC".to_owned(), TimeZoneSource::Fallback)),
             input: &input_img_text,
         },
         in_utc(5, &input_text_img_text),
@@ -2485,10 +2470,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
         PathRecord::Input {
             id: NodeId(2),
             accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
-            timezone: Some(ProjectedTimeZone {
-                name: "Asia/Shanghai".to_owned(),
-                source: TimeZoneSource::User,
-            }),
+            timezone: Some(("Asia/Shanghai".to_owned(), TimeZoneSource::User)),
             input: &input_img_only,
         },
         PathRecord::Op {

@@ -220,7 +220,7 @@ fn user_images_replay_after_daemon_restart() {
             assert_image_part(&parts[1], "png", 8).unwrap();
             assert_image_part(&parts[2], "jpeg", 4).unwrap();
             let first_open =
-                support::context_open_at("cli", &entry["accepted_at"], 0, "UTC", "client");
+                support::context_open_at("cli", &entry["accepted_at"], "UTC", "client");
 
             // 删掉图片文件再重启后台：续接只能从会话库重放图片。
             std::fs::remove_file(&shot).expect("删除 PNG 测试文件失败");
