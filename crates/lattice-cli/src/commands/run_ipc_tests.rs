@@ -633,6 +633,7 @@ async fn follow_requeries_latest_conclusion_after_rewind_into_the_selected_turn(
                 *middle = ConversationEntry::Input {
                     node: NodeId(1),
                     accepted_at: latest.accepted_at,
+                    timezone: None,
                     input: lattice_local::ContextInput::new(
                         lattice_local::Channel::parse("cli").expect("解析测试通道"),
                         vec![lattice_local::MessageSemantic::Text {

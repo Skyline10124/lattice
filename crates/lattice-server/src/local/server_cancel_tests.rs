@@ -777,6 +777,7 @@ async fn seed_round(backend: &Backend, sid: SessionId, fresh: bool) -> TurnId {
                     TurnInput::text("seed".into()).expect("构造测试输入"),
                 )],
                 accepted_at: chrono::Utc::now(),
+                timezone: lattice_session::InputTimeZone::utc_fallback(),
                 config,
                 settings_version,
                 expected_position: None,

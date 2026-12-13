@@ -294,9 +294,15 @@ async fn execute_owned(
     let turn_tools: Arc<dyn TurnTools> = Arc::from(tools.open_turn(session_id, &workspace).await?);
     let config = super::live::freeze_config(&settings, &target, turn_tools.specs())?;
     let timeout = config.limits.timeout_secs;
+    let accepted_at = chrono::Utc::now();
+    let resolved_timezone = match &request.payload {
+        TurnPayload::Submit { timezone, .. } => InputTimeZone::resolve(timezone.clone()),
+        TurnPayload::Trigger { .. } => InputTimeZone::utc_fallback(),
+    };
     let needs_nonempty_check = matches!(&request.payload, TurnPayload::Trigger { .. });
     if precheck.is_some() || needs_nonempty_check {
         let precheck_config = config.clone();
+        let precheck_tz = resolved_timezone.clone();
         let pending_inputs: Vec<lattice_context::ContextInput> = match &request.payload {
             TurnPayload::Submit { inputs, .. } => inputs
                 .iter()
@@ -311,6 +317,8 @@ async fn execute_owned(
                     read,
                     session_id,
                     &precheck_config,
+                    accepted_at,
+                    &precheck_tz,
                     &pending_inputs,
                 )
             })
@@ -345,6 +353,7 @@ async fn execute_owned(
         TurnPayload::Submit {
             trigger_channel,
             inputs,
+            ..
         } => {
             coordinator
                 .io
@@ -355,7 +364,8 @@ async fn execute_owned(
                     trigger_channel,
                     inputs,
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at,
+                    timezone: resolved_timezone,
                     settings_version,
                     expected_position: request.expected_position,
                 })
@@ -370,7 +380,7 @@ async fn execute_owned(
                     project_path: project,
                     trigger_channel,
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at,
                     settings_version,
                     expected_position: request.expected_position,
                 })

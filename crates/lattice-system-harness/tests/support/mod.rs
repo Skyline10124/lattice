@@ -20,6 +20,73 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 将公开 JSON 中的 UTC 时间戳按系统 `TZ` 独立换算为秒级 `<lattice-context>` 开标签。
+pub(crate) fn context_open_at(
+    channel: &str,
+    utc_value: &Value,
+    timezone: &str,
+    source: &str,
+) -> String {
+    let raw = utc_value.as_str().expect("公开记录中的时间必须为字符串");
+    assert!(
+        raw.ends_with('Z') && raw.len() >= 20,
+        "无效的 UTC 时间：{raw}"
+    );
+    let utc = format!("{}Z", &raw[..19]);
+    let accepted_at = if timezone == "UTC" {
+        utc
+    } else {
+        let out = std::process::Command::new("date")
+            .env("TZ", timezone)
+            .args(["-d", &utc, "+%Y-%m-%dT%H:%M:%S%:z"])
+            .output()
+            .expect("调用系统 date 换算时区");
+        assert!(out.status.success(), "date 换算失败：{timezone} {utc}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    format!(
+        "<lattice-context channel=\"{channel}\" accepted_at=\"{accepted_at}\" timezone=\"{timezone}\" timezone_source=\"{source}\">"
+    )
+}
+
+/// 严格校验 `<lattice-context>` 的渠道、RFC 3339 秒级时间戳、时区与来源属性，并返回包裹的正文。
+pub(crate) fn context_body<'a>(text: &'a str, channel: &str) -> &'a str {
+    let prefix = format!("<lattice-context channel=\"{channel}\" accepted_at=\"");
+    let rest = text
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("用户消息缺少渠道和接受时间前缀 `{prefix}`：{text}"));
+    let (open_attrs, body) = rest
+        .split_once("\">\n")
+        .unwrap_or_else(|| panic!("用户消息缺少开标签闭合换行：{text}"));
+    let (at, tz_rest) = open_attrs
+        .split_once("\" timezone=\"")
+        .unwrap_or_else(|| panic!("用户消息缺少 timezone 属性：{open_attrs}"));
+    assert!(
+        (at.len() == 20 && at.ends_with('Z')) || at.len() == 25,
+        "accepted_at 必须为秒级 RFC 3339 时间：{at}"
+    );
+    assert!(
+        at.parse::<toml::value::Datetime>().is_ok(),
+        "无效的 RFC 3339 时间：{at}"
+    );
+    let (tz, src) = tz_rest
+        .split_once("\" timezone_source=\"")
+        .unwrap_or_else(|| panic!("用户消息缺少 timezone_source 属性：{open_attrs}"));
+    assert!(!tz.is_empty(), "timezone 不能为空");
+    assert!(
+        matches!(src, "user" | "client" | "host" | "fallback"),
+        "未知的 timezone_source：{src}"
+    );
+    if src == "fallback" {
+        assert!(
+            tz == "UTC" && at.ends_with('Z'),
+            "fallback 必须对应 UTC Z：{open_attrs}"
+        );
+    }
+    body.strip_suffix("\n</lattice-context>")
+        .unwrap_or_else(|| panic!("用户消息缺少闭合标签：{text}"))
+}
+
 pub(crate) fn write_meta_only_store(path: &Path, format_version: u32) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -390,7 +457,7 @@ pub(crate) fn cli(world: &ScenarioWorld, spec: &ScenarioSpec, args: &[&str]) -> 
 }
 
 /// 与 `lattice_local::test_support::FRAME_MAGIC` 相同；测试框架不能依赖产品 crate，用同一版本号拼出帧魔数。
-const PROTOCOL_VERSION: u8 = 75;
+const PROTOCOL_VERSION: u8 = 76;
 const FRAME_MAGIC: &[u8; 8] = &[b'L', b'T', b'L', b'O', b'C', b'A', b'L', PROTOCOL_VERSION];
 
 /// 公开本地 IPC 的一条连接：请求写成一帧，回复按当前帧魔数重组为逻辑消息。

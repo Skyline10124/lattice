@@ -486,6 +486,7 @@ pub(super) async fn run_session_prompt_with_io(
         plan_parts.push(UserInputPart::Image { image });
     }
     let channel = args.channel;
+    let timezone = CallerTimeZone::detect_client();
     let plan = PlannedTurnRequest::single(
         id,
         session_id,
@@ -494,7 +495,8 @@ pub(super) async fn run_session_prompt_with_io(
         plan_parts,
         None,
         args.expected_position,
-    );
+    )
+    .with_timezone(timezone.clone());
     if let Err(error) = lattice_local::check_turn_plan(&plan) {
         return finish_submit_receipt(
             id,
@@ -560,7 +562,8 @@ pub(super) async fn run_session_prompt_with_io(
         parts,
         None,
         args.expected_position,
-    );
+    )
+    .with_timezone(timezone);
     let turn = api.start_turn(request);
     consume(turn, None, state, verbose, json, signal, out, err).await
 }

@@ -43,4 +43,19 @@ Tool 参数整理为规范 JSON 对象并计算摘要。有效调用要求参数
 
 选中的部分正文投影为无签名、不带工具调用的纯文本助手消息，末尾追加 `\n<lattice-interrupted cause="…">原因说明</lattice-interrupted>`。正文中每行忽略末尾 `\r` 和前导反斜杠后，若以 `<lattice-interrupted` 开头或恰为 `</lattice-interrupted>`，在原行前加一个反斜杠。标记与转义只在投影时生成，历史保留原文。
 
-发给模型的对话是从根到当前位置的路径，经[有效模型上下文](README.md#表读取范围与-rewind)归约：存活的 `Input` 以 `<lattice-context channel="…">` 标签包裹，全部 `ContextOp` 编辑已应用；连续多条用户输入由 provider 投影按适配器要求合并或原样传递。provider 投影是纯函数，不在请求时扫描或补齐缺失的结果。
+发给模型的对话是从根到当前位置的路径，经[有效模型上下文](README.md#表读取范围与-rewind)归约：存活的 `Input` 以 `<lattice-context>` 标签包裹并标注渠道与[上下文时间与时区](#上下文时间与时区)，全部 `ContextOp` 编辑已应用；连续多条用户输入由 provider 投影按适配器要求合并或原样传递。provider 投影是纯函数，不在请求时扫描或补齐缺失的结果。
+
+### 上下文时间与时区
+
+`feed` 与 `submit` 在接受输入时记录后台 UTC 接受时间，并按下列优先级冻结一份规范 IANA 时区与来源写入 `Input` 节点：
+
+| `timezone_source` | 采用条件 | 投影示例 |
+| --- | --- | --- |
+| `user` | 调用方携带用户显式配置的时区偏好 | `<lattice-context channel="im/telegram:123" accepted_at="2026-12-12T17:15:00+08:00" timezone="Asia/Shanghai" timezone_source="user">` |
+| `client` | 调用方携带客户端进程检测到的系统 IANA 时区（CLI / TUI） | `<lattice-context channel="cli" accepted_at="2026-12-12T04:15:00-05:00" timezone="America/New_York" timezone_source="client">` |
+| `host` | 调用方未提供时区，后台能取得宿主机的系统 IANA 时区（仅代表运行环境） | `<lattice-context channel="cli" accepted_at="2026-12-12T01:15:00-08:00" timezone="America/Los_Angeles" timezone_source="host">` |
+| `fallback` | 调用方与后台宿主机均无法确定有效 IANA 时区，固定取 `UTC` | `<lattice-context channel="cli" accepted_at="2026-12-12T09:15:00Z" timezone="UTC" timezone_source="fallback">` |
+
+- `accepted_at` 取后台接受时刻（不取外部平台发送时间），按冻结的 IANA 时区（含夏令时规则）格式化为精确到秒的 RFC 3339 时间字符串，`timezone` 为 `UTC` 时使用 `Z` 后缀。存储层保留完整 UTC 时间戳精度。
+- 从旧版会话库（格式版本 `11`–`13`）升级保留的 `Input` 节点没有历史时区快照，投影为 `<lattice-context channel="…" accepted_at="2026-12-11T23:59:59Z">`，不补写时区属性。
+- 归约与投影是纯函数，不读取时钟或系统时区。`ReplaceInput` 与 `ReplaceImage` 保留原节点的接受时间与冻结时区，`OmitNode` 将时间与时区随节点一并移出；后续修改时区不影响已写入节点的投影。

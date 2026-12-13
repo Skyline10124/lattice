@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::channel::Channel;
 use crate::inspect::NodeStatus;
 use crate::project::entry_is_projected;
-use crate::types::{ContextEdit, ContextInput, ContextOp};
+use crate::types::{ContextEdit, ContextInput, ContextOp, TimeZoneSource};
 
 /// 单次已停止模型尝试供上下文归约读取的只读摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,14 @@ pub struct StoppedAttempt<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathRecord<'a> {
     /// 一次上下文投喂节点。
-    Input { id: NodeId, input: &'a ContextInput },
+    Input {
+        id: NodeId,
+        /// 由会话库按接受时刻与冻结时区格式化为秒级 RFC 3339 的时间字符串。
+        accepted_at: String,
+        /// 输入接受时冻结的时区与来源；旧版迁移记录无冻结时区时为 `None`。
+        timezone: Option<(String, TimeZoneSource)>,
+        input: &'a ContextInput,
+    },
     /// 一条已有完整回复的 `Step` 节点。
     Step { id: NodeId, content: StepContent },
     /// 无完整回复的停止步骤；只纳入最后一次非空正文。
@@ -149,8 +156,15 @@ pub(crate) enum StepState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum EntryData {
-    Input { channel: Channel, state: InputState },
-    Step { state: StepState },
+    Input {
+        channel: Channel,
+        accepted_at: String,
+        timezone: Option<(String, TimeZoneSource)>,
+        state: InputState,
+    },
+    Step {
+        state: StepState,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,8 +282,13 @@ impl ContextCursor {
     /// 沿路径推进单条记录并返回可逆回滚凭证；失败时保证游标状态零污染。
     pub fn advance(&mut self, record: PathRecord<'_>) -> Result<ContextUndo, ContextError> {
         match record {
-            PathRecord::Input { id, input } => {
-                self.push_input(id, input)?;
+            PathRecord::Input {
+                id,
+                accepted_at,
+                timezone,
+                input,
+            } => {
+                self.push_input(id, accepted_at, timezone, input)?;
                 Ok(ContextUndo {
                     kind: UndoKind::Input { id },
                 })
@@ -347,12 +366,20 @@ impl ContextCursor {
         EffectiveContext { state: self.state }
     }
 
-    fn push_input(&mut self, id: NodeId, input: &ContextInput) -> Result<(), ContextError> {
+    fn push_input(
+        &mut self,
+        id: NodeId,
+        accepted_at: String,
+        timezone: Option<(String, TimeZoneSource)>,
+        input: &ContextInput,
+    ) -> Result<(), ContextError> {
         ensure_unique_node(&self.state, id)?;
         let entry = PathEntry {
             node: id,
             data: EntryData::Input {
                 channel: input.channel().clone(),
+                accepted_at,
+                timezone,
                 state: InputState::Active {
                     parts: input.message().parts.clone(),
                 },
@@ -457,7 +484,12 @@ pub fn resolve(path: &[PathRecord<'_>]) -> Result<EffectiveContext, ContextError
     let mut cursor = ContextCursor::new();
     for record in path {
         match record {
-            PathRecord::Input { id, input } => cursor.push_input(*id, input)?,
+            PathRecord::Input {
+                id,
+                accepted_at,
+                timezone,
+                input,
+            } => cursor.push_input(*id, accepted_at.clone(), timezone.clone(), input)?,
             PathRecord::Step { id, content } => {
                 cursor.push_step(*id, content.clone())?;
             }

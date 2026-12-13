@@ -80,6 +80,7 @@ async fn feed_inspect_context_op_trigger_and_watch_push_end_to_end() {
             parts: vec![UserInputPart::Text {
                 text: "第一条背景输入".into(),
             }],
+            timezone: None,
             expected_position: Some(NodeId(0)),
         })
         .await
@@ -298,6 +299,9 @@ async fn submit_multi_channel_inputs_writes_all_inputs_in_order() {
                     }],
                 },
             ],
+            timezone: Some(lattice_session::CallerTimeZone::user(
+                lattice_session::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+            )),
             expected_settings: None,
             expected_position: Some(NodeId(0)),
         })
@@ -312,6 +316,10 @@ async fn submit_multi_channel_inputs_writes_all_inputs_in_order() {
     env.wait_idle().await;
     let bodies = provider.finish().await;
     assert_eq!(bodies.len(), 1);
+    let expected_at = turn
+        .accepted_at
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let messages = bodies[0]["messages"].as_array().expect("messages 数组");
     let user_texts: Vec<&str> = messages
         .iter()
@@ -321,10 +329,14 @@ async fn submit_multi_channel_inputs_writes_all_inputs_in_order() {
     assert_eq!(
         user_texts,
         vec![
-            "<lattice-context channel=\"cli\">\n来自 CLI 的指令\n</lattice-context>",
-            "<lattice-context channel=\"tui\">\n来自 TUI 的补充\n</lattice-context>",
+            format!(
+                "<lattice-context channel=\"cli\" accepted_at=\"{expected_at}\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n来自 CLI 的指令\n</lattice-context>"
+            ),
+            format!(
+                "<lattice-context channel=\"tui\" accepted_at=\"{expected_at}\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n来自 TUI 的补充\n</lattice-context>"
+            ),
         ],
-        "多条输入必须按顺序以各自通道标签投影发送给模型"
+        "多条输入必须按顺序携带同一接受时刻与冻结时区标签投影发送给模型"
     );
     env.shutdown().await;
 }
@@ -356,6 +368,7 @@ async fn trigger_precheck_enforces_historical_image_modality_and_budget() {
             workspace: workspace.clone(),
             channel: channel("cli"),
             parts: vec![UserInputPart::Image { image: small_png }],
+            timezone: None,
             expected_position: Some(NodeId(0)),
         })
         .await
@@ -403,6 +416,7 @@ async fn trigger_precheck_enforces_historical_image_modality_and_budget() {
                         image: big_png.clone(),
                     },
                 ],
+                timezone: None,
                 expected_position: None,
             })
             .await
@@ -456,6 +470,7 @@ async fn write_ops_error_priority_and_concurrent_inspect_during_active_turn() {
             workspace: workspace.clone(),
             channel: channel("cli"),
             parts: vec![UserInputPart::Text { text: "a".into() }],
+            timezone: None,
             expected_position: Some(NodeId(99)),
         })
         .await
@@ -578,6 +593,7 @@ async fn write_ops_error_priority_and_concurrent_inspect_during_active_turn() {
             workspace: workspace.clone(),
             trigger_channel: channel("cli"),
             inputs: Vec::new(), // 非法空输入
+            timezone: None,
             expected_settings: Some(stale_settings),
             expected_position: Some(NodeId(99)),
         })
@@ -614,6 +630,7 @@ async fn write_ops_error_priority_and_concurrent_inspect_during_active_turn() {
             workspace: workspace.clone(),
             channel: channel("cli"),
             parts: Vec::new(), // 非法空输入
+            timezone: None,
             expected_position: Some(NodeId(99)),
         })
         .await
@@ -656,6 +673,7 @@ async fn write_ops_error_priority_and_concurrent_inspect_during_active_turn() {
             workspace: other_ws_path.clone(),
             channel: channel("cli"),
             parts: vec![UserInputPart::Text { text: "x".into() }],
+            timezone: None,
             expected_position: None,
         })
         .await

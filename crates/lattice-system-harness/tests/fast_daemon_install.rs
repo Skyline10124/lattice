@@ -587,7 +587,7 @@ impl CompatiblePeerFixture {
                             "epoch": "epoch-diff-build",
                             "build_id": "000000000000",
                             "protocol_version": frontend_version,
-                            "store_format_version": 13,
+                            "store_format_version": 14,
                             "stopping": false,
                             "owners": 0,
                             "unconfirmed_operations": 0,
@@ -2362,8 +2362,8 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
             let rig = InstallRig::setup(&world, &format!("store-upgrade-v{from_version}"), true)?;
             let (_, daemon_version) = read_build_versions(&rig, &world, &budget, &mut evidence)?;
             let supported = daemon_version.store_format.expect("后台已声明会话库格式");
-            if supported < 14 {
-                return Err(format!("预期后台支持格式版本 >= 14，实际为 {supported}"));
+            if supported < 15 {
+                return Err(format!("预期后台支持格式版本 >= 15，实际为 {supported}"));
             }
             let store_dir = world.session_store_dir();
             let store_path = store_dir.join("lattice.redb");
@@ -2650,7 +2650,7 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                     after_db.1
                 ));
             }
-            if from_version == 13 && action == "restart" {
+            if from_version >= 13 && action == "restart" {
                 world
                     .write_agent_profile("upgrade", "local/upgrade")
                     .map_err(|e| e.to_string())?;
@@ -2710,6 +2710,11 @@ fn fast_daemon_store_upgrade_from_v12_fixture() {
 #[test]
 fn fast_daemon_store_upgrade_from_v13_fixture() {
     check_daemon_store_upgrade_fixture(13);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v14_fixture() {
+    check_daemon_store_upgrade_fixture(14);
 }
 
 #[test]
@@ -2801,7 +2806,7 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         assert_full_output(
             &out_ok.stdout,
             &format!(
-                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\n",
                 backup_path.display()
             ),
             "stdout",
@@ -2836,7 +2841,7 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         assert_full_output(
             &out_dual.stdout,
             &format!(
-                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\n",
                 backup_path.display()
             ),
             "stdout",
@@ -2852,9 +2857,9 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         let upgraded_ledger: serde_json::Value =
             serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if upgraded_ledger["version"] != 2 {
+        if upgraded_ledger["version"] != 3 {
             return Err(format!(
-                "会话库受阻时 IM 台账仍应升级到 v2，实际：{upgraded_ledger}"
+                "会话库受阻时 IM 台账仍应升级到 v3，实际：{upgraded_ledger}"
             ));
         }
         let status_dual = rig.run_lattice(

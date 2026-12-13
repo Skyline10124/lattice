@@ -825,11 +825,11 @@ fn v11_migration_reports_malformed_nodes_at_transform_stage() {
 }
 
 #[test]
-fn production_upgrade_to_v14_builds_blob_meta_and_rejects_corrupt_old_blob() {
+fn production_upgrade_builds_blob_meta_and_rejects_corrupt_old_blob() {
     let fixtures_dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/store-format");
 
-    // 1. 真实 v11（11 -> 12 -> 13 -> 14）与 v12（12 -> 13 -> 14）夹具经生产 REGISTRY 升至 v14，
+    // 1. 真实 v11 与 v12 夹具经生产 REGISTRY 升至当前版本，
     //    生成匹配的 blob_meta 且所有图片读时核验通过。
     for from_version in [11_u32, 12_u32] {
         let fixture = fixtures_dir.join(format!("v{from_version}.redb"));
@@ -843,22 +843,25 @@ fn production_upgrade_to_v14_builds_blob_meta_and_rejects_corrupt_old_blob() {
             query_store_format(&layout).unwrap(),
             StoreFormatStatus::UpgradeAvailable(UpgradePlan {
                 from_version,
-                to_version: 14,
+                to_version: VERSION,
                 backup_path: backup(&layout, from_version),
                 old_backups: vec![],
             })
         );
         let UpgradeOutcome::Upgraded(report) = upgrade_store(&layout).unwrap() else {
-            panic!("v{from_version} 夹具应经生产转换链成功升至 v14");
+            panic!("v{from_version} 夹具应经生产转换链成功升至当前版本");
         };
-        assert_eq!((report.from_version, report.to_version), (from_version, 14));
+        assert_eq!(
+            (report.from_version, report.to_version),
+            (from_version, VERSION)
+        );
         let upgraded_raw = raw_records(&path);
         assert_eq!(
             upgraded_raw["blob_meta"].len(),
             upgraded_raw["blobs"].len(),
             "v{from_version} 升级后 blob_meta 条目数必须与 blobs 一致"
         );
-        let db = SessionStore::open(&layout).expect("升级后的 v14 库必须通过严格打开");
+        let db = SessionStore::open(&layout).expect("升级后的会话库必须通过严格打开");
         let projection = upgrade_gate::project_store(&db);
         assert_eq!(projection.blobs.len(), 2);
     }
@@ -893,7 +896,7 @@ fn production_upgrade_to_v14_builds_blob_meta_and_rejects_corrupt_old_blob() {
                 err,
                 UpgradeError::BeforeCommit {
                     from_version: actual_from,
-                    to_version: 14,
+                    to_version: VERSION,
                     failed_version: 13,
                     stage: UpgradeFailureStage::Transform,
                     backup_path: Some(_),
@@ -905,14 +908,14 @@ fn production_upgrade_to_v14_builds_blob_meta_and_rejects_corrupt_old_blob() {
         assert_eq!(
             raw_records(&path),
             before,
-            "v{from_version} -> v14 升级失败后原库记录不得改变"
+            "v{from_version} -> v{VERSION} 升级失败后原库记录不得改变"
         );
     }
 }
 
 #[test]
-fn stopped_attempts_survive_real_v11_v12_and_v13_upgrades() {
-    for version in [11_u32, 12, 13] {
+fn stopped_attempts_survive_real_v11_through_v14_upgrades() {
+    for version in [11_u32, 12, 13, 14] {
         let dir = tempfile::tempdir().unwrap();
         let layout = StateLayout::in_state_root(dir.path());
         fs::create_dir_all(layout.lattice_root()).unwrap();
@@ -944,7 +947,7 @@ fn stopped_attempts_survive_real_v11_v12_and_v13_upgrades() {
             tx.commit().unwrap();
         }
         assert!(
-            matches!(upgrade_store(&layout).unwrap(), UpgradeOutcome::Upgraded(report) if report.from_version == version && report.to_version == 14)
+            matches!(upgrade_store(&layout).unwrap(), UpgradeOutcome::Upgraded(report) if report.from_version == version && report.to_version == VERSION)
         );
         let db = SessionStore::open(&layout).unwrap();
         let turn = db

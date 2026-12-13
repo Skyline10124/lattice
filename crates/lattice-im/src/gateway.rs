@@ -14,8 +14,8 @@ use std::{
 
 use chrono::Utc;
 use lattice_ipc::{
-    ConfigureRequest, ConfigureSession, ConflictReason, LocalError, LocalErrorKind, SessionId,
-    TurnId, TurnLookup, TurnRequest, UserInputPart,
+    CallerTimeZone, ConfigureRequest, ConfigureSession, ConflictReason, LocalError, LocalErrorKind,
+    SessionId, TurnId, TurnLookup, TurnRequest, UserInputPart,
 };
 use lattice_server::{InProcessTurn, Service};
 use lattice_store::StateLayout;
@@ -27,10 +27,12 @@ use tokio::{
 use crate::{
     album::{AlbumCollector, BufferedAlbumItem, ClosedAlbum, LATE_ALBUM_FRAGMENT_REPLY},
     command::{
-        ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY, UNSUPPORTED_MEDIA_REPLY,
-        cancel_turn_and_format, describe_local_error, execute_cancel_command,
-        execute_status_command, execute_usage_command, help_reply, is_authorized_private_message,
-        is_not_found_or_uninitialized, parse_text_input,
+        INVALID_TIMEZONE_REPLY, ImCommand, ParsedInput, STICKER_WITHOUT_THUMBNAIL_REPLY,
+        TimezoneAction, UNSUPPORTED_MEDIA_REPLY, cancel_turn_and_format, describe_local_error,
+        execute_cancel_command, execute_status_command, execute_usage_command,
+        format_timezone_query_reply, format_timezone_updated_reply, help_reply,
+        is_authorized_private_message, is_not_found_or_uninitialized, parse_text_input,
+        parse_timezone_command,
     },
     config::TelegramGatewayConfig,
     identity::{ChatKey, InboundId, new_session_id, new_turn_id, telegram_channel},
@@ -1272,7 +1274,16 @@ impl GatewayRuntime {
                                     self.enqueue_single_ledger_event(
                                         inbound_id,
                                         chat,
-                                        LedgerInboundAction::ResetBinding,
+                                        LedgerInboundAction::Command(ChatCommand::ResetBinding),
+                                    );
+                                }
+                                ParsedInput::Command(ImCommand::Timezone) => {
+                                    self.enqueue_single_ledger_event(
+                                        inbound_id,
+                                        chat,
+                                        LedgerInboundAction::Command(ChatCommand::Timezone(
+                                            parse_timezone_command(&text),
+                                        )),
                                     );
                                 }
                                 ParsedInput::Message => {
@@ -1381,11 +1392,12 @@ impl GatewayRuntime {
             }
 
             let keep_going = match item.action {
-                LedgerInboundAction::ResetBinding => {
-                    self.handle_reset_command(
+                LedgerInboundAction::Command(command) => {
+                    self.handle_chat_command(
                         &mut item.in_flight_guards,
                         item.primary_inbound_id,
                         item.chat,
+                        command,
                     )
                     .await
                 }
@@ -1460,31 +1472,67 @@ impl GatewayRuntime {
         }
     }
 
-    async fn handle_reset_command(
+    async fn handle_chat_command(
         self: &Arc<Self>,
         in_flight_guards: &mut [InFlightGuard],
         inbound_id: InboundId,
         chat: ChatKey,
+        command: ChatCommand,
     ) -> bool {
+        enum LedgerWrite {
+            Reset,
+            Timezone(Option<lattice_ipc::IanaTimeZone>),
+        }
+
+        let write = match command {
+            ChatCommand::Timezone(TimezoneAction::Query) => {
+                let current = self.ledger.chat_timezone(&chat).await;
+                return self.finish_chat_command(
+                    in_flight_guards,
+                    &inbound_id,
+                    chat,
+                    format_timezone_query_reply(current.as_ref()),
+                );
+            }
+            ChatCommand::Timezone(TimezoneAction::Invalid) => {
+                return self.finish_chat_command(
+                    in_flight_guards,
+                    &inbound_id,
+                    chat,
+                    INVALID_TIMEZONE_REPLY.to_owned(),
+                );
+            }
+            ChatCommand::ResetBinding => LedgerWrite::Reset,
+            ChatCommand::Timezone(TimezoneAction::Change(tz)) => LedgerWrite::Timezone(tz),
+        };
+
         let mut backoff = INITIAL_RECOVERY_BACKOFF;
         let mut stop = self.shutdown_rx.clone();
         loop {
             if self.is_stopping() {
                 return false;
             }
-            match self
-                .ledger
-                .record_reset(inbound_id.clone(), chat.clone(), Utc::now())
-                .await
-            {
+            let result = match &write {
+                LedgerWrite::Reset => {
+                    self.ledger
+                        .record_reset(inbound_id.clone(), chat.clone(), Utc::now())
+                        .await
+                }
+                LedgerWrite::Timezone(tz) => {
+                    self.ledger
+                        .record_timezone(inbound_id.clone(), chat.clone(), tz.clone(), Utc::now())
+                        .await
+                }
+            };
+            match result {
                 Ok(()) => break,
                 Err(LedgerError::PublicationClosed) => return false,
                 Err(err) => {
-                    // 严格保持队首重试，绝不让同 chat 后续消息越过未落账的 /new 乱序执行。
+                    // 严格保持队首重试，绝不让同 chat 后续消息越过未落账的私聊命令乱序执行。
                     tracing::warn!(
                         chat = %chat,
                         error = %err,
-                        "写入 /new 台账记录失败，保持单对话队首退避重试"
+                        "写入私聊命令台账记录失败，保持单对话队首退避重试"
                     );
                     tokio::select! {
                         _ = wait_stop_signal(&mut stop) => return false,
@@ -1494,19 +1542,28 @@ impl GatewayRuntime {
                 }
             }
         }
-        self.ack_update(&inbound_id);
+        let reply = match write {
+            LedgerWrite::Reset => NEW_RESET_REPLY.to_owned(),
+            LedgerWrite::Timezone(tz) => format_timezone_updated_reply(tz.as_ref()),
+        };
+        self.finish_chat_command(in_flight_guards, &inbound_id, chat, reply)
+    }
+
+    fn finish_chat_command(
+        self: &Arc<Self>,
+        in_flight_guards: &mut [InFlightGuard],
+        inbound_id: &InboundId,
+        chat: ChatKey,
+        reply: String,
+    ) -> bool {
+        self.ack_update(inbound_id);
         clear_all_guards(in_flight_guards);
 
-        // 台账重置已完成，确认提示异步投递，不阻塞同 chat 后续消息准入。
+        // 台账或只读查询已完成，确认提示异步投递，不阻塞同 chat 后续消息准入。
         let rt = Arc::clone(self);
         self.spawn_tracked(async move {
-            let res = send_text_reliably(
-                rt.io.as_ref(),
-                &chat,
-                NEW_RESET_REPLY,
-                rt.shutdown_rx.clone(),
-            )
-            .await;
+            let res =
+                send_text_reliably(rt.io.as_ref(), &chat, &reply, rt.shutdown_rx.clone()).await;
             let _ = rt.clear_typing_cooldown_on_delivered(&chat, res).await;
         });
         true
@@ -1684,16 +1741,24 @@ impl GatewayRuntime {
         turn_id: TurnId,
         parts: Vec<UserInputPart>,
     ) -> Result<InProcessTurn, LocalError> {
+        let timezone = self
+            .ledger
+            .chat_timezone(chat)
+            .await
+            .map(CallerTimeZone::user);
         self.service
-            .submit(TurnRequest::single(
-                turn_id,
-                session_id,
-                self.config.workspace.clone(),
-                telegram_channel(chat),
-                parts,
-                None,
-                None,
-            ))
+            .submit(
+                TurnRequest::single(
+                    turn_id,
+                    session_id,
+                    self.config.workspace.clone(),
+                    telegram_channel(chat),
+                    parts,
+                    None,
+                    None,
+                )
+                .with_timezone(timezone),
+            )
             .await
     }
 
@@ -1971,8 +2036,13 @@ impl GatewayRuntime {
     }
 }
 
-enum LedgerInboundAction {
+enum ChatCommand {
     ResetBinding,
+    Timezone(TimezoneAction),
+}
+
+enum LedgerInboundAction {
+    Command(ChatCommand),
     SubmitMessage(String),
     SubmitMedia(Vec<IncomingMediaItem>),
 }

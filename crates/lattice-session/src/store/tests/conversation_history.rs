@@ -356,7 +356,10 @@ fn conversation_step_summary_moves_to_reserved_successor() {
         })
         .unwrap();
     let Node::Input {
-        accepted_at, input, ..
+        accepted_at,
+        timezone,
+        input,
+        ..
     } = node_at(&db, 1)
     else {
         panic!("节点 1 应为 Node::Input");
@@ -367,6 +370,7 @@ fn conversation_step_summary_moves_to_reserved_successor() {
             "kind": "input",
             "node": 1,
             "accepted_at": accepted_at,
+            "timezone": timezone,
             "input": input,
         })
     );
