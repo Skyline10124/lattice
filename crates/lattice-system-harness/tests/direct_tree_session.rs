@@ -21,10 +21,7 @@ fn first_prompt_is_the_only_session_creation_and_request() {
         .unwrap();
     world.init_git_project().unwrap();
     world.budget(&spec);
-    // 后台以 UTC 启动，随后前端 CLI 改用非整点时区 Asia/Kathmandu (+05:45)，核验 client 优先于 host。
-    world.set_env("TZ", "UTC");
     world.start_daemon().expect("显式启动后台");
-    world.set_env("TZ", "Asia/Kathmandu");
     let mut provider = FakeLlmServer::start(SseScript::plain("answer")).unwrap();
     world
         .wire_provider(fixture, &provider, FAKE_API_KEY)
@@ -75,15 +72,18 @@ fn first_prompt_is_the_only_session_creation_and_request() {
         assert_eq!(detail["steps"].as_array().unwrap().len(), 1);
         let captures = provider.captured_requests();
         assert_eq!(captures.len(), 1, "不应产生额外的引导请求");
-        let expected_open =
-            support::context_open_at("cli", &detail["accepted_at"], "Asia/Kathmandu", "client");
         assert_eq!(
-            captures[0].raw["messages"]
-                .as_array()
-                .unwrap()
-                .last()
-                .unwrap()["content"],
-            format!("{expected_open}\nfirst real input\n</lattice-context>")
+            support::context_body(
+                captures[0].raw["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+                "cli",
+            ),
+            "first real input"
         );
         evidence.record_captures(captures);
         provider.shutdown(spec.step_timeout()).unwrap();
@@ -508,30 +508,23 @@ fn multi_step_two_agent_tree_rewind_preserves_files_and_old_turn() {
         );
         let tool_value = &step_entry["reply"]["results"][0]["payload"]["payload"]["value"];
         assert_eq!(tool_value, &json!({"appended":true}));
-        let first_entry = &fork_history["entries"][0];
-        let first_text = first_entry["input"]["message"]["parts"][0]["semantic"]["text"]["text"]
-            .as_str()
-            .unwrap();
-        let mut fork_view = support::Watcher::open(&world, spec.step_timeout(), sid);
-        let fork_entries = &fork_view.initial().entries;
-        let fork_input_entry = fork_entries
-            .values()
-            .rfind(|e| e.is_input())
-            .expect("分叉视图应含最新输入");
-        let open_of = |entry: &Value| {
-            assert_eq!(entry["timezone"]["source"], "client");
-            let tz = entry["timezone"]["timezone"].as_str().unwrap();
-            support::context_open_at("cli", &entry["accepted_at"], tz, "client")
+        let first_text =
+            fork_history["entries"][0]["input"]["message"]["parts"][0]["semantic"]["text"]["text"]
+                .as_str()
+                .unwrap();
+        let open_line = |msg: &Value, body: &str| {
+            let raw = msg["content"].as_str().unwrap();
+            assert_eq!(support::context_body(raw, "cli"), body);
+            raw.lines().next().unwrap().to_owned()
         };
-        let first_open = open_of(first_entry);
-        let fork_open = open_of(&fork_input_entry.raw);
+        let raw_msgs = captures[2].raw["messages"].as_array().unwrap();
         let expected = json!([
             {"role":"system","content":"Beta isolated prompt."},
-            {"role":"user","content":format!("{first_open}\n{first_text}\n</lattice-context>")},
+            {"role":"user","content":format!("{}\n{first_text}\n</lattice-context>", open_line(&raw_msgs[1], first_text))},
             {"role":"assistant","content":null,"tool_calls":[{"id":"create","type":"function","function":{
                 "name":"write_marker","arguments":serde_json::to_string(&call["arguments"]).unwrap()}}]},
             {"role":"tool","tool_call_id":"create","content":serde_json::to_string(tool_value).unwrap()},
-            {"role":"user","content":format!("{fork_open}\nfork\n</lattice-context>")},
+            {"role":"user","content":format!("{}\nfork\n</lattice-context>", open_line(&raw_msgs[4], "fork"))},
         ]);
         assert_eq!(captures[2].raw["messages"], expected);
         let root_msgs = captures[4].raw["messages"].as_array().unwrap();

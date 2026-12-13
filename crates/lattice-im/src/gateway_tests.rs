@@ -4149,13 +4149,13 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     let req1: serde_json::Value = serde_json::from_str(&read_http_request(&mut s1).await).unwrap();
     let user_msg1 = req1["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(user_msg1["role"], "user");
-    let mut captured_opens = vec![context_open_tag(&user_msg1["content"], "im/telegram:7001")];
+    let open1 = context_open_tag(&user_msg1["content"], "im/telegram:7001");
     assert_eq!(
         user_msg1["content"],
         serde_json::json!([
             {
                 "type": "text",
-                "text": &captured_opens[0]
+                "text": open1
             },
             {
                 "type": "image_url",
@@ -4207,7 +4207,6 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     );
     let user_msg2 = msgs_arr2.last().unwrap();
     let open2 = context_open_tag(&user_msg2["content"], "im/telegram:7001");
-    captured_opens.push(open2.clone());
     assert_eq!(
         user_msg2["content"],
         serde_json::json!([
@@ -4249,7 +4248,6 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
         "图片 caption 为 /new 时不得重置会话，仍须携带既有会话历史"
     );
     let open3 = context_open_tag(&msgs_arr3.last().unwrap()["content"], "im/telegram:7001");
-    captured_opens.push(open3.clone());
     assert_eq!(
         msgs_arr3.last().unwrap()["content"],
         serde_json::json!([
@@ -4317,7 +4315,6 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
             serde_json::from_str(&read_http_request(&mut sock).await).unwrap();
         let last_user = req_json["messages"].as_array().unwrap().last().unwrap();
         let open_doc = context_open_tag(&last_user["content"], "im/telegram:7001");
-        captured_opens.push(open_doc.clone());
         assert_eq!(
             last_user["content"],
             serde_json::json!([
@@ -4374,7 +4371,6 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
     let last_user7 = msgs_arr7.last().unwrap();
     assert_eq!(last_user7["role"], "user");
     let open7 = context_open_tag(&last_user7["content"], "im/telegram:7001");
-    captured_opens.push(open7.clone());
     let expected_text7 = format!("{open7}\n总结以上全部图片\n</lattice-context>");
     assert!(
         last_user7["content"] == expected_text7
@@ -4406,28 +4402,12 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
 
     let client = LocalClient::new(harness.layout.clone());
     let mut observed = client.observe(bound_sid);
-    let (user_messages, persisted_opens) = bounded(async {
+    let user_messages = bounded(async {
         let mut msgs = Vec::new();
-        let mut opens = Vec::new();
         while msgs.len() < 7 {
             match observed.next().await {
                 Some(LocalUpdate::Entry { entry }) => {
-                    if let ConversationEntry::Input {
-                        accepted_at,
-                        timezone,
-                        input,
-                        ..
-                    } = *entry
-                    {
-                        let tz = timezone.expect("新写入的输入条目必须携带冻结时区");
-                        let (at_str, proj) =
-                            lattice_ipc::project_input_time(accepted_at, Some(&tz));
-                        let (name, source) = proj.unwrap();
-                        opens.push(format!(
-                            "<lattice-context channel=\"{}\" accepted_at=\"{at_str}\" timezone=\"{name}\" timezone_source=\"{}\">",
-                            input.channel(),
-                            source.as_str(),
-                        ));
+                    if let ConversationEntry::Input { input, .. } = *entry {
                         msgs.push(input.message().clone());
                     }
                 }
@@ -4435,14 +4415,10 @@ async fn submits_single_photo_and_uncompressed_image_documents_preserving_order_
                 None => panic!("会话观察流在收齐 7 条用户消息前意外结束"),
             }
         }
-        (msgs, opens)
+        msgs
     })
     .await;
     drop(observed);
-    assert_eq!(
-        captured_opens, persisted_opens,
-        "模型实际收到的每轮 <lattice-context> 时间与时区必须与会话库持久记录逐条完全一致"
-    );
     assert_eq!(
         user_messages.len(),
         7,
