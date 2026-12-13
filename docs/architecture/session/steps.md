@@ -28,11 +28,13 @@ StepEnd = Continue | Finish | Stop { cause }
 | --- | --- | --- |
 | 接受 | 本轮的 `Input` 节点与图片（仅 `submit`）、配置表中尚无的配置、带 `turn_start` 的预留第 0 步与 TurnId 索引，见[请求接受](acceptance.md#请求接受) | Step `Reserved` |
 | 开始请求 | Step 推进到 `Requesting`；新增一次尝试，`Sent` | 等待 provider |
-| 尝试停止 | 该尝试推进到 `Ended`，带实际的结束方式与诊断；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
+| 尝试停止 | 该尝试推进到 `Ended`，带实际停止原因、诊断与[部分正文](acceptance.md#模型请求与执行预算)；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
 | 登记调用 | 该尝试推进到 `Ended`，结束方式为 `Completed`；写入完整回复；每个调用一个槽位，`Registered`；写入 InvocationId 索引；Step 推进到 `Executing` | `Executing` |
 | 调用开始 | 一个槽位推进到 `Started` | 等待执行器返回 |
 | 调用返回 | 一个槽位推进到 `Terminal`，带工具结局与载荷 | 下一调用或关闭 Step |
 | 关闭 Step | Step 推进到 `Closed`，带实际的结束方式；无工具调用的回复同时写入 `Completed` 与回复；`Continue` 时同一事务预留下一个 Step 并前移当前位置 | 下一 Step 或 Turn 结束 |
+
+停止的尝试必须包含 `partial_text` 字段。旧库升级时为历史停止尝试补入 `null`。
 
 完成的尝试带可选的 `finish_reason`（归一规则见[适配器的职责](../llm/protocols.md#适配器的职责)）：新写入的一定有值，为空只出现在格式升级前保存的历史尝试中。`Completed` 不单独提交，总与登记调用或关闭 Step 在同一事务写入，所以不存在“完整回复已保存、尚未登记也未关闭”的持久状态。
 
@@ -136,7 +138,7 @@ Step 没有到达 `Closed` 时，它的结束方式是所在阶段的结论：`S
   - `Closed`：这一轮已经结束，`outcome` 是最终结局。
   - 未关闭，后台持有这一轮的 Owner：仍在执行，`outcome` 只说明此刻停下会得到什么，前端按进行中显示。
   - 未关闭，没有 Owner：执行者已消失，`outcome` 就是它的结局，见[执行者消失后的 Turn](recovery.md#执行者消失后的-turn)。
-- **一处得出。** notice 每次读取用同一规则从节点得出，最后一个 Step 条目的 `TurnSummary` 带同一对象；实时观察与重新打开会话显示同一句。Step 节点保留各次尝试与 `end` 的原因，随视图、历史查询和 `session turn` 提供，供诊断使用；前端的对话显示只依据 `TurnSummary` 与 notice，不从 `end` 或尝试的原因推导。
+- **一处得出。** notice 每次读取用同一规则从节点得出，最后一个 Step 条目的 `TurnSummary` 带同一对象；实时观察与重新打开会话读取同一份说明。Step 节点保留各次尝试与 `end` 的原因，随视图、历史查询和 `session turn` 提供，供诊断使用；前端的对话显示只依据 `TurnSummary` 与 notice，不从 `end` 或尝试的原因推导。
 - **时间。** Turn 的结束时间是最后一个 Step 关闭时的推进时间；未关闭时，最后一个 Step 的推进时间说明它最后一次有进展是什么时候。
 
 **用量汇总。** Turn、当前路径与全会话的用量都由各次尝试汇总得出，读取时计算，不补写旧尝试：

@@ -13,12 +13,50 @@ struct RunRenderState {
     receipt: Option<SubmissionReceipt>,
     cancel: Option<(CancelStatus, Option<LocalError>)>,
     failed: bool,
-    text: std::collections::BTreeMap<NodeId, (u32, String)>,
+    attempt_text: std::collections::BTreeMap<(NodeId, u32), String>,
+    node_has_output: std::collections::BTreeSet<NodeId>,
+    printed_stopped: std::collections::BTreeSet<(NodeId, u32)>,
     retries: std::collections::BTreeSet<(NodeId, u32)>,
     results: std::collections::BTreeSet<InvocationId>,
     steps: std::collections::BTreeMap<NodeId, StepDetail>,
     newline: bool,
 }
+/// 将持久正文补齐到已输出前缀；同一步的不同请求各自成段。
+fn append_attempt_text(
+    state: &mut RunRenderState,
+    node: NodeId,
+    attempt: u32,
+    text: &str,
+    out: &mut impl Write,
+) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let printed = state.attempt_text.entry((node, attempt)).or_default();
+    if printed.is_empty() && state.node_has_output.contains(&node) {
+        if state.newline {
+            writeln!(out)?;
+            state.newline = false;
+        }
+        writeln!(out)?;
+    }
+    if let Some(rest) = text.strip_prefix(printed.as_str()) {
+        if !rest.is_empty() {
+            write!(out, "{rest}")?;
+            state.newline = !rest.ends_with('\n');
+        }
+    } else if printed != text {
+        if state.newline {
+            writeln!(out)?;
+        }
+        write!(out, "{text}")?;
+        state.newline = !text.ends_with('\n');
+    }
+    *printed = text.to_owned();
+    state.node_has_output.insert(node);
+    Ok(())
+}
+
 fn render_update(
     update: &LocalUpdate,
     state: &mut RunRenderState,
@@ -99,19 +137,23 @@ fn render_update(
             )?,
         },
         LocalUpdate::Text(text) => {
-            let value = state
-                .text
-                .entry(text.node)
-                .or_insert((text.attempt, String::new()));
-            if value.0 != text.attempt {
-                *value = (text.attempt, String::new());
-            }
             for segment in &text.segments {
                 match segment {
-                    TextSegment::Text { text } => {
-                        write!(out, "{text}")?;
-                        value.1.push_str(text);
-                        state.newline = !text.ends_with('\n');
+                    TextSegment::Text { text: chunk } if !chunk.is_empty() => {
+                        let printed = state
+                            .attempt_text
+                            .entry((text.node, text.attempt))
+                            .or_default();
+                        if printed.is_empty() && state.node_has_output.contains(&text.node) {
+                            if state.newline {
+                                writeln!(out)?;
+                            }
+                            writeln!(out)?;
+                        }
+                        write!(out, "{chunk}")?;
+                        printed.push_str(chunk);
+                        state.newline = !chunk.ends_with('\n');
+                        state.node_has_output.insert(text.node);
                     }
                     TextSegment::Reasoning { text } if verbose => {
                         writeln!(err, "reasoning: {text}")?
@@ -129,6 +171,26 @@ fn render_update(
                 ..
             } = entry.as_ref()
             {
+                for attempt in &step.attempts {
+                    if let AttemptEndDetail::Stopped {
+                        partial_text: Some(partial),
+                        ..
+                    } = &attempt.end
+                        && state.printed_stopped.insert((*node, attempt.attempt))
+                    {
+                        append_attempt_text(state, *node, attempt.attempt, partial, out)?;
+                        if state.newline {
+                            writeln!(out)?;
+                            state.newline = false;
+                        }
+                        out.flush()?;
+                        writeln!(
+                            err,
+                            "提示：第 {} 次请求已中断，回复不完整",
+                            attempt.attempt.saturating_add(1)
+                        )?;
+                    }
+                }
                 if verbose {
                     for retry in retries {
                         if state.retries.insert((*node, retry.attempt)) {
@@ -156,20 +218,9 @@ fn render_update(
                             _ => None,
                         })
                         .collect::<String>();
-                    let printed = state.text.entry(*node).or_default();
-                    if let Some(rest) = final_text.strip_prefix(&printed.1) {
-                        if !rest.is_empty() {
-                            write!(out, "{rest}")?;
-                            state.newline = !rest.ends_with('\n');
-                        }
-                    } else if printed.1 != final_text {
-                        if state.newline {
-                            writeln!(out)?;
-                        }
-                        write!(out, "{final_text}")?;
-                        state.newline = !final_text.ends_with('\n');
-                    }
-                    printed.1 = final_text;
+                    let completed_attempt =
+                        step.attempts.last().map_or(0, |attempt| attempt.attempt);
+                    append_attempt_text(state, *node, completed_attempt, &final_text, out)?;
                     // 运行中的 Registered/Started 只是进度；推定结果只在执行结束后呈现。
                     for (result, slot) in content.results.iter().zip(&step.slots) {
                         if (ended || matches!(slot.progress, SlotState::Terminal { .. }))

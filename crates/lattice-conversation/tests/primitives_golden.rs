@@ -855,3 +855,59 @@ fn node_id_transparent_json_roundtrip_ordering_and_rejection() {
         );
     }
 }
+
+#[test]
+fn stop_cause_wire_shape_and_attempt_scope() {
+    use lattice_conversation::StopCause;
+    let cases = [
+        (
+            StopCause::ProviderError { retryable: true },
+            r#"{"cause":"provider_error","retryable":true}"#,
+            true,
+        ),
+        (
+            StopCause::ProviderError { retryable: false },
+            r#"{"cause":"provider_error","retryable":false}"#,
+            true,
+        ),
+        (StopCause::Cancelled, r#"{"cause":"cancelled"}"#, true),
+        (StopCause::Deadline, r#"{"cause":"deadline"}"#, true),
+        (StopCause::OutputLimit, r#"{"cause":"output_limit"}"#, true),
+        (
+            StopCause::InvalidBatch,
+            r#"{"cause":"invalid_batch"}"#,
+            true,
+        ),
+        (StopCause::ProcessExit, r#"{"cause":"process_exit"}"#, true),
+        (
+            StopCause::InvocationIndeterminate {
+                invocation_id: InvocationId::parse("01234567-89ab-4cde-8f01-23456789abcd").unwrap(),
+            },
+            r#"{"cause":"invocation_indeterminate","invocation_id":"01234567-89ab-4cde-8f01-23456789abcd"}"#,
+            false,
+        ),
+        (
+            StopCause::ModelStepLimit,
+            r#"{"cause":"model_step_limit"}"#,
+            false,
+        ),
+    ];
+    for (cause, wire, is_attempt) in cases {
+        assert_eq!(serde_json::to_string(&cause).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<StopCause>(wire).unwrap(), cause);
+        assert_eq!(cause.is_attempt_cause(), is_attempt);
+        let mut extra: Value = serde_json::from_str(wire).unwrap();
+        extra["unknown"] = json!(true);
+        if matches!(
+            cause,
+            StopCause::ProviderError { .. } | StopCause::InvocationIndeterminate { .. }
+        ) {
+            assert!(
+                serde_json::from_value::<StopCause>(extra).is_err(),
+                "具载荷停止原因拒绝未知字段"
+            );
+        }
+    }
+    assert!(serde_json::from_str::<StopCause>(r#"{"cause":"unknown"}"#).is_err());
+    assert!(serde_json::from_str::<StopCause>("{}").is_err());
+}

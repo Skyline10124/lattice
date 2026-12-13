@@ -139,8 +139,16 @@ async fn typed_stream_failure_after_delta_preserves_retryability() {
         )
         .await
         .unwrap();
-        assert!(
-            matches!(result, ModelStepAttempt::Stopped { cause: ModelStopCause::ProviderError { retryable: actual }, diagnostic, .. } if actual == retryable && diagnostic.provider_error.as_deref() == Some("already redacted"))
-        );
+        assert!(matches!(
+            result,
+            ModelStepAttempt::Stopped {
+                cause: ModelStopCause::ProviderError { retryable: actual },
+                partial_text,
+                diagnostic,
+                ..
+            } if actual == retryable
+                && partial_text.as_deref() == Some("partial")
+                && diagnostic.provider_error.as_deref() == Some("already redacted")
+        ));
     }
 }

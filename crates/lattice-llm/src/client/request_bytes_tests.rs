@@ -1594,6 +1594,7 @@ async fn image_source_seam_enforces_no_images_length_check_blocking_thread_and_c
                     crate::LlmEvent::Finished {
                         outcome: crate::ReplyOutcome::Interrupted {
                             reason: crate::ReplyStop::Stream(crate::StreamStop::Cancelled),
+                            ..
                         },
                         ..
                     }

@@ -463,7 +463,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event,
             LlmEvent::Finished { outcome: ReplyOutcome::Interrupted {
                 reason: ReplyStop::OutputLimit(lattice_conversation::AttemptInterruption::OutputLimitExceeded { kind: actual, .. })
-            }, .. } if *actual == kind
+            , .. }, .. } if *actual == kind
         )), "{events:?}");
         assert!(!events.iter().any(|event| matches!(
             event,
@@ -590,7 +590,7 @@ mod tests {
             let mut parser = parser();
             let events = delta(&mut parser, json!({"content":content}));
             assert!(matches!(events.as_slice(), [LlmEvent::Finished {
-                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(actual)) }, ..
+                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(actual)) , .. }, ..
             }] if actual == &error));
             assert!(
                 finish(&mut parser).is_empty(),
@@ -627,7 +627,7 @@ mod tests {
                     json!({"tool_calls":[{"index":9,"type":kind,"function":{"name":"f","arguments":"{}"},"payload":"private-payload"}]}),
                 );
                 assert!(matches!(&events[..], [LlmEvent::Finished {
-                    outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(actual)) }, ..
+                    outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(actual)) , .. }, ..
                 }] if actual == &error));
                 assert!(
                     finish(&mut parser).is_empty(),

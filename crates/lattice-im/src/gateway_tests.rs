@@ -1131,8 +1131,18 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
         .unwrap();
     sock2.flush().await.unwrap();
 
-    let all_drafts = io.wait_draft_count(round1_draft_count + 1).await;
-    let active_draft_id = all_drafts.last().unwrap().1;
+    // 首份草稿可能只有思考块，等正文确实送达再触发取消。
+    let mut next = round1_draft_count + 1;
+    let active_draft_id = loop {
+        let drafts = io.wait_draft_count(next).await;
+        if let Some(draft) = drafts[round1_draft_count..]
+            .iter()
+            .find(|draft| draft.2.contains("生成一半"))
+        {
+            break draft.1;
+        }
+        next = drafts.len() + 1;
+    };
     io.push_updates(vec![stop_draft_update(
         103,
         PRIVATE_CHAT_ID,
@@ -1150,7 +1160,9 @@ async fn full_turn_lifecycle_streams_clean_draft_and_stop_button_cancels_active_
         "点击停止按钮应收到取消确认: {texts:?}"
     );
     assert!(
-        texts.iter().any(|t| t.contains("［本轮已取消")),
+        texts
+            .iter()
+            .any(|t| t.starts_with("<p>生成一半</p><p>［回复已中断，内容不完整］<br>［本轮已取消")),
         "被取消轮次的最终回复应附带取消结局说明: {texts:?}"
     );
     drop(sock2);

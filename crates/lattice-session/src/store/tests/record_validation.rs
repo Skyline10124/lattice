@@ -193,6 +193,7 @@ fn read_validation_rejects_broken_relations_and_shapes() {
                     "reply_attempt_stopped" => {
                         attempts.last_mut().unwrap().progress = AttemptProgress::Ended {
                             end: AttemptEnd::Stopped {
+                                partial_text: None,
                                 cause: StopCause::ProcessExit,
                             },
                             diagnostic: AttemptDiagnostic::default(),

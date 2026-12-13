@@ -19,9 +19,10 @@ mod types;
 
 pub use channel::{Channel, ChannelError, MAX_CHANNEL_BYTES};
 pub use inspect::{ContextInspection, EffectiveEntrySummary, NodeStatus, OperatedNode};
-pub use lattice_conversation::ToolResultOutcome;
+pub use lattice_conversation::{StopCause, ToolResultOutcome};
 pub use resolve::{
-    ContextCursor, ContextError, ContextUndo, EffectiveContext, PathNodeKind, PathRecord, resolve,
+    ContextCursor, ContextError, ContextUndo, EffectiveContext, PathNodeKind, PathRecord,
+    StoppedAttempt, resolve,
 };
 pub use types::{
     ContextEdit, ContextInput, ContextOp, ContextText, EmptyContextOpError,

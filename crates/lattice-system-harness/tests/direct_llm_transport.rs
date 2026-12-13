@@ -435,7 +435,9 @@ fn stream_cut_before_completion_is_retried() {
         require(
             step.len() == 3
                 && step[0]["end"]["cause"] == retryable
-                && step[1]["end"]["cause"] == retryable,
+                && step[1]["end"]["cause"] == retryable
+                && step[0]["end"]["partial_text"] == "partial"
+                && step[1]["end"]["partial_text"] == "half",
             format!("两次断流都应记录为可重试的 provider 错误：{step:?}"),
         )
     })();

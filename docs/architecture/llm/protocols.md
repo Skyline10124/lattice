@@ -57,9 +57,9 @@ status: active
   | Google generateContent | 第一个 candidate 的 `finishReason` | 大小写不敏感匹配：`STOP` 含工具调用时 → `tool_calls`，否则 → `stop`；`MAX_TOKENS` → `length`；`SAFETY`、`RECITATION`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`SPII`、`IMAGE_SAFETY`、`IMAGE_PROHIBITED_CONTENT`、`IMAGE_RECITATION` → `content_filter`；其余 → `other` |
   | Google Interactions | `interaction.completed` 的 `status` | 仅 `completed` → `stop`、`requires_action` → `tool_calls`、`incomplete` → `incomplete` 按完成处理；其他 status 按错误停止 |
 
-  `raw` 只取结束原因字段本身，不含 `finishMessage`、`stop_details` 等附加说明；折叠空白、截断等规范化规则以 `FinishReason` 类型为准。流未收到协议终态结束原因事件即结束时（例如 Chat Completions 未收到非空 `finish_reason`、Messages 未收到 `stop_reason`、generateContent 未收到 `finishReason`），按流提前结束的错误中断，不产生完整回复。持久保存与异常结束后的结局见[关闭 Step 与 Turn](../session/steps.md#关闭-step-与-turn)。
-- **Responses 的不完整回复。** `response.incomplete` 先更新用量；原因是 `max_output_tokens` 或 `content_filter` 时按完成处理，分别按上表记录 `length` 或 `content_filter` 类别，关闭仍打开的 item 并保存回复，允许缺少 `output_item.done`。半截工具参数仍由累积器的批次校验拒绝，不执行工具；完整调用沿用 Chat Completions 在 `length` 下的处理。其他或未知原因按 provider 错误停止，不保存回复。
-- **Interactions 的不完整回复。** `interaction.completed` 的 `status = incomplete` 按完成处理，先更新用量，关闭仍打开的 step 并保存回复，按上表记录 `incomplete` 类别。协议没有给出具体原因，不将它推断为 `length`；半截工具参数仍由累积器的批次校验拒绝，不执行工具。`failed`、`cancelled`、`requires_continuation` 继续按 provider 错误停止，不保存回复。
+  `raw` 只取结束原因字段本身，不含 `finishMessage`、`stop_details` 等附加说明；折叠空白、截断等规范化规则以 `FinishReason` 类型为准。流未收到协议终态结束原因事件即结束时（例如 Chat Completions 未收到非空 `finish_reason`、Messages 未收到 `stop_reason`、generateContent 未收到 `finishReason`），按流提前结束的错误中断，不产生完整回复。停止时保留的纯文本见[模型请求与执行预算](../session/acceptance.md#模型请求与执行预算)。持久保存与异常结束后的结局见[关闭 Step 与 Turn](../session/steps.md#关闭-step-与-turn)。
+- **Responses 的不完整回复。** `response.incomplete` 先更新用量；原因是 `max_output_tokens` 或 `content_filter` 时按完成处理，分别按上表记录 `length` 或 `content_filter` 类别，关闭仍打开的 item 并保存回复，允许缺少 `output_item.done`。半截工具参数仍由累积器的批次校验拒绝，不执行工具；完整调用沿用 Chat Completions 在 `length` 下的处理。其他或未知原因按 provider 错误停止，不产生完整回复。
+- **Interactions 的不完整回复。** `interaction.completed` 的 `status = incomplete` 按完成处理，先更新用量，关闭仍打开的 step 并保存回复，按上表记录 `incomplete` 类别。协议没有给出具体原因，不将它推断为 `length`；半截工具参数仍由累积器的批次校验拒绝，不执行工具。`failed`、`cancelled`、`requires_continuation` 继续按 provider 错误停止，不产生完整回复。
 - **prompt 拦截。** generateContent 只有 `promptFeedback.blockReason`、没有 candidates 时，按不可重试的 provider 错误停止这次尝试，诊断保留 `blockReason` 原文。
 - **用量。** 按[用量换算](usage.md#用量换算)得出统一口径。
 - **不使用服务端会话状态。** Responses 与 Interactions 固定发送 `store: false`，每次发送完整历史，不发送 `previous_response_id`、`previous_interaction_id`，不使用后台执行。
@@ -87,7 +87,7 @@ status: active
 
 每次尝试记录来源 `(protocol, provider id)`。reasoning、签名、加密 reasoning 与逐片段回放状态只在协议和 provider `id` 都相同时回放；任一不同时去除这些材料。来源不含 endpoint：同一 provider `id` 在 `providers.toml` 中改了 `base_url` 之后仍回放此前的签名，新 endpoint 可能拒绝这些签名；要换 endpoint 时使用新的 provider `id`。
 
-provider call ID 在工具调用与工具结果两侧原样保留，切换协议或 provider 都不去除。对话历史中的工具调用缺少 call ID 时省略对应字段，不合成 ID，也不在本地判断目标协议是否接受，由目标 API 返回错误。所有协议的服务端工具调用响应都必须带 call ID；Chat Completions 流式调用以首次出现的增量为准，后续增量可省略 ID。缺少 ID 时当轮以不可重试的 malformed 错误停止，不保存回复、不执行工具。跨来源投影保留中立语义，切回原来源时使用树中保存的原消息。
+provider call ID 在工具调用与工具结果两侧原样保留，切换协议或 provider 都不去除。对话历史中的工具调用缺少 call ID 时省略对应字段，不合成 ID，也不在本地判断目标协议是否接受，由目标 API 返回错误。所有协议的服务端工具调用响应都必须带 call ID；Chat Completions 流式调用以首次出现的增量为准，后续增量可省略 ID。缺少 ID 时当轮以不可重试的 malformed 错误停止，不产生完整回复、不执行工具。跨来源投影保留中立语义，切回原来源时使用树中保存的原消息。
 
 Responses 仅在模型元数据明确 `reasoning = true` 时带 `include: ["reasoning.encrypted_content"]`，使 `store: false` 时取得可回放的加密 reasoning；`false` 或没有该标志时不发送，是否选择档位及档位为 `off` 都不改变 include 的条件。Responses 回放时省略没有最终 `encrypted_content` 的 reasoning item，以及末尾没有后续 item 的 reasoning item；其文字仍以 Reasoning 语义保存。
 

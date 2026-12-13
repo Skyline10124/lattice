@@ -553,8 +553,8 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
         (dir, layout)
     };
 
-    // 1. 元数据版本 9、10、11、12 均以 UnsupportedVersion 拒绝打开。
-    for old_ver in [9_u32, 10_u32, 11_u32, 12_u32] {
+    // 1. 元数据版本 9、10、11、12、13 均以 UnsupportedVersion 拒绝打开。
+    for old_ver in [9_u32, 10_u32, 11_u32, 12_u32, 13_u32] {
         let (_dir, layout) = seed_store();
         let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();
         let tx = raw.begin_write().unwrap();
@@ -621,7 +621,6 @@ fn opening_v10_and_corrupted_blobs_and_node_refs_fail_with_typed_errors() {
                 ..
             } if table == "blob_meta" && found == bad_ver
         ));
-
         let (_dir, layout) = seed_store();
         {
             let raw = redb::Database::open(layout.lattice_root().join("lattice.redb")).unwrap();

@@ -3,7 +3,7 @@
 
 //! 通过公开 JSONL 驱动 Turn；业务结局、正文交付和原始进程结果分别保留。
 //!
-//! `--json` 只有七种记录（会话合同“实现模块与公开操作”）。会话头、对话条目与生成中的文字
+//! `--json` 共有八种记录（会话合同“实现模块与公开操作”）。会话头、对话条目与生成中的文字
 //! 和本地 IPC 视图的 `view` 消息同形，解析函数两处共用。读者按 `node` 覆盖条目，
 //! 结局取本轮最后一个 `Step` 条目的 `summary`。
 use std::collections::BTreeMap;
@@ -168,10 +168,11 @@ pub struct Slot {
 }
 
 /// 一次模型尝试的阶段：已发出的尝试可以结束，结束后不再改变。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptState {
     Sent,
     Ended,
+    EndedStopped { partial_text: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,6 +538,14 @@ fn validate_replay_origin(origin: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn stopped_partial_text(end: &Value) -> Result<Option<String>, String> {
+    match end.get("partial_text") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+        _ => Err("`partial_text` 必须显式为 null 或非空字符串".into()),
+    }
+}
+
 /// 现有 `StepDetail`：各尝试、槽位及由阶段给出的结论。
 fn step_detail(value: &Value) -> Result<(Vec<AttemptState>, Vec<Slot>), String> {
     string(&value["key"], "turn_id")?;
@@ -588,6 +597,14 @@ fn step_detail(value: &Value) -> Result<(Vec<AttemptState>, Vec<Slot>), String> 
             "stopped" => {
                 string(&attempt["end"]["cause"], "cause")?;
                 nullable_string(&attempt["end"], "diagnostic")?;
+                let partial_text = stopped_partial_text(&attempt["end"])?;
+                if attempt["progress"]["progress"] == "ended" {
+                    if stopped_partial_text(&attempt["progress"]["end"])? != partial_text {
+                        return Err("尝试的 `progress` 与 `end` 的 `partial_text` 不一致".into());
+                    }
+                    *attempts.last_mut().expect("已解析尝试阶段") =
+                        AttemptState::EndedStopped { partial_text };
+                }
             }
             _ => return Err("未知的尝试结束方式".into()),
         }
@@ -1023,7 +1040,7 @@ fn continues(old: &Entry, new: &Entry) -> bool {
         && before.attempts.iter().enumerate().all(|(index, state)| {
             let (was, now) = (&held["attempts"][index], &next["attempts"][index]);
             match state {
-                AttemptState::Ended => was == now,
+                AttemptState::Ended | AttemptState::EndedStopped { .. } => was == now,
                 AttemptState::Sent => was["attempt"] == now["attempt"],
             }
         })

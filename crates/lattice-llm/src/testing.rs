@@ -161,8 +161,17 @@ pub fn script_stream(
     events: Vec<ScriptEvent>,
     control: StreamControl,
 ) -> LlmStream {
+    script_event_stream(origin, stream::iter(events), control)
+}
+
+/// 将可门控的异步脚本流交给生产累积器，支持流中取消与超时测试。
+pub fn script_event_stream(
+    origin: ReplayOrigin,
+    events: impl futures::Stream<Item = ScriptEvent> + Send + 'static,
+    control: StreamControl,
+) -> LlmStream {
     let mut parser = ScriptParser::default();
-    let input = stream::iter(events).flat_map(move |event| stream::iter(parser.parse(event)));
+    let input = events.flat_map(move |event| stream::iter(parser.parse(event)));
     assemble_reply_stream(Some(origin), Box::pin(input), control)
 }
 

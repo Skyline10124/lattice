@@ -69,6 +69,7 @@ pub(crate) fn failure(events: &[LlmEvent]) -> Option<String> {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: crate::ReplyStop::Stream(StreamStop::Provider(failure)),
+                    ..
                 },
             ..
         } => {
@@ -79,6 +80,7 @@ pub(crate) fn failure(events: &[LlmEvent]) -> Option<String> {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: crate::ReplyStop::Stream(StreamStop::Protocol(error)),
+                    ..
                 },
             ..
         } => Some(error.to_string()),

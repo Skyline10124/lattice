@@ -149,15 +149,18 @@ impl WireReply {
             ReplyOutcome::Complete { message } => Ok(message.into_message()),
             ReplyOutcome::Rejected {
                 rejection: lattice_conversation::AttemptRejection::InvalidToolCall { validation },
+                ..
             } => Err(ProjectionError::InvalidToolCall(validation)),
             ReplyOutcome::Interrupted {
                 reason: ReplyStop::OutputLimit(interruption),
+                ..
             } => Err(ProjectionError::OutputLimitExceeded {
                 provider: self.origin,
                 interruption,
             }),
             ReplyOutcome::Interrupted {
                 reason: ReplyStop::Stream(StreamStop::Protocol(error)),
+                ..
             } => Err(ProjectionError::Protocol(error)),
             ReplyOutcome::Interrupted { .. } => {
                 unreachable!("synchronous wire decoder has no transport")

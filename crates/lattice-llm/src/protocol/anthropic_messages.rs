@@ -423,6 +423,7 @@ mod tests {
                                         block_type,
                                     },
                                 )),
+                            ..
                         },
                     ..
                 },
@@ -624,7 +625,8 @@ mod tests {
                         outcome: ReplyOutcome::Interrupted {
                             reason: ReplyStop::Stream(StreamStop::Protocol(
                                 ReplyProtocolError::ReplayStateTooLarge { .. }
-                            ))
+                            )),
+                            ..
                         },
                         ..
                     }]
@@ -668,7 +670,8 @@ mod tests {
                                     kind: LimitKind::ModelAttemptTotal,
                                     ..
                                 }
-                            )
+                            ),
+                            ..
                         },
                         ..
                     }]
@@ -851,7 +854,8 @@ mod tests {
                 outcome: ReplyOutcome::Rejected {
                     rejection: lattice_conversation::AttemptRejection::InvalidToolCall {
                         validation: ToolCallValidation::MalformedArguments { call_ordinal: 0 },
-                    }
+                    },
+                    ..
                 },
                 ..
             }
@@ -876,7 +880,7 @@ mod tests {
         );
         assert!(events.iter().any(|event| matches!(
             event,
-            LlmEvent::Finished { outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Provider(failure)) }, .. } if !failure.retryable && failure.message.contains("both at start and in deltas")
+            LlmEvent::Finished { outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Provider(failure)) , .. }, .. } if !failure.retryable && failure.message.contains("both at start and in deltas")
         )));
     }
 }

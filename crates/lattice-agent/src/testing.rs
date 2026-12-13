@@ -8,7 +8,7 @@
 //! production builds.
 
 use crate::LlmClient;
-use lattice_llm::testing::{ScriptEvent, script_stream};
+use lattice_llm::testing::{ScriptEvent, script_event_stream, script_stream};
 use lattice_llm::{ChatRequest, LlmStream, StreamControl};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 enum FakeStreamingResponse {
     Events(Vec<ScriptEvent>),
+    EventStream(std::pin::Pin<Box<dyn futures::Stream<Item = ScriptEvent> + Send>>),
     Error(String),
     LlmError(lattice_llm::LlmError),
 }
@@ -48,6 +49,16 @@ impl FakeStreamingLlmClient {
 }
 
 impl FakeStreamingLlmClientBuilder {
+    /// 注入可门控的异步脚本流，取消与超时仍由生产包装器处理。
+    pub fn push_event_stream(
+        mut self,
+        events: std::pin::Pin<Box<dyn futures::Stream<Item = ScriptEvent> + Send>>,
+    ) -> Self {
+        self.queue
+            .push_back(FakeStreamingResponse::EventStream(events));
+        self
+    }
+
     pub fn push_events(mut self, events: Vec<ScriptEvent>) -> Self {
         self.queue.push_back(FakeStreamingResponse::Events(events));
         self
@@ -87,6 +98,14 @@ impl LlmClient for FakeStreamingLlmClient {
             None => Err("no more fake responses".into()),
             Some(FakeStreamingResponse::Error(message)) => Err(message.into()),
             Some(FakeStreamingResponse::LlmError(error)) => Err(Box::new(error)),
+            Some(FakeStreamingResponse::EventStream(events)) => Ok(script_event_stream(
+                lattice_conversation::ReplayOrigin {
+                    protocol: lattice_conversation::Protocol::ChatCompletions,
+                    provider_id: request.target.model.provider().clone(),
+                },
+                events,
+                control,
+            )),
             Some(FakeStreamingResponse::Events(events)) => Ok(script_stream(
                 lattice_conversation::ReplayOrigin {
                     protocol: lattice_conversation::Protocol::ChatCompletions,

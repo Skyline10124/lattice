@@ -444,7 +444,7 @@ mod tests {
             let mut parser = Parser::new(Protocol::GenerateContent);
             let events = parser.parse_chunk(None, &wire.to_string());
             assert!(matches!(&events[..], [LlmEvent::Finished {
-                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(error)) }, ..
+                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(error)) , .. }, ..
             }] if error == &expected_error));
             assert!(
                 parser
@@ -622,6 +622,7 @@ mod tests {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: ReplyStop::Stream(StreamStop::Provider(failure)),
+                    ..
                 },
             report,
         }) = events.last()

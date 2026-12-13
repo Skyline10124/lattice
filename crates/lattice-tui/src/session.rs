@@ -4,14 +4,14 @@
 use crate::TuiOptions;
 use crate::app::{Block, ToolState};
 use crate::blocks::BlockList;
-use crate::connection::{closing_status, retry_status};
+use crate::connection::closing_status;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use lattice_local::{
-    AttemptProgressDetail, ConfigureRequest, ConfigureSession, ConflictReason, ConversationEntry,
-    EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageRole, MessageSemantic,
-    ModelAttemptKey, ResultPayload, SessionHead, SessionId, SlotState, StepContent, SuccessContent,
+    AttemptEndDetail, AttemptProgressDetail, ConfigureRequest, ConfigureSession, ConflictReason,
+    ConversationEntry, EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageRole,
+    MessageSemantic, ResultPayload, SessionHead, SessionId, SlotState, StepContent, SuccessContent,
 };
 
 pub(crate) struct SessionContext {
@@ -112,7 +112,7 @@ pub(crate) struct Generating {
     pub(crate) text: String,
 }
 
-/// 条目显示生成中的文字所属的尝试已 Ended：完成时由条目中的回复取代，停止时半截文字作废。
+/// 条目显示生成中的文字所属的尝试已 Ended：完成时由条目中的回复取代，停止时由条目中的部分正文接替。
 pub(crate) fn superseded(entry: &ConversationEntry, generating: &Generating) -> bool {
     match entry {
         ConversationEntry::Step { step, .. } => step
@@ -150,8 +150,8 @@ pub(crate) fn entry_blocks(
             step,
             agent_name,
             reply,
-            retries,
             summary,
+            ..
         } => {
             let turn_id = step.key.turn_id;
             let step_ordinal = step.key.ordinal;
@@ -160,19 +160,7 @@ pub(crate) fn entry_blocks(
                 key: step.key,
                 agent: agent_name.as_ref().map(|agent| agent.as_str().to_owned()),
             });
-            // 重试提示排在这一步的回复之前，与它们发生的先后一致。
-            for retry in retries {
-                let key = ModelAttemptKey {
-                    turn_id,
-                    model_step_ordinal: step_ordinal,
-                    attempt_ordinal: retry.attempt,
-                };
-                blocks.push(Block::Status(retry_status(
-                    key,
-                    retry.delay_ms,
-                    retry.notice.clone(),
-                )));
-            }
+            let mut incomplete = false;
             if let Some(content) = reply.clone() {
                 // 这一轮仍在执行时，未到 Terminal 的调用还在运行；结束后才取阶段给出的结论。
                 let running = step
@@ -182,13 +170,17 @@ pub(crate) fn entry_blocks(
                     .map(|slot| slot.invocation_id.to_string())
                     .collect();
                 append_history_step(&mut blocks, content, turn_id, step_ordinal, &running);
-            } else if let Some(generating) =
-                generating.filter(|generating| !superseded(entry, generating))
+            } else if let Some(live) = generating
+                .filter(|live| !ended && !live.text.is_empty() && !superseded(entry, live))
             {
-                append_assistant_text(&mut blocks, generating.text.clone());
+                append_assistant_text(&mut blocks, live.text.clone());
+            } else if let Some(text) = last_partial_text(step) {
+                // 重试收到首段正文前保留上一份正文，重连与翻页也从同一条目选取。
+                append_assistant_text(&mut blocks, text.to_owned());
+                incomplete = true;
             }
             if ended && let Some(summary) = summary {
-                blocks.push(Block::Status(closing_status(turn_id, summary.clone())));
+                blocks.push(Block::Status(closing_status(turn_id, summary, incomplete)));
             }
         }
     }
@@ -197,6 +189,19 @@ pub(crate) fn entry_blocks(
         .into_iter()
         .map(|entry| entry.block)
         .collect()
+}
+
+fn last_partial_text(step: &lattice_local::StepDetail) -> Option<&str> {
+    step.attempts
+        .iter()
+        .rev()
+        .find_map(|attempt| match &attempt.end {
+            AttemptEndDetail::Stopped {
+                partial_text: Some(text),
+                ..
+            } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
 }
 
 fn append_history_step(

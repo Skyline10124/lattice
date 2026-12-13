@@ -690,11 +690,10 @@ fn view_state_keeps_written_facts_and_allows_repeated_values() {
         Some(summary("failed", &stop("process_exit"))),
         "",
     );
-    let stopped = json!({"progress":"ended","end":{"end":"stopped","cause":{"cause":"process_exit"}},"diagnostic":null});
+    let stopped = json!({"progress":"ended","end":{"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"}},"diagnostic":null});
     without_reply["step"]["attempts"] = base["step"]["attempts"].clone();
     without_reply["step"]["attempts"][0]["progress"] = stopped;
-    without_reply["step"]["attempts"][0]["end"] =
-        json!({"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null});
+    without_reply["step"]["attempts"][0]["end"] = json!({"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"},"diagnostic":null});
     assert!(parse_record(&without_reply).is_ok());
     for (origin, error) in &invalid_origins {
         let mut invalid = without_reply.clone();
