@@ -130,7 +130,7 @@ status: active
 | --- | --- | --- |
 | `/help`、`/start` | 否 | 回复内置命令说明，不建会话、不改绑定 |
 | `/new` | 是（`DeliveredReset`） | 按对话队列顺序，在同一次台账写入中清除该对话的会话绑定并登记本事件，保留该对话的时区偏好；旧会话的在途轮次照常收尾 |
-| `/timezone` | 设置或清除时写（`DeliveredReset`）；查询与非法参数不写 | 按对话队列顺序查看、设置或清除该对话的规范 IANA 时区偏好（如 `/timezone Asia/Shanghai`、`/timezone clear`），不创建会话、不触发推理；配置存在时该对话后续提交携带 `timezone_source="user"`，见[上下文时间与时区](session/conversation.md#上下文时间与时区) |
+| `/timezone` | 设置或清除时写（`DeliveredReset`）；查询与非法参数不写 | 按对话队列顺序查看、设置或清除该对话的规范 IANA 时区偏好（如 `/timezone Asia/Shanghai`、`/timezone clear`），见[上下文时间与时区](session/conversation.md#上下文时间与时区) |
 | `/cancel` | 否 | 取消绑定会话当前正在执行的一轮（无论由 IM、CLI 或 TUI 发起），回复已取消、已结束或结果未知；没有进行中的轮时如实回复 |
 | `/status` | 否 | 回复绑定会话的身份、执行状态、agent、模型与推理档位；没有绑定时如实回复 |
 | `/usage` | 否 | 回复四行用量摘要：轮数、用过的模型、当前路径合计与全会话合计；计数的显示同 [`session usage`](session/operations.md#当前路径的用量查询)，费用按[费用估算](llm/usage.md#费用估算)，缓存命中率同 [statusline](tui/layout.md#statusline) |
