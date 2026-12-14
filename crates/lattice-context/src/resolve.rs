@@ -9,9 +9,9 @@ use std::mem;
 
 use lattice_conversation::{
     BoundToolCall, ImageRef, InvocationId, MAX_ASSISTANT_CONTENT_BYTES, MessagePart, MessageRole,
-    MessageSemantic, NativeMessage, NodeId, ReplayOrigin, ResultPayload, StepContent, StopCause,
-    StoredToolResult, SuccessContent, ToolError, ToolResultOutcome, canonical_json,
-    tool_content_digest, validate_image_placement,
+    MessageSemantic, NativeMessage, NodeId, ReplayOrigin, ResultPayload, StepContent,
+    StepPairingError, StopCause, StoredToolResult, SuccessContent, ToolError, ToolResultOutcome,
+    canonical_json, tool_content_digest, validate_step_pairing,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -557,48 +557,24 @@ fn validate_step_entrance(
     node: NodeId,
     content: &StepContent,
 ) -> Result<Vec<InvocationId>, ContextError> {
-    if content.assistant.role != MessageRole::Assistant {
-        return Err(ContextError::InvalidStep {
-            node,
-            reason: "助手消息角色必须为 assistant".to_owned(),
-        });
-    }
-    if let Err(err) = validate_image_placement(&content.assistant) {
-        return Err(ContextError::InvalidStep {
-            node,
-            reason: format!("助手消息图片位置无效：{err}"),
-        });
-    }
-
-    let calls: Vec<_> = content.assistant.tool_calls().collect();
-    if calls.len() != content.results.len() {
-        return Err(ContextError::InvalidStep {
-            node,
-            reason: format!(
-                "工具调用数量（{}）与结果数量（{}）不一致",
-                calls.len(),
-                content.results.len()
-            ),
-        });
-    }
-
-    let mut seen_in_step = BTreeSet::new();
-    let mut invocations = Vec::with_capacity(calls.len());
-    for (index, ((_, call), result)) in calls.into_iter().zip(&content.results).enumerate() {
-        if call.invocation_id != result.invocation_id || call.name != result.name {
-            return Err(ContextError::InvalidStep {
-                node,
-                reason: format!("第 {} 个工具调用与结果身份或工具名不匹配", index + 1),
-            });
+    validate_step_pairing(content).map_err(|err| match err {
+        StepPairingError::DuplicateInvocationId { invocation } => {
+            ContextError::DuplicateInvocationId { invocation }
         }
-        if state.invocation_owner.contains_key(&call.invocation_id)
-            || !seen_in_step.insert(call.invocation_id)
-        {
+        _ => ContextError::InvalidStep {
+            node,
+            reason: err.to_string(),
+        },
+    })?;
+
+    let mut invocations = Vec::with_capacity(content.results.len());
+    for result in &content.results {
+        if state.invocation_owner.contains_key(&result.invocation_id) {
             return Err(ContextError::DuplicateInvocationId {
-                invocation: call.invocation_id,
+                invocation: result.invocation_id,
             });
         }
-        invocations.push(call.invocation_id);
+        invocations.push(result.invocation_id);
     }
 
     Ok(invocations)

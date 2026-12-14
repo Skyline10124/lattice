@@ -1,11 +1,12 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 有效模型上下文到 provider 中立历史序列的确定性投影 `EffectiveContext::project()`（ADR 0014 第 4 节）。
+//! 有效模型上下文到 provider 中立历史序列的确定性投影 `EffectiveContext::project()`（ADR 0014 第 4 节），
+//! 以及按首步与工具续步两个入口产出带类型请求历史的 `project_first_step()` 与 `project_continuation()`。
 
 use lattice_conversation::{
     BoundToolCall, ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    StepContent, StopCause,
+    RequestHistory, RequestHistoryError, StepContent, StopCause,
 };
 
 use crate::channel::Channel;
@@ -32,6 +33,16 @@ pub(crate) fn entry_is_projected(entry: &PathEntry) -> bool {
 }
 
 impl EffectiveContext {
+    /// 投影为首步请求历史，有效上下文必须以用户输入消息结尾。
+    pub fn project_first_step(&self) -> Result<RequestHistory, RequestHistoryError> {
+        RequestHistory::first_step(self.project())
+    }
+
+    /// 投影为工具续步请求历史，有效上下文必须以调用非空且结果全部确定的已完成工具步骤结尾。
+    pub fn project_continuation(&self) -> Result<RequestHistory, RequestHistoryError> {
+        RequestHistory::continuation(self.project())
+    }
+
     /// 将有效模型上下文投影为 provider 中立的对话历史序列（不拼接 `system_prompt`）。
     pub fn project(&self) -> Vec<ConversationItem> {
         let mut items = Vec::with_capacity(self.state.entries.len());

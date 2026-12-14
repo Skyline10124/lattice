@@ -3792,3 +3792,111 @@ fn stopped_step_projection_reasons_and_line_escaping_are_exact() {
     .unwrap();
     assert!(projected_step_text(&whitespace).starts_with("  \n\n<lattice-interrupted"));
 }
+
+#[test]
+fn typed_projection_validates_effective_context_tail() {
+    use lattice_conversation::{RequestHistoryError as Error, RequestTail};
+
+    let input = ContextInput::new(ch("tui"), vec![text_sem("你好")]).unwrap();
+    let expected_input = NativeMessage::new(
+        MessageRole::User,
+        None,
+        vec![text_part(
+            "<lattice-context channel=\"tui\" accepted_at=\"2026-12-12T09:15:00Z\">\n你好\n</lattice-context>",
+        )],
+    );
+    let step = step_with_parts(
+        None,
+        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
+            call: bound_call(inv(INV_1), "read_file", 0, json!({"path": "a.rs"})),
+        })],
+        vec![json_result(inv(INV_1), "read_file", json!("正文"))],
+    );
+    let record = PathRecord::Step {
+        id: NodeId(2),
+        content: step.clone(),
+    };
+    let text_step = PathRecord::Step {
+        id: NodeId(2),
+        content: step_with_parts(None, vec![text_part("完成正文")], vec![]),
+    };
+    let partial = stopped_record(
+        2,
+        vec![(Some("部分正文"), lattice_context::StopCause::Cancelled)],
+    );
+    let replace = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_step(NodeId(2), "替换正文").unwrap()],
+    )
+    .unwrap();
+    let omit = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(2))]).unwrap();
+    let replaced = vec![
+        in_utc(1, &input),
+        record.clone(),
+        PathRecord::Op {
+            id: NodeId(3),
+            op: &replace,
+        },
+    ];
+    let omitted = vec![
+        in_utc(1, &input),
+        record.clone(),
+        PathRecord::Op {
+            id: NodeId(3),
+            op: &omit,
+        },
+    ];
+    let user_tail = (None, Some(Error::ContinuationEndsWithMessage));
+    let tool_tail = (Some(Error::FirstStepEndsWithStep), None);
+    let text_tail = (
+        Some(Error::FirstStepEndsWithStep),
+        Some(Error::ToolCallCountOutOfRange { actual: 0 }),
+    );
+    for (label, path, (first_error, continuation_error)) in [
+        ("只有输入", vec![in_utc(1, &input)], user_tail),
+        ("完整工具步骤", vec![in_utc(1, &input), record], tool_tail),
+        (
+            "无调用完成步骤",
+            vec![in_utc(1, &input), text_step],
+            text_tail,
+        ),
+        ("保留停止正文", vec![in_utc(1, &input), partial], text_tail),
+        ("步骤已替换", replaced, text_tail),
+        ("空路径", vec![], (Some(Error::Empty), Some(Error::Empty))),
+        ("步骤已移出", omitted, user_tail),
+    ] {
+        let context = resolve(&path).expect("测试路径应归约成功");
+        let first = context.project_first_step();
+        match first_error {
+            Some(error) => assert_eq!(first, Err(error), "{label}：首步错误应准确"),
+            None => {
+                let history = first.expect("有效输入结尾应允许首步请求");
+                assert_eq!(history.prefix(), &[], "{label}：首步前缀应为空");
+                let RequestTail::User(tail) = history.tail() else {
+                    panic!("{label}：首步结尾应为用户消息")
+                };
+                assert_eq!(
+                    tail.as_message(),
+                    &expected_input,
+                    "{label}：应保留输入包装"
+                );
+            }
+        }
+        let continuation = context.project_continuation();
+        match continuation_error {
+            Some(error) => assert_eq!(continuation, Err(error), "{label}：续步错误应准确"),
+            None => {
+                let history = continuation.expect("确定工具结果结尾应允许续步请求");
+                assert_eq!(
+                    history.prefix(),
+                    &[ConversationItem::Message(expected_input.clone())],
+                    "{label}：前缀应为包装输入"
+                );
+                let RequestTail::ToolResults(tail) = history.tail() else {
+                    panic!("{label}：续步结尾应为工具结果")
+                };
+                assert_eq!(tail.as_step(), &step, "{label}：应保留完整工具步骤");
+            }
+        }
+    }
+}
