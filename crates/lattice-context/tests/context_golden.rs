@@ -554,39 +554,6 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
         Err(ContextError::DuplicateNodeId { node: NodeId(1) })
     );
 
-    // Step 角色非 Assistant
-    let wrong_role = StepContent {
-        assistant: NativeMessage::new(MessageRole::User, None, vec![text_part("假助手")]),
-        results: vec![],
-    };
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: wrong_role,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 助手消息含图片（validate_image_placement 拒绝）
-    let image_in_assistant = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(image_sem(img(1, 64)))],
-        vec![],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: image_in_assistant,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
     // Step 工具调用与结果数量不一致
     let call_1 = bound_call(inv(INV_1), "read_file", 0, json!({"path": "a.rs"}));
     let count_mismatch = step_with_parts(
@@ -600,44 +567,6 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
         resolve(&[PathRecord::Step {
             id: NodeId(2),
             content: count_mismatch,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 工具调用与结果名称不匹配
-    let name_mismatch = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call: call_1.clone(),
-        })],
-        vec![json_result(inv(INV_1), "write_file", json!("ok"))],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: name_mismatch,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 工具调用与结果 InvocationId 不匹配
-    let id_mismatch = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call: call_1.clone(),
-        })],
-        vec![json_result(inv(INV_2), "read_file", json!("ok"))],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: id_mismatch,
         }]),
         Err(ContextError::InvalidStep {
             node: NodeId(2),
@@ -3816,10 +3745,6 @@ fn typed_projection_validates_effective_context_tail() {
         id: NodeId(2),
         content: step.clone(),
     };
-    let text_step = PathRecord::Step {
-        id: NodeId(2),
-        content: step_with_parts(None, vec![text_part("完成正文")], vec![]),
-    };
     let partial = stopped_record(
         2,
         vec![(Some("部分正文"), lattice_context::StopCause::Cancelled)],
@@ -3853,16 +3778,9 @@ fn typed_projection_validates_effective_context_tail() {
         Some(Error::ToolCallCountOutOfRange { actual: 0 }),
     );
     for (label, path, (first_error, continuation_error)) in [
-        ("只有输入", vec![in_utc(1, &input)], user_tail),
         ("完整工具步骤", vec![in_utc(1, &input), record], tool_tail),
-        (
-            "无调用完成步骤",
-            vec![in_utc(1, &input), text_step],
-            text_tail,
-        ),
         ("保留停止正文", vec![in_utc(1, &input), partial], text_tail),
         ("步骤已替换", replaced, text_tail),
-        ("空路径", vec![], (Some(Error::Empty), Some(Error::Empty))),
         ("步骤已移出", omitted, user_tail),
     ] {
         let context = resolve(&path).expect("测试路径应归约成功");

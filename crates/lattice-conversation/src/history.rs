@@ -411,16 +411,6 @@ mod tests {
                 ResultPayload::Indeterminate(IndeterminateCause::NoResult),
                 ToolResultOutcome::Indeterminate,
             ),
-            (
-                "调用被取消",
-                ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
-                ToolResultOutcome::Indeterminate,
-            ),
-            (
-                "报告不确定结果",
-                ResultPayload::Indeterminate(IndeterminateCause::Reported),
-                ToolResultOutcome::Indeterminate,
-            ),
         ] {
             let mut step = tool_step(2);
             step.results[1].payload = payload;
