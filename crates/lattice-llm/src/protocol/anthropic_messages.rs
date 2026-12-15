@@ -45,7 +45,7 @@ pub(crate) fn build_request_json(
 ) -> Result<RequestBody, LlmError> {
     let cache = features.cache;
     let projected =
-        request_messages_with_replay(origin, &request.messages, super::ReasoningReplay::None)?;
+        request_messages_with_replay(origin, &request.history, super::ReasoningReplay::None)?;
     let max_tokens = output_limit
         .filter(|limit| *limit != 0)
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
@@ -77,11 +77,11 @@ pub(crate) fn build_request_json(
         body["thinking"]["display"] = "summarized".into();
     }
 
-    if let Some(system) = projected.system {
+    if let Some(system) = &request.system_prompt {
         body["system"] = if cache == super::Cache::Automatic && !system.is_empty() {
             serde_json::json!([{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}])
         } else {
-            serde_json::Value::String(system)
+            serde_json::Value::String(system.clone())
         };
     }
 
@@ -107,7 +107,7 @@ pub(crate) fn build_request_json(
     let serde_json::Value::Object(fields) = body else {
         unreachable!("请求顶层固定为 JSON 对象");
     };
-    Ok(RequestBody::new(fields, "messages", projected.messages))
+    Ok(RequestBody::new(fields, "messages", projected))
 }
 
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -360,14 +360,11 @@ impl AnthropicSseParser {
 }
 #[cfg(test)]
 mod tests {
-    use lattice_conversation::{
-        BoundToolCall, MessagePart, MessageRole, MessageSemantic, NativeMessage, ToolCallValidation,
-    };
+    use lattice_conversation::{MessageSemantic, ToolCallValidation};
 
     use super::*;
     use crate::protocol::projection::ProjectionError;
     use crate::test_reply::Parser;
-    use crate::types::{ChatRequest, ModelTarget, ToolDefinition};
     use crate::{LlmEvent, ReplyOutcome, ReplyStop, StreamStop};
 
     #[test]
@@ -679,16 +676,6 @@ mod tests {
             }
         }
     }
-    fn text(role: MessageRole, content: &str) -> lattice_conversation::ConversationItem {
-        lattice_conversation::ConversationItem::Message(NativeMessage::<BoundToolCall>::new(
-            role,
-            None,
-            vec![MessagePart::semantic_only(MessageSemantic::Text {
-                text: content.into(),
-            })],
-        ))
-    }
-
     fn start_message(parser: &mut Parser) {
         assert!(
             parser
@@ -698,43 +685,6 @@ mod tests {
                 )
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn request_envelope_uses_typed_projection() {
-        let request = ChatRequest {
-            messages: vec![
-                text(MessageRole::System, "First prompt."),
-                text(MessageRole::System, "Second prompt."),
-                text(MessageRole::User, "Hello"),
-            ],
-            tools: vec![ToolDefinition::new(
-                "get_weather",
-                "Get weather",
-                serde_json::json!({"type": "object"}),
-            )],
-            target: ModelTarget::test_target("anthropic", "claude-sonnet-4-6"),
-            client_request_id: None,
-        };
-        let raw_body = build_request_json(
-            &request,
-            "claude-sonnet-4-6",
-            None,
-            super::super::MessagesFeatures {
-                cache: super::super::Cache::None,
-            },
-            None,
-            None,
-            &crate::test_reply::replay_origin(Protocol::Messages),
-        )
-        .expect("projection");
-        let body = crate::protocol::encoding::body_to_value(&raw_body);
-        assert_eq!(body["model"], "claude-sonnet-4-6");
-        assert_eq!(body["system"], "First prompt.\n\nSecond prompt.");
-        assert_eq!(body["messages"][0]["content"][0]["text"], "Hello");
-        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["max_tokens"], 32_768);
     }
 
     #[test]

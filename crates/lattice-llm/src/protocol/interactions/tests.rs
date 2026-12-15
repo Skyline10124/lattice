@@ -678,8 +678,23 @@ async fn encoded_signature_limit_applies_before_step_stop() {
 
 #[test]
 fn request_keeps_tool_schema_and_omits_unselected_controls() {
-    let mut request =
-        ChatRequest::new(Vec::new(), crate::ModelTarget::test_target("test", "model"));
+    let mut request = ChatRequest::new(
+        lattice_conversation::RequestHistory::first_step(vec![
+            lattice_conversation::ConversationItem::Message(
+                lattice_conversation::NativeMessage::new(
+                    lattice_conversation::MessageRole::User,
+                    None,
+                    vec![lattice_conversation::MessagePart::semantic_only(
+                        lattice_conversation::MessageSemantic::Text {
+                            text: "测试输入".into(),
+                        },
+                    )],
+                ),
+            ),
+        ])
+        .expect("测试历史应以用户消息结尾"),
+        crate::ModelTarget::test_target("test", "model"),
+    );
     request.tools.push(crate::ToolDefinition::new(
         "tool",
         "desc",

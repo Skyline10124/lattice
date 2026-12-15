@@ -399,6 +399,12 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         )
         .unwrap();
 
+        let feed_cmd = send
+            .run_command(&["--json", "session", "feed", &sid, "请按编辑后的历史继续"])
+            .expect("触发前追加用户输入失败");
+        evidence.record_command("触发前追加用户输入", &feed_cmd);
+        require(feed_cmd.is_clean_exit(0), "触发前 feed 应退出 0").unwrap();
+
         // 使用最新位点 + --model 调用 trigger（验证 configure_once + expected_settings + expected_position 路径）。
         let cur_inspect_cmd = send
             .run_command(&["--json", "session", "inspect", &sid])
@@ -635,6 +641,12 @@ fn context_op_strip_reasoning_clears_anthropic_signature() {
         )
         .unwrap();
 
+        let feed_cmd = send
+            .run_command(&["--json", "session", "feed", &sid, "请继续说明"])
+            .expect("触发前追加用户输入失败");
+        evidence.record_command("触发前追加用户输入", &feed_cmd);
+        require(feed_cmd.is_clean_exit(0), "触发前 feed 应退出 0").unwrap();
+
         let trigger_cmd = send
             .run_command(&["--json", "session", "trigger", &sid])
             .expect("剥离后执行 trigger 失败");
@@ -797,6 +809,18 @@ fn context_op_omit_and_replace_image_recovers_text_only_model_and_32mib_budget()
             format!("清理图片后有效图片数应为 0：{inspect_a_after}"),
         )
         .unwrap();
+
+        let feed_cmd = send
+            .run_command(&[
+                "--json",
+                "session",
+                "feed",
+                &sid_a,
+                "请根据精简后的图片说明继续",
+            ])
+            .expect("触发前追加用户输入失败");
+        evidence.record_command("触发前追加用户输入", &feed_cmd);
+        require(feed_cmd.is_clean_exit(0), "触发前 feed 应退出 0").unwrap();
 
         let trigger_a_cmd = send
             .run_command(&["--json", "session", "trigger", &sid_a])
@@ -1029,6 +1053,18 @@ fn context_op_omit_invocation_and_replace_tool_result() {
             format!("替换后的工具结果字节数应等于规范 JSON 长度：{tool_step}"),
         )
         .unwrap();
+
+        let feed_cmd = send
+            .run_command(&[
+                "--json",
+                "session",
+                "feed",
+                &sid,
+                "请根据编辑后的工具结果继续",
+            ])
+            .expect("触发前追加用户输入失败");
+        evidence.record_command("触发前追加用户输入", &feed_cmd);
+        require(feed_cmd.is_clean_exit(0), "触发前 feed 应退出 0").unwrap();
 
         let trigger_cmd = send
             .run_command(&["--json", "session", "trigger", &sid])

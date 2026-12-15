@@ -56,7 +56,20 @@ async fn fake_stream_preserves_part_order_and_matches_its_live_projection() {
             &ModelStepRequest {
                 effort: None,
                 system_prompt: None,
-                history: vec![],
+                history: lattice_conversation::RequestHistory::first_step(vec![
+                    lattice_conversation::ConversationItem::Message(
+                        lattice_conversation::NativeMessage::new(
+                            lattice_conversation::MessageRole::User,
+                            None,
+                            vec![lattice_conversation::MessagePart::semantic_only(
+                                lattice_conversation::MessageSemantic::Text {
+                                    text: "测试输入".into(),
+                                },
+                            )],
+                        ),
+                    ),
+                ])
+                .expect("测试历史应以用户消息结尾"),
                 model: lattice_conversation::ModelId::parse("test-model").unwrap(),
                 provider: lattice_conversation::ProviderId::parse("test").unwrap(),
                 tools: vec![],
@@ -127,7 +140,20 @@ async fn typed_stream_failure_after_delta_preserves_retryability() {
             &ModelStepRequest {
                 effort: None,
                 system_prompt: None,
-                history: vec![],
+                history: lattice_conversation::RequestHistory::first_step(vec![
+                    lattice_conversation::ConversationItem::Message(
+                        lattice_conversation::NativeMessage::new(
+                            lattice_conversation::MessageRole::User,
+                            None,
+                            vec![lattice_conversation::MessagePart::semantic_only(
+                                lattice_conversation::MessageSemantic::Text {
+                                    text: "测试输入".into(),
+                                },
+                            )],
+                        ),
+                    ),
+                ])
+                .expect("测试历史应以用户消息结尾"),
                 model: lattice_conversation::ModelId::parse("test-model").unwrap(),
                 provider: lattice_conversation::ProviderId::parse("test").unwrap(),
                 tools: vec![],

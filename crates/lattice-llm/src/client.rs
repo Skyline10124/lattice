@@ -817,8 +817,8 @@ fn image_source_error(error: LlmError) -> LlmError {
 }
 
 pub(crate) fn request_has_user_images(request: &ChatRequest) -> bool {
-    request.messages.iter().any(|item| match item {
-        lattice_conversation::ConversationItem::Message(message)
+    request.history.iter().any(|item| match item {
+        lattice_conversation::ConversationItemRef::Message(message)
             if message.role == lattice_conversation::MessageRole::User =>
         {
             message.parts.iter().any(|part| {
@@ -1073,8 +1073,23 @@ mod tests {
     use crate::{LlmEvent, ReplyOutcome, ReplyStop};
 
     fn chat_request() -> ChatRequest {
-        let mut request =
-            ChatRequest::new(Vec::new(), crate::ModelTarget::test_target("test", "model"));
+        let mut request = ChatRequest::new(
+            lattice_conversation::RequestHistory::first_step(vec![
+                lattice_conversation::ConversationItem::Message(
+                    lattice_conversation::NativeMessage::new(
+                        lattice_conversation::MessageRole::User,
+                        None,
+                        vec![lattice_conversation::MessagePart::semantic_only(
+                            lattice_conversation::MessageSemantic::Text {
+                                text: "测试输入".into(),
+                            },
+                        )],
+                    ),
+                ),
+            ])
+            .expect("测试历史应以用户消息结尾"),
+            crate::ModelTarget::test_target("test", "model"),
+        );
         request.client_request_id = Some("test-session".into());
         request
     }
@@ -1504,11 +1519,13 @@ mod tests {
             ))
         };
         let mut request = chat_request();
-        request.messages = vec![
-            message(MessageRole::System, "system"),
-            message(MessageRole::User, "question"),
-        ];
-        let history = request.messages.clone();
+        request.system_prompt = Some("system".into());
+        request.history = lattice_conversation::RequestHistory::first_step(vec![message(
+            MessageRole::User,
+            "question",
+        )])
+        .expect("测试历史应以用户消息结尾");
+        let history = request.history.clone();
         for protocol in [
             Protocol::ChatCompletions,
             Protocol::Messages,
@@ -1555,7 +1572,7 @@ mod tests {
                     expected,
                     "{protocol:?}, enabled={enabled}"
                 );
-                assert_eq!(request.messages, history);
+                assert_eq!(request.history, history);
             }
         }
         let mut signed_wire: serde_json::Value = serde_json::from_str(include_str!(
@@ -1570,16 +1587,14 @@ mod tests {
         signed.provider_origin.as_mut().unwrap().provider_id =
             ProviderId::parse("historical-source").unwrap();
         for with_system in [true, false] {
-            let mut prefix = if with_system {
-                vec![message(MessageRole::System, "system")]
-            } else {
-                vec![]
-            };
-            prefix.push(message(MessageRole::User, "earlier"));
-            prefix.push(ConversationItem::Step(StepContent {
-                assistant: signed.clone(),
-                results: vec![],
-            }));
+            request.system_prompt = with_system.then(|| "system".into());
+            let prefix = vec![
+                message(MessageRole::User, "earlier"),
+                ConversationItem::Step(StepContent {
+                    assistant: signed.clone(),
+                    results: vec![],
+                }),
+            ];
             for (protocol, fixture, features) in [
                 (
                     Protocol::ChatCompletions,
@@ -1601,11 +1616,11 @@ mod tests {
                     wire_to_native(protocol, &serde_json::from_str(fixture).unwrap()).unwrap(),
                 );
                 assert_eq!(results.len(), 2);
-                request.messages = prefix.clone();
-                request
-                    .messages
-                    .push(ConversationItem::Step(StepContent { assistant, results }));
-                let history = request.messages.clone();
+                let mut items = prefix.clone();
+                items.push(ConversationItem::Step(StepContent { assistant, results }));
+                request.history = lattice_conversation::RequestHistory::continuation(items)
+                    .expect("测试历史应以已完成工具步骤结尾");
+                let history = request.history.clone();
                 let origin = ReplayOrigin {
                     protocol,
                     provider_id: ProviderId::parse("other").unwrap(),
@@ -1661,7 +1676,7 @@ mod tests {
                         "tool_result"
                     );
                 }
-                assert_eq!(request.messages, history);
+                assert_eq!(request.history, history);
             }
             let reasoning_only = wire_to_native(Protocol::ChatCompletions, &json!({"choices":[{"message":{"content":null,"reasoning_content":"reasoning-only"}}]})).unwrap().bind_zero_tool().unwrap();
             for (assistant, expected_content) in [
@@ -1674,12 +1689,15 @@ mod tests {
                     json!([{"type":"thinking","thinking":[{"type":"text","text":"reasoning-only"}]}]),
                 ),
             ] {
-                request.messages = prefix.clone();
-                request.messages.push(ConversationItem::Step(StepContent {
+                let mut items = prefix.clone();
+                items.push(ConversationItem::Step(StepContent {
                     assistant,
                     results: vec![],
                 }));
-                let history = request.messages.clone();
+                items.push(message(MessageRole::User, ""));
+                request.history = lattice_conversation::RequestHistory::first_step(items)
+                    .expect("测试历史应以用户消息结尾");
+                let history = request.history.clone();
                 let origin = ReplayOrigin {
                     protocol: Protocol::ChatCompletions,
                     provider_id: ProviderId::parse("test").unwrap(),
@@ -1701,7 +1719,7 @@ mod tests {
                 let body = protocol::encoding::body_to_value(&raw_body);
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(
-                    messages.last().unwrap(),
+                    &messages[messages.len() - 2],
                     &json!({"role":"assistant","content":expected_content})
                 );
                 assert_eq!(
@@ -1712,7 +1730,7 @@ mod tests {
                         vec![]
                     }
                 );
-                assert_eq!(request.messages, history);
+                assert_eq!(request.history, history);
             }
         }
     }

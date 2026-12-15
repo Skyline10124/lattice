@@ -38,7 +38,11 @@ fn origin_for(protocol: Protocol, provider: &str) -> ReplayOrigin {
 }
 
 fn base_request(messages: Vec<ConversationItem>) -> ChatRequest {
-    let mut req = ChatRequest::new(messages, ModelTarget::test_target("test", "test-model"));
+    let mut req = ChatRequest::new(
+        lattice_conversation::RequestHistory::first_step(messages)
+            .expect("测试历史应以用户消息结尾"),
+        ModelTarget::test_target("test", "test-model"),
+    );
     req.client_request_id = Some("3f8b2c1a7d4e4f5a8b9c0d1e2f3a4b5c".into());
     req
 }
@@ -175,12 +179,14 @@ fn tools_and_results_request(protocol: Protocol) -> ChatRequest {
         failed_result(time_inv, "get_time", "timeout", "时区服务连接超时"),
     ];
 
-    let mut req = base_request(vec![
-        text_message(MessageRole::System, "工具失败时向用户如实说明。"),
-        text_message(MessageRole::User, "东京现在的天气和时间是什么？"),
-        ConversationItem::Step(StepContent { assistant, results }),
-        text_message(MessageRole::User, "那就先总结天气结果。"),
-    ]);
+    let mut req = ChatRequest {
+        system_prompt: Some("工具失败时向用户如实说明。".into()),
+        ..base_request(vec![
+            text_message(MessageRole::User, "东京现在的天气和时间是什么？"),
+            ConversationItem::Step(StepContent { assistant, results }),
+            text_message(MessageRole::User, "那就先总结天气结果。"),
+        ])
+    };
     req.tools = sample_tools();
     req
 }
@@ -239,15 +245,14 @@ fn golden_cases() -> Vec<GoldenCase> {
         let prefix = protocol_prefix(protocol);
         let origin = origin_for(protocol, "test");
 
-        // 1. 系统提示合并与单条用户文本。
+        // 1. 独立系统提示与单条用户文本。
         cases.push(GoldenCase {
             name: Box::leak(format!("{prefix}_system_and_user").into_boxed_str()),
             protocol,
-            request: base_request(vec![
-                text_message(MessageRole::System, "你是严谨的代码助手。"),
-                text_message(MessageRole::System, "回答保持简洁。"),
-                text_message(MessageRole::User, "请检查当前目录。"),
-            ]),
+            request: ChatRequest {
+                system_prompt: Some("你是严谨的代码助手。\n\n回答保持简洁。".into()),
+                ..base_request(vec![text_message(MessageRole::User, "请检查当前目录。")])
+            },
             output_limit: None,
             model_reasoning: None,
             features: Features::defaults(protocol),
@@ -340,10 +345,13 @@ fn golden_cases() -> Vec<GoldenCase> {
     cases.push(GoldenCase {
         name: "chat_completions_cache_and_reasoning_effort",
         protocol: Protocol::ChatCompletions,
-        request: base_request(vec![
-            text_message(MessageRole::System, "系统指令"),
-            text_message(MessageRole::User, "开启显式缓存与推理档位"),
-        ]),
+        request: ChatRequest {
+            system_prompt: Some("系统指令".into()),
+            ..base_request(vec![text_message(
+                MessageRole::User,
+                "开启显式缓存与推理档位",
+            )])
+        },
         output_limit: None,
         model_reasoning: Some(true),
         features: Features::ChatCompletions(ChatCompletionsFeatures {
@@ -434,10 +442,13 @@ fn golden_cases() -> Vec<GoldenCase> {
     cases.push(GoldenCase {
         name: "anthropic_messages_cache_and_adaptive_thinking",
         protocol: Protocol::Messages,
-        request: base_request(vec![
-            text_message(MessageRole::System, "系统缓存断点"),
-            text_message(MessageRole::User, "自适应思考与输出配置"),
-        ]),
+        request: ChatRequest {
+            system_prompt: Some("系统缓存断点".into()),
+            ..base_request(vec![text_message(
+                MessageRole::User,
+                "自适应思考与输出配置",
+            )])
+        },
         output_limit: Some(16_384),
         model_reasoning: Some(true),
         features: Features::Messages(MessagesFeatures {
@@ -452,10 +463,10 @@ fn golden_cases() -> Vec<GoldenCase> {
     cases.push(GoldenCase {
         name: "anthropic_messages_budget_thinking_no_cache",
         protocol: Protocol::Messages,
-        request: base_request(vec![
-            text_message(MessageRole::System, "无缓存系统提示"),
-            text_message(MessageRole::User, "按预算开启思考"),
-        ]),
+        request: ChatRequest {
+            system_prompt: Some("无缓存系统提示".into()),
+            ..base_request(vec![text_message(MessageRole::User, "按预算开启思考")])
+        },
         output_limit: None,
         model_reasoning: Some(true),
         features: Features::Messages(MessagesFeatures { cache: Cache::None }),
@@ -483,10 +494,13 @@ fn golden_cases() -> Vec<GoldenCase> {
     cases.push(GoldenCase {
         name: "responses_effort_and_include",
         protocol: Protocol::Responses,
-        request: base_request(vec![
-            text_message(MessageRole::System, "回答准确"),
-            text_message(MessageRole::User, "开启高推理档位与加密回放"),
-        ]),
+        request: ChatRequest {
+            system_prompt: Some("回答准确".into()),
+            ..base_request(vec![text_message(
+                MessageRole::User,
+                "开启高推理档位与加密回放",
+            )])
+        },
         output_limit: None,
         model_reasoning: Some(true),
         features: Features::Responses,
@@ -518,10 +532,10 @@ fn golden_cases() -> Vec<GoldenCase> {
     cases.push(GoldenCase {
         name: "interactions_thinking_level_and_summaries",
         protocol: Protocol::Interactions,
-        request: base_request(vec![
-            text_message(MessageRole::System, "保持简洁"),
-            text_message(MessageRole::User, "测试思考等级与摘要"),
-        ]),
+        request: ChatRequest {
+            system_prompt: Some("保持简洁".into()),
+            ..base_request(vec![text_message(MessageRole::User, "测试思考等级与摘要")])
+        },
         output_limit: None,
         model_reasoning: Some(true),
         features: Features::Interactions,
@@ -537,10 +551,13 @@ fn golden_cases() -> Vec<GoldenCase> {
     cases.push(GoldenCase {
         name: "generate_content_thinking_budget_and_config",
         protocol: Protocol::GenerateContent,
-        request: base_request(vec![
-            text_message(MessageRole::System, "系统指令"),
-            text_message(MessageRole::User, "开启思考预算与返回思考正文"),
-        ]),
+        request: ChatRequest {
+            system_prompt: Some("系统指令".into()),
+            ..base_request(vec![text_message(
+                MessageRole::User,
+                "开启思考预算与返回思考正文",
+            )])
+        },
         output_limit: None,
         model_reasoning: Some(true),
         features: Features::GenerateContent,
@@ -791,7 +808,8 @@ fn user_image_requests_write_exact_handwritten_json_bytes_across_five_protocols(
             "手写期望必须包含固定 base64（{label}）"
         );
         let mut req = ChatRequest::new(
-            vec![user_item.clone()],
+            lattice_conversation::RequestHistory::first_step(vec![user_item.clone()])
+                .expect("测试历史应以用户消息结尾"),
             ModelTarget::test_target("test", "test-model"),
         );
         req.client_request_id = Some("sess-1".into());
@@ -898,12 +916,12 @@ fn sizing_encoder_matches_streaming_blob_encoder_with_complex_histories_and_esca
         ));
 
         let mut req = base_request(vec![
-            text_message(MessageRole::System, &heavy_escape),
             first_user,
             ConversationItem::Step(same_step),
             ConversationItem::Step(failed_step),
             final_user,
         ]);
+        req.system_prompt = Some(heavy_escape.clone());
         req.tools = sample_tools();
 
         let (features, plan, output_limit) = match protocol {
@@ -989,9 +1007,9 @@ fn chat_completions_cache_markers_only_mark_trailing_text_block_on_user_images()
     let origin = origin_for(Protocol::ChatCompletions, "test");
 
     // 1. 末尾块为文本：只标记该末尾文本块，且键序为 cache_control、text、type。
-    let trailing_text_req = base_request(vec![
-        text_message(MessageRole::System, "系统提示"),
-        ConversationItem::Message(NativeMessage::new(
+    let trailing_text_req = ChatRequest {
+        system_prompt: Some("系统提示".into()),
+        ..base_request(vec![ConversationItem::Message(NativeMessage::new(
             MessageRole::User,
             None,
             vec![
@@ -1003,8 +1021,8 @@ fn chat_completions_cache_markers_only_mark_trailing_text_block_on_user_images()
                     text: "末尾说明".into(),
                 }),
             ],
-        )),
-    ]);
+        ))])
+    };
     let body = ProtocolParser::new(Protocol::ChatCompletions)
         .request_body(&trailing_text_req, None, None, features, None, &origin)
         .unwrap();
@@ -1048,10 +1066,14 @@ fn chat_completions_cache_markers_only_mark_trailing_text_block_on_user_images()
             image: png_ref,
         })],
     ] {
-        let req = base_request(vec![
-            text_message(MessageRole::System, "系统提示"),
-            ConversationItem::Message(NativeMessage::new(MessageRole::User, None, user_parts)),
-        ]);
+        let req = ChatRequest {
+            system_prompt: Some("系统提示".into()),
+            ..base_request(vec![ConversationItem::Message(NativeMessage::new(
+                MessageRole::User,
+                None,
+                user_parts,
+            ))])
+        };
         let body = ProtocolParser::new(Protocol::ChatCompletions)
             .request_body(&req, None, None, features, None, &origin)
             .unwrap();
@@ -1151,16 +1173,19 @@ async fn image_source_seam_enforces_no_images_length_check_blocking_thread_and_c
 
     let image_chat_request = || {
         let mut req = ChatRequest::new(
-            vec![ConversationItem::Message(NativeMessage::new(
-                MessageRole::User,
-                None,
-                vec![
-                    MessagePart::semantic_only(MessageSemantic::Text {
-                        text: "看图".into(),
-                    }),
-                    MessagePart::semantic_only(MessageSemantic::Image { image: png_ref }),
-                ],
-            ))],
+            lattice_conversation::RequestHistory::first_step(vec![ConversationItem::Message(
+                NativeMessage::new(
+                    MessageRole::User,
+                    None,
+                    vec![
+                        MessagePart::semantic_only(MessageSemantic::Text {
+                            text: "看图".into(),
+                        }),
+                        MessagePart::semantic_only(MessageSemantic::Image { image: png_ref }),
+                    ],
+                ),
+            )])
+            .expect("测试历史应以用户消息结尾"),
             ModelTarget::test_target("test", "model"),
         );
         req.client_request_id = Some("session-img".into());
@@ -1169,7 +1194,11 @@ async fn image_source_seam_enforces_no_images_length_check_blocking_thread_and_c
 
     let plain_chat_request = || {
         let mut req = ChatRequest::new(
-            vec![text_message(MessageRole::User, "纯文本消息")],
+            lattice_conversation::RequestHistory::first_step(vec![text_message(
+                MessageRole::User,
+                "纯文本消息",
+            )])
+            .expect("测试历史应以用户消息结尾"),
             ModelTarget::test_target("test", "model"),
         );
         req.client_request_id = Some("session-txt".into());

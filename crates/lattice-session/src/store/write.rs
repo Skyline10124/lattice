@@ -505,7 +505,7 @@ impl SessionStore {
         })
     }
 
-    /// 独立触发一轮模型推理（不追加 `Node::Input`，要求当前路径有效模型上下文非空）。
+    /// 独立触发一轮模型推理（不追加 `Node::Input`，要求当前路径有效模型上下文以有效输入结尾）。
     pub fn trigger_turn(
         &self,
         lock: &SessionExecutionLock,
@@ -567,12 +567,9 @@ impl SessionStore {
             check_position(session, req.expected_position)?;
             let parent = session.current;
             let effective = resolve_path_in_tx(tx, &path, s, parent)?;
-            if effective.project().is_empty() {
-                return Err(invalid(
-                    "context",
-                    "当前路径有效模型上下文为空，无法独立触发推理",
-                ));
-            }
+            effective
+                .project_first_step()
+                .map_err(|error| invalid("context", &error.to_string()))?;
             let stored = req.config.stored();
             let config_digest = stored
                 .digest()

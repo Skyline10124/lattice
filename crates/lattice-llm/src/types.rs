@@ -4,7 +4,7 @@
 //! These types define the direct wire contract for LATTICE LLM calls
 //! and are independent of `lattice-core`.
 
-use lattice_conversation::{ConversationItem, Effort, ModelRef, TokenUsage};
+use lattice_conversation::{Effort, ModelRef, RequestHistory, TokenUsage};
 use serde::{Deserialize, Serialize};
 
 /// A tool definition providing a function specification to the model.
@@ -30,12 +30,13 @@ impl ToolDefinition {
     }
 }
 
-/// A chat completion request to be sent to an LLM.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// 发往模型的完整请求。
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChatRequest {
-    /// Durable provider-neutral history. Provider wire is projected exactly once
-    /// by the selected provider builder.
-    pub messages: Vec<ConversationItem>,
+    /// 系统提示独立于对话历史，由协议编码器写入对应字段，不进入历史。
+    pub system_prompt: Option<String>,
+    /// 已核验结尾的 provider 中立历史，由所选协议编码器投影。
+    pub history: RequestHistory,
     pub tools: Vec<ToolDefinition>,
     pub target: ModelTarget,
     /// 作为 `x-client-request-id` 发出，取 SessionId，便于在 provider 侧关联同一会话的请求。
@@ -43,9 +44,10 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
-    pub fn new(messages: impl Into<Vec<ConversationItem>>, target: ModelTarget) -> Self {
+    pub fn new(history: RequestHistory, target: ModelTarget) -> Self {
         ChatRequest {
-            messages: messages.into(),
+            system_prompt: None,
+            history,
             tools: Vec::new(),
             target,
             client_request_id: None,

@@ -521,9 +521,9 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
             .iter()
             .all(|request| request.target.effort == Some(lattice_conversation::Effort::High))
     );
-    assert_eq!(requests[1].messages.len(), 3);
+    assert_eq!(requests[1].history.iter().count(), 2);
     assert!(
-        matches!(&requests[1].messages[2], lattice_conversation::ConversationItem::Step(step) if step.results.len() == 2)
+        matches!(requests[1].history.iter().next_back().unwrap(), lattice_conversation::ConversationItemRef::Step(step) if step.results.len() == 2)
     );
 }
 

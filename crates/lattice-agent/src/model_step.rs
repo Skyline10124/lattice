@@ -19,9 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use futures::StreamExt;
-use lattice_conversation::{
-    AttemptRejection, MessagePart, MessageRole, MessageSemantic, NativeMessage, UnboundToolCall,
-};
+use lattice_conversation::{AttemptRejection, NativeMessage, UnboundToolCall};
 use lattice_llm::{
     CONTROL_POLL_INTERVAL, ChatRequest, LiveDelta, LlmEvent, ModelTarget, ReplyOutcome, ReplyStop,
     StreamControl, StreamStop, ToolDefinition,
@@ -148,10 +146,10 @@ pub enum ModelStepEvent {
 /// freezes the effective configuration; the driver re-decides nothing).
 #[derive(Debug, Clone)]
 pub struct ModelStepRequest {
-    /// Optional system prompt, prepended once.
+    /// 系统提示独立于对话历史，由协议编码器写入对应字段。
     pub system_prompt: Option<String>,
-    /// Assembled provider-neutral history of completed (bound) messages.
-    pub history: Vec<lattice_conversation::ConversationItem>,
+    /// 已核验结尾的 provider 中立请求历史。
+    pub history: lattice_conversation::RequestHistory,
     /// provider 内的模型标识。
     pub model: lattice_conversation::ModelId,
     /// 模型引用指定的 provider 标识。
@@ -170,21 +168,9 @@ pub struct ModelStepRequest {
 impl ModelStepRequest {
     /// 由步骤请求得到发给模型的完整请求；准入预检与实际发送共用这一个构造入口。
     pub fn chat_request(&self) -> ChatRequest {
-        let mut messages = Vec::with_capacity(self.history.len() + 1);
-        if let Some(system) = &self.system_prompt {
-            messages.push(lattice_conversation::ConversationItem::Message(
-                NativeMessage::new(
-                    MessageRole::System,
-                    None,
-                    vec![MessagePart::semantic_only(MessageSemantic::Text {
-                        text: system.clone(),
-                    })],
-                ),
-            ));
-        }
-        messages.extend(self.history.iter().cloned());
         ChatRequest {
-            messages,
+            system_prompt: self.system_prompt.clone(),
+            history: self.history.clone(),
             tools: self.tools.clone(),
             target: ModelTarget {
                 model: lattice_conversation::ModelRef::new(
@@ -437,7 +423,20 @@ mod opening_error_tests {
             let step_request = ModelStepRequest {
                 effort: None,
                 system_prompt: None,
-                history: Vec::new(),
+                history: lattice_conversation::RequestHistory::first_step(vec![
+                    lattice_conversation::ConversationItem::Message(
+                        lattice_conversation::NativeMessage::new(
+                            lattice_conversation::MessageRole::User,
+                            None,
+                            vec![lattice_conversation::MessagePart::semantic_only(
+                                lattice_conversation::MessageSemantic::Text {
+                                    text: "测试输入".into(),
+                                },
+                            )],
+                        ),
+                    ),
+                ])
+                .expect("测试历史应以用户消息结尾"),
                 model: lattice_conversation::ModelId::parse("test-model").unwrap(),
                 provider: lattice_conversation::ProviderId::parse("test").unwrap(),
                 tools: Vec::new(),
@@ -466,12 +465,12 @@ mod opening_error_tests {
 mod chat_request_tests {
     use super::*;
     use lattice_conversation::{
-        ConversationItem, Effort, ModelId, ModelRef, Protocol, ProviderId, ReplayOrigin,
-        StepContent,
+        ConversationItem, Effort, MessagePart, MessageRole, MessageSemantic, ModelId, ModelRef,
+        Protocol, ProviderId, ReplayOrigin, RequestHistory, StepContent,
     };
 
-    fn sample_history(provider: &ProviderId) -> Vec<ConversationItem> {
-        vec![
+    fn sample_history(provider: &ProviderId) -> RequestHistory {
+        RequestHistory::first_step(vec![
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
@@ -499,7 +498,8 @@ mod chat_request_tests {
                     text: "第二条用户消息".into(),
                 })],
             )),
-        ]
+        ])
+        .expect("测试历史应以用户消息结尾")
     }
 
     fn sample_tools() -> Vec<ToolDefinition> {
@@ -518,7 +518,7 @@ mod chat_request_tests {
     }
 
     #[test]
-    fn chat_request_prepends_system_prompt_once_and_preserves_fields() {
+    fn chat_request_preserves_system_prompt_history_and_fields() {
         let provider = ProviderId::parse("openai").expect("解析测试 provider 标识");
         let model = ModelId::parse("gpt-4o").expect("解析测试模型标识");
         let history = sample_history(&provider);
@@ -536,33 +536,12 @@ mod chat_request_tests {
         };
 
         let chat = request.chat_request();
-        let system_count = chat
-            .messages
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Message(message) if message.role == MessageRole::System
-                )
-            })
-            .count();
-        assert_eq!(system_count, 1, "系统提示消息必须只出现一次");
         assert_eq!(
-            chat.messages.first(),
-            Some(&ConversationItem::Message(NativeMessage::new(
-                MessageRole::System,
-                None,
-                vec![MessagePart::semantic_only(MessageSemantic::Text {
-                    text: "你是严谨的编程助手".into(),
-                })],
-            ))),
-            "系统提示必须位于消息列表最前"
+            chat.system_prompt.as_deref(),
+            Some("你是严谨的编程助手"),
+            "系统提示应独立保留"
         );
-        assert_eq!(
-            &chat.messages[1..],
-            history.as_slice(),
-            "系统提示之后必须原样保留历史消息顺序"
-        );
+        assert_eq!(chat.history, history, "请求历史应原样保留");
         assert_eq!(chat.tools, tools, "工具定义必须与输入一致");
         assert_eq!(
             chat.target,
@@ -576,50 +555,6 @@ mod chat_request_tests {
             chat.client_request_id.as_deref(),
             Some("session-with-system"),
             "client_request_id 必须与 session_id 一致"
-        );
-    }
-
-    #[test]
-    fn chat_request_without_system_prompt_preserves_history_and_target() {
-        let provider = ProviderId::parse("anthropic").expect("解析测试 provider 标识");
-        let model = ModelId::parse("claude-sonnet").expect("解析测试模型标识");
-        let history = sample_history(&provider);
-        let tools = sample_tools();
-        let request = ModelStepRequest {
-            system_prompt: None,
-            history: history.clone(),
-            model: model.clone(),
-            provider: provider.clone(),
-            effort: None,
-            tools: tools.clone(),
-            cancel: None,
-            deadline: None,
-            session_id: None,
-        };
-
-        let chat = request.chat_request();
-        assert!(
-            !chat.messages.iter().any(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Message(message) if message.role == MessageRole::System
-                )
-            }),
-            "无系统提示时不应插入 System 消息"
-        );
-        assert_eq!(chat.messages, history, "无系统提示时消息必须与历史完全一致");
-        assert_eq!(chat.tools, tools, "工具定义必须与输入一致");
-        assert_eq!(
-            chat.target,
-            ModelTarget {
-                model: ModelRef::new(provider, model),
-                effort: None,
-            },
-            "无系统提示时模型目标与推理档位必须与输入一致"
-        );
-        assert_eq!(
-            chat.client_request_id, None,
-            "未提供 session_id 时 client_request_id 必须为空"
         );
     }
 }
@@ -690,7 +625,20 @@ mod tests {
         ModelStepRequest {
             effort: None,
             system_prompt: None,
-            history: Vec::new(),
+            history: lattice_conversation::RequestHistory::first_step(vec![
+                lattice_conversation::ConversationItem::Message(
+                    lattice_conversation::NativeMessage::new(
+                        lattice_conversation::MessageRole::User,
+                        None,
+                        vec![lattice_conversation::MessagePart::semantic_only(
+                            lattice_conversation::MessageSemantic::Text {
+                                text: "测试输入".into(),
+                            },
+                        )],
+                    ),
+                ),
+            ])
+            .expect("测试历史应以用户消息结尾"),
             model: lattice_conversation::ModelId::parse("test-model").unwrap(),
             provider: lattice_conversation::ProviderId::parse("test").unwrap(),
             tools: Vec::new(),

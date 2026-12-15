@@ -26,15 +26,15 @@ pub(crate) fn build_request_json(
     origin: &ReplayOrigin,
 ) -> Result<RequestBody, ProjectionError> {
     let projected =
-        request_messages_with_replay(origin, &request.messages, features.reasoning_replay)?;
+        request_messages_with_replay(origin, &request.history, features.reasoning_replay)?;
     let mut messages = Vec::new();
-    if let Some(system) = projected.system {
+    if let Some(system) = &request.system_prompt {
         messages.push(WireItem::Json(
             serde_json::json!({"role": "system", "content": system}),
         ));
     }
     let system_count = messages.len();
-    messages.extend(projected.messages);
+    messages.extend(projected);
     if features.cache_markers {
         if system_count != 0 {
             mark_last_content(&mut messages[0]);
@@ -129,7 +129,7 @@ pub(crate) fn build_request_json(
     Ok(RequestBody::new(fields, "messages", messages))
 }
 
-/// 只标记已有的合法末块；无文本的工具调用或以图片结尾的用户消息不产生缓存块。
+/// 只标记已有的合法末块；空文本消息或以图片结尾的用户消息不产生缓存块。
 fn mark_last_content(item: &mut WireItem) {
     match item {
         WireItem::Json(message) => {

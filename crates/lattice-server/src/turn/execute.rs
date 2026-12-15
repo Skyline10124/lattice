@@ -299,8 +299,8 @@ async fn execute_owned(
         TurnPayload::Submit { timezone, .. } => InputTimeZone::resolve(timezone.clone()),
         TurnPayload::Trigger { .. } => InputTimeZone::utc_fallback(),
     };
-    let needs_nonempty_check = matches!(&request.payload, TurnPayload::Trigger { .. });
-    if precheck.is_some() || needs_nonempty_check {
+    let needs_trigger_precheck = matches!(&request.payload, TurnPayload::Trigger { .. });
+    if precheck.is_some() || needs_trigger_precheck {
         let precheck_config = config.clone();
         let precheck_tz = resolved_timezone.clone();
         let pending_inputs: Vec<lattice_context::ContextInput> = match &request.payload {

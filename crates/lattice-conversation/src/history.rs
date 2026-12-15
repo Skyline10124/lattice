@@ -13,7 +13,7 @@ use crate::{
     StepContent, StepPairingError, ToolResultOutcome, validate_step_pairing,
 };
 
-/// 生产历史只含系统/用户消息及完整配对的 Step，不承接旧 Tool 字符串。
+/// 生产历史只含用户消息及完整配对的 Step，系统提示不进入历史，也不承接旧 Tool 字符串。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -24,6 +24,13 @@ use crate::{
 pub enum ConversationItem {
     Message(NativeMessage<BoundToolCall>),
     Step(crate::StepContent),
+}
+
+/// 请求历史条目的只读借用视图。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConversationItemRef<'a> {
+    Message(&'a NativeMessage<BoundToolCall>),
+    Step(&'a StepContent),
 }
 
 /// 可作为首步请求结尾的用户消息，只含无回放状态的文本与图片。
@@ -135,6 +142,19 @@ impl RequestHistory {
             prefix: items,
             tail,
         })
+    }
+
+    /// 按对话顺序借用遍历前缀与末项，支持 `.rev()`。
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = ConversationItemRef<'_>> + '_ {
+        let prefix = self.prefix.iter().map(|item| match item {
+            ConversationItem::Message(message) => ConversationItemRef::Message(message),
+            ConversationItem::Step(step) => ConversationItemRef::Step(step),
+        });
+        let tail = match &self.tail {
+            RequestTail::User(user) => ConversationItemRef::Message(user.as_message()),
+            RequestTail::ToolResults(step) => ConversationItemRef::Step(step.as_step()),
+        };
+        prefix.chain(std::iter::once(tail))
     }
 
     pub fn prefix(&self) -> &[ConversationItem] {
@@ -434,6 +454,51 @@ mod tests {
                     "{label}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn request_history_iter_preserves_order_and_supports_reverse() {
+        let user = user_message("较早的输入");
+        let step = text_step("较早的回复");
+        let next_user = user_message("新的输入");
+        let next_step = tool_step(1);
+        let prefix = vec![
+            ConversationItem::Message(user.clone()),
+            ConversationItem::Step(step.clone()),
+        ];
+        let mut first = prefix.clone();
+        first.push(ConversationItem::Message(next_user.clone()));
+        let mut continuation = prefix;
+        continuation.push(ConversationItem::Step(next_step.clone()));
+        for (history, tail) in [
+            (
+                RequestHistory::first_step(first).expect("首步历史应合法"),
+                ConversationItemRef::Message(&next_user),
+            ),
+            (
+                RequestHistory::continuation(continuation).expect("续步历史应合法"),
+                ConversationItemRef::Step(&next_step),
+            ),
+        ] {
+            assert_eq!(
+                history.iter().collect::<Vec<_>>(),
+                vec![
+                    ConversationItemRef::Message(&user),
+                    ConversationItemRef::Step(&step),
+                    tail,
+                ],
+                "正向遍历应先给出前缀，再给出末项"
+            );
+            assert_eq!(
+                history.iter().rev().collect::<Vec<_>>(),
+                vec![
+                    tail,
+                    ConversationItemRef::Step(&step),
+                    ConversationItemRef::Message(&user),
+                ],
+                "反向遍历应先给出末项，再逆序给出前缀"
+            );
         }
     }
 
