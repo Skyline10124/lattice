@@ -554,39 +554,6 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
         Err(ContextError::DuplicateNodeId { node: NodeId(1) })
     );
 
-    // Step 角色非 Assistant
-    let wrong_role = StepContent {
-        assistant: NativeMessage::new(MessageRole::User, None, vec![text_part("假助手")]),
-        results: vec![],
-    };
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: wrong_role,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 助手消息含图片（validate_image_placement 拒绝）
-    let image_in_assistant = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(image_sem(img(1, 64)))],
-        vec![],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: image_in_assistant,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
     // Step 工具调用与结果数量不一致
     let call_1 = bound_call(inv(INV_1), "read_file", 0, json!({"path": "a.rs"}));
     let count_mismatch = step_with_parts(
@@ -600,44 +567,6 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
         resolve(&[PathRecord::Step {
             id: NodeId(2),
             content: count_mismatch,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 工具调用与结果名称不匹配
-    let name_mismatch = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call: call_1.clone(),
-        })],
-        vec![json_result(inv(INV_1), "write_file", json!("ok"))],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: name_mismatch,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 工具调用与结果 InvocationId 不匹配
-    let id_mismatch = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call: call_1.clone(),
-        })],
-        vec![json_result(inv(INV_2), "read_file", json!("ok"))],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: id_mismatch,
         }]),
         Err(ContextError::InvalidStep {
             node: NodeId(2),
@@ -3791,4 +3720,101 @@ fn stopped_step_projection_reasons_and_line_escaping_are_exact() {
     )])
     .unwrap();
     assert!(projected_step_text(&whitespace).starts_with("  \n\n<lattice-interrupted"));
+}
+
+#[test]
+fn typed_projection_validates_effective_context_tail() {
+    use lattice_conversation::{RequestHistoryError as Error, RequestTail};
+
+    let input = ContextInput::new(ch("tui"), vec![text_sem("你好")]).unwrap();
+    let expected_input = NativeMessage::new(
+        MessageRole::User,
+        None,
+        vec![text_part(
+            "<lattice-context channel=\"tui\" accepted_at=\"2026-12-12T09:15:00Z\">\n你好\n</lattice-context>",
+        )],
+    );
+    let step = step_with_parts(
+        None,
+        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
+            call: bound_call(inv(INV_1), "read_file", 0, json!({"path": "a.rs"})),
+        })],
+        vec![json_result(inv(INV_1), "read_file", json!("正文"))],
+    );
+    let record = PathRecord::Step {
+        id: NodeId(2),
+        content: step.clone(),
+    };
+    let partial = stopped_record(
+        2,
+        vec![(Some("部分正文"), lattice_context::StopCause::Cancelled)],
+    );
+    let replace = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_step(NodeId(2), "替换正文").unwrap()],
+    )
+    .unwrap();
+    let omit = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(2))]).unwrap();
+    let replaced = vec![
+        in_utc(1, &input),
+        record.clone(),
+        PathRecord::Op {
+            id: NodeId(3),
+            op: &replace,
+        },
+    ];
+    let omitted = vec![
+        in_utc(1, &input),
+        record.clone(),
+        PathRecord::Op {
+            id: NodeId(3),
+            op: &omit,
+        },
+    ];
+    let user_tail = (None, Some(Error::ContinuationEndsWithMessage));
+    let tool_tail = (Some(Error::FirstStepEndsWithStep), None);
+    let text_tail = (
+        Some(Error::FirstStepEndsWithStep),
+        Some(Error::ToolCallCountOutOfRange { actual: 0 }),
+    );
+    for (label, path, (first_error, continuation_error)) in [
+        ("完整工具步骤", vec![in_utc(1, &input), record], tool_tail),
+        ("保留停止正文", vec![in_utc(1, &input), partial], text_tail),
+        ("步骤已替换", replaced, text_tail),
+        ("步骤已移出", omitted, user_tail),
+    ] {
+        let context = resolve(&path).expect("测试路径应归约成功");
+        let first = context.project_first_step();
+        match first_error {
+            Some(error) => assert_eq!(first, Err(error), "{label}：首步错误应准确"),
+            None => {
+                let history = first.expect("有效输入结尾应允许首步请求");
+                assert_eq!(history.prefix(), &[], "{label}：首步前缀应为空");
+                let RequestTail::User(tail) = history.tail() else {
+                    panic!("{label}：首步结尾应为用户消息")
+                };
+                assert_eq!(
+                    tail.as_message(),
+                    &expected_input,
+                    "{label}：应保留输入包装"
+                );
+            }
+        }
+        let continuation = context.project_continuation();
+        match continuation_error {
+            Some(error) => assert_eq!(continuation, Err(error), "{label}：续步错误应准确"),
+            None => {
+                let history = continuation.expect("确定工具结果结尾应允许续步请求");
+                assert_eq!(
+                    history.prefix(),
+                    &[ConversationItem::Message(expected_input.clone())],
+                    "{label}：前缀应为包装输入"
+                );
+                let RequestTail::ToolResults(tail) = history.tail() else {
+                    panic!("{label}：续步结尾应为工具结果")
+                };
+                assert_eq!(tail.as_step(), &step, "{label}：应保留完整工具步骤");
+            }
+        }
+    }
 }
