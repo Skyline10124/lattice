@@ -117,11 +117,11 @@ impl StubLlm {
     /// Return a fake streaming response as a boxed stream of [`LlmEvent`] values.
     pub fn stream(&self, request: ChatRequest) -> Result<LlmStream, LlmError> {
         let last_user_msg = request
-            .messages
+            .history
             .iter()
             .rev()
             .find_map(|item| match item {
-                lattice_conversation::ConversationItem::Message(message)
+                lattice_conversation::ConversationItemRef::Message(message)
                     if message.role == MessageRole::User =>
                 {
                     Some(message.plain_text().unwrap_or_default())

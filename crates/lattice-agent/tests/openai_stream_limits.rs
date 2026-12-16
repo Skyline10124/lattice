@@ -85,15 +85,8 @@ async fn run(frames: Vec<String>) -> (ModelStepAttempt, usize) {
     let attempt = driver
         .run(
             &ModelStepRequest {
-                effort: None,
-                system_prompt: None,
-                history: vec![],
-                model: lattice_conversation::ModelId::parse("test-model").unwrap(),
                 provider: lattice_conversation::ProviderId::parse("openai").unwrap(),
-                tools: vec![],
-                cancel: None,
-                deadline: None,
-                session_id: None,
+                ..ModelStepRequest::test_request()
             },
             None,
         )

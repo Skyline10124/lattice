@@ -679,7 +679,7 @@ async fn encoded_signature_limit_applies_before_step_stop() {
 #[test]
 fn request_keeps_tool_schema_and_omits_unselected_controls() {
     let mut request =
-        ChatRequest::new(Vec::new(), crate::ModelTarget::test_target("test", "model"));
+        crate::test_request::chat_request(crate::ModelTarget::test_target("test", "model"));
     request.tools.push(crate::ToolDefinition::new(
         "tool",
         "desc",

@@ -98,7 +98,7 @@ fn siwc_function_call_stream_uses_finished_items_when_completed_output_is_empty(
 #[test]
 fn request_controls_preserve_session_tools_metadata_and_effort() {
     let mut request =
-        ChatRequest::new(Vec::new(), crate::ModelTarget::test_target("test", "model"));
+        crate::test_request::chat_request(crate::ModelTarget::test_target("test", "model"));
     request.client_request_id = Some("session-id".into());
     request.tools.push(crate::ToolDefinition::new(
         "observe__workspace",

@@ -21,6 +21,7 @@ use tracing::instrument::WithSubscriber;
 
 use super::{GatewayTurn, RequestGateway, TurnClient};
 use crate::models::test_support::{list_query, target_query};
+use crate::test_request::{first_step, user_message};
 use crate::test_tls::TLS;
 use crate::{ChatRequest, LlmEvent, ModelTarget, ReplyOutcome, StreamControl};
 
@@ -505,7 +506,8 @@ fn configure(dir: &std::path::Path, url: &str, protocol: &str, auth: &str) {
 }
 
 fn request(provider: &str) -> ChatRequest {
-    let mut request = ChatRequest::new(Vec::new(), ModelTarget::test_target(provider, "model-id"));
+    let mut request =
+        crate::test_request::chat_request(ModelTarget::test_target(provider, "model-id"));
     request.client_request_id = Some("session-id".into());
     request
 }
@@ -918,9 +920,8 @@ async fn protocol_and_auth_independently_select_wire_requests() {
             }
             let mut request = request("test");
             request.target.model = crate::ModelRef::parse("test/family/model id").unwrap();
-            request
-                .messages
-                .push(lattice_conversation::ConversationItem::Message(
+            request.history = lattice_conversation::RequestHistory::first_step(vec![
+                lattice_conversation::ConversationItem::Message(
                     lattice_conversation::NativeMessage::new(
                         lattice_conversation::MessageRole::User,
                         None,
@@ -930,7 +931,9 @@ async fn protocol_and_auth_independently_select_wire_requests() {
                             },
                         )],
                     ),
-                ));
+                ),
+            ])
+            .expect("测试历史应以用户消息结尾");
             request.tools.push(crate::ToolDefinition::new(
                 "tool_name",
                 "description",
@@ -1505,10 +1508,14 @@ async fn chat_replay_defaults_to_no_reasoning() {
     .unwrap()
     .bind_zero_tool()
     .unwrap();
-    request.messages.push(ConversationItem::Step(StepContent {
-        assistant,
-        results: vec![],
-    }));
+    request.history = lattice_conversation::RequestHistory::first_step(vec![
+        ConversationItem::Step(StepContent {
+            assistant,
+            results: vec![],
+        }),
+        user_message("继续"),
+    ])
+    .expect("测试历史应以用户消息结尾");
     complete(
         gateway
             .open_turn()
@@ -1523,26 +1530,30 @@ async fn chat_replay_defaults_to_no_reasoning() {
     );
 
     let base = std::fs::read_to_string(directory.path().join("providers.toml")).unwrap();
-    for (provider, model, expected) in [
+    for (provider, model, marked, expected) in [
         (
             "reasoning-content",
             None,
-            serde_json::json!({"role":"assistant", "content":[{"type":"text","text":"answer","cache_control":{"type":"ephemeral"}}], "reasoning_content":"private reasoning"}),
+            true,
+            serde_json::json!({"role":"assistant", "content":"answer", "reasoning_content":"private reasoning"}),
         ),
         (
             "content-chunks",
             None,
-            serde_json::json!({"role":"assistant", "content":[{"type":"thinking", "thinking":[{"type":"text", "text":"private reasoning"}]}, {"type":"text", "text":"answer","cache_control":{"type":"ephemeral"}}]}),
+            true,
+            serde_json::json!({"role":"assistant", "content":[{"type":"thinking", "thinking":[{"type":"text", "text":"private reasoning"}]}, {"type":"text", "text":"answer"}]}),
         ),
         (
             "reasoning-content",
             Some("none"),
+            false,
             serde_json::json!({"role":"assistant", "content":"answer"}),
         ),
         (
             "none",
             Some("reasoning-content"),
-            serde_json::json!({"role":"assistant", "content":[{"type":"text","text":"answer","cache_control":{"type":"ephemeral"}}], "reasoning_content":"private reasoning"}),
+            true,
+            serde_json::json!({"role":"assistant", "content":"answer", "reasoning_content":"private reasoning"}),
         ),
     ] {
         let overlay = model.map_or(String::new(), |value| {
@@ -1554,11 +1565,11 @@ async fn chat_replay_defaults_to_no_reasoning() {
         )
         .unwrap();
         let mut request = self::request("test");
-        request.messages.push(ConversationItem::Step(StepContent {
+        request.history = lattice_conversation::RequestHistory::first_step(vec![ConversationItem::Step(StepContent {
             assistant: crate::test_reply::wire_to_native(Protocol::ChatCompletions,
                 &serde_json::json!({"choices":[{"message":{"content":"answer", "reasoning_content":"private reasoning"}}]})).unwrap().bind_zero_tool().unwrap(),
             results: vec![],
-        }));
+        }), user_message("继续")]).expect("测试历史应以用户消息结尾");
         let resolved = gateway.open_turn().resolve(&request.target).await.unwrap();
         std::fs::write(directory.path().join("providers.toml"), &base).unwrap();
         complete(
@@ -1568,7 +1579,17 @@ async fn chat_replay_defaults_to_no_reasoning() {
                 .unwrap(),
         )
         .await;
-        assert_eq!(server.next().await.body["messages"][0], expected);
+        let body = server.next().await.body;
+        assert_eq!(body["messages"][0], expected);
+        assert_eq!(
+            body["messages"][1],
+            if marked {
+                serde_json::json!({"role":"user", "content":[{"type":"text", "text":"继续", "cache_control":{"type":"ephemeral"}}]})
+            } else {
+                serde_json::json!({"role":"user", "content":"继续"})
+            },
+            "末尾用户消息的缓存标记须与特性开关一致"
+        );
     }
 }
 
@@ -1663,10 +1684,13 @@ async fn replay_source_matrix_reaches_each_protocol_request_body() {
                 };
                 server.respond(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len()), false);
                 let mut request = self::request(provider);
-                request.messages.push(ConversationItem::Step(StepContent {
-                    assistant: assistant.clone(),
-                    results: results.clone(),
-                }));
+                request.history = lattice_conversation::RequestHistory::continuation(vec![
+                    ConversationItem::Step(StepContent {
+                        assistant: assistant.clone(),
+                        results: results.clone(),
+                    }),
+                ])
+                .expect("测试历史应以已完成工具步骤结尾");
                 let stream = gateway
                     .open_turn()
                     .stream_chat(request, StreamControl::default())
@@ -1719,9 +1743,6 @@ async fn replay_source_matrix_reaches_each_protocol_request_body() {
 
 #[tokio::test]
 async fn messages_use_merged_output_limits_at_resolution_and_reload_on_the_next_request() {
-    use lattice_conversation::{
-        ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    };
     let mut server = Server::start(true).await;
     let directory = private_dir();
     configure(directory.path(), &server.url, "anthropic-messages", "none");
@@ -1737,15 +1758,7 @@ async fn messages_use_merged_output_limits_at_resolution_and_reload_on_the_next_
     let gateway = RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()]).unwrap();
     let turn = gateway.open_turn();
     let mut request = request("test");
-    request
-        .messages
-        .push(ConversationItem::Message(NativeMessage::new(
-            MessageRole::System,
-            None,
-            vec![MessagePart::semantic_only(MessageSemantic::Text {
-                text: "system".into(),
-            })],
-        )));
+    request.system_prompt = Some("system".into());
     let old = turn.resolve(&request.target).await.unwrap();
     write_cache(65536);
     complete(
@@ -1845,9 +1858,7 @@ async fn messages_max_tokens_uses_only_output_metadata() {
         let gateway =
             RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()]).unwrap();
         let mut request = request("test");
-        request
-            .messages
-            .push(user_message("a prompt 超过一个 token 的窗口"));
+        request.history = first_step("a prompt 超过一个 token 的窗口");
         complete(
             gateway
                 .open_turn()
@@ -1858,19 +1869,6 @@ async fn messages_max_tokens_uses_only_output_metadata() {
         .await;
         assert_eq!(server.next().await.body["max_tokens"], expected, "{limit}");
     }
-}
-
-fn user_message(text: &str) -> lattice_conversation::ConversationItem {
-    use lattice_conversation::{
-        BoundToolCall, ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    };
-    ConversationItem::Message(NativeMessage::<BoundToolCall>::new(
-        MessageRole::User,
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::Text {
-            text: text.to_owned(),
-        })],
-    ))
 }
 
 #[tokio::test]
@@ -2533,9 +2531,7 @@ async fn interactions_invalid_handwritten_efforts_only_reject_the_affected_model
 
 #[tokio::test]
 async fn builtin_candidates_and_efforts_match_the_requests_they_resolve() {
-    use lattice_conversation::{
-        ConversationItem, Effort, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    };
+    use lattice_conversation::Effort;
     use serde_json::json;
 
     let mut server = Server::start(true).await;
@@ -2620,16 +2616,8 @@ async fn builtin_candidates_and_efforts_match_the_requests_they_resolve() {
                 let mut request = request(id);
                 request.target = target.clone();
                 request.target.effort = effort;
-                request.messages = vec![
-                    ConversationItem::Message(NativeMessage::new(
-                        MessageRole::System,
-                        None,
-                        vec![MessagePart::semantic_only(MessageSemantic::Text {
-                            text: "builtin system".into(),
-                        })],
-                    )),
-                    user_message("builtin input"),
-                ];
+                request.system_prompt = Some("builtin system".into());
+                request.history = first_step("builtin input");
                 request.tools.push(crate::ToolDefinition::new(
                     "observe__workspace",
                     "read",
@@ -2831,9 +2819,11 @@ async fn builtin_protocol_switch_preserves_old_tool_ids() {
             .collect();
         let (assistant, results) = crate::test_reply::bind_replay_step(source);
         let mut request = request(id);
-        request
-            .messages
-            .push(ConversationItem::Step(StepContent { assistant, results }));
+        request.history =
+            lattice_conversation::RequestHistory::continuation(vec![ConversationItem::Step(
+                StepContent { assistant, results },
+            )])
+            .expect("测试历史应以已完成工具步骤结尾");
         let gateway =
             RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()]).unwrap();
         complete(
@@ -3415,19 +3405,6 @@ fn sample_png_16() -> (lattice_conversation::ImageRef, Vec<u8>) {
     )
 }
 
-fn user_text_item(text: &str) -> lattice_conversation::ConversationItem {
-    use lattice_conversation::{
-        ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    };
-    ConversationItem::Message(NativeMessage::new(
-        MessageRole::User,
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::Text {
-            text: text.into(),
-        })],
-    ))
-}
-
 fn user_image_item(
     image: lattice_conversation::ImageRef,
 ) -> lattice_conversation::ConversationItem {
@@ -3559,7 +3536,11 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
     let (png_ref, _) = sample_png_16();
 
     let make_req = |model: &str, messages: Vec<ConversationItem>| {
-        let mut req = ChatRequest::new(messages, ModelTarget::test_target("test", model));
+        let mut req = ChatRequest::new(
+            lattice_conversation::RequestHistory::first_step(messages)
+                .expect("测试历史应以用户消息结尾"),
+            ModelTarget::test_target("test", model),
+        );
         req.client_request_id = Some("session-check".into());
         req
     };
@@ -3595,7 +3576,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
 
         // Some([Text]) + 纯文本请求放行。
         let plain_len = resolved
-            .check_request(&make_req(model, vec![user_text_item("纯文本问题")]))
+            .check_request(&make_req(model, vec![user_message("纯文本问题")]))
             .expect("纯文本请求在纯文本模型上应放行");
         assert!(plain_len > 0, "纯文本请求编码长度应大于 0");
 
@@ -3616,7 +3597,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
                 vec![
                     user_image_item(png_ref),
                     assistant_step,
-                    user_text_item("当前轮只发纯文本"),
+                    user_message("当前轮只发纯文本"),
                 ],
             ))
             .expect_err("历史路径包含用户图片时纯文本模型必须拒绝");
@@ -3648,7 +3629,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
         .resolve(&ModelTarget::test_target("test", "catalog-vision"))
         .await
         .unwrap();
-    let mut missing_session = make_req("catalog-vision", vec![user_text_item("hi")]);
+    let mut missing_session = make_req("catalog-vision", vec![user_message("hi")]);
     missing_session.client_request_id = None;
     assert!(
         matches!(
@@ -3657,7 +3638,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
         ),
         "缺少 SessionId 时 check_request 应按配置错误拒绝"
     );
-    let wrong_target = make_req("handwritten-vision", vec![user_text_item("hi")]);
+    let wrong_target = make_req("handwritten-vision", vec![user_message("hi")]);
     assert!(
         matches!(
             resolved.check_request(&wrong_target),
@@ -3667,16 +3648,19 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
     );
     let illegal_assistant_image = make_req(
         "catalog-vision",
-        vec![ConversationItem::Step(StepContent {
-            assistant: NativeMessage::new(
-                MessageRole::Assistant,
-                None,
-                vec![MessagePart::semantic_only(MessageSemantic::Image {
-                    image: png_ref,
-                })],
-            ),
-            results: Vec::new(),
-        })],
+        vec![
+            ConversationItem::Step(StepContent {
+                assistant: NativeMessage::new(
+                    MessageRole::Assistant,
+                    None,
+                    vec![MessagePart::semantic_only(MessageSemantic::Image {
+                        image: png_ref,
+                    })],
+                ),
+                results: Vec::new(),
+            }),
+            user_message("继续"),
+        ],
     );
     assert!(
         matches!(
@@ -3705,7 +3689,11 @@ async fn check_request_enforces_exact_32_mib_local_request_budget() {
 
     // 三轮合法含图历史逐轮累积到预算附近；计长不读取图片字节。
     let build_with_padding = |pad_len: usize| {
-        let mut req = ChatRequest::new(budget_history(0xab, pad_len), target.clone());
+        let mut req = ChatRequest::new(
+            lattice_conversation::RequestHistory::first_step(budget_history(0xab, pad_len))
+                .expect("测试历史应以用户消息结尾"),
+            target.clone(),
+        );
         req.client_request_id = Some("session-budget".into());
         req
     };
@@ -3814,7 +3802,8 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
         .await
         .unwrap();
     let mut bad_modality_req = ChatRequest::new(
-        vec![user_image_item(png_ref)],
+        lattice_conversation::RequestHistory::first_step(vec![user_image_item(png_ref)])
+            .expect("测试历史应以用户消息结尾"),
         ModelTarget::test_target("test", "text-only"),
     );
     bad_modality_req.client_request_id = Some("session-1".into());
@@ -3852,7 +3841,8 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
         .unwrap();
     let make_budget_req = |pad: usize| {
         let mut req = ChatRequest::new(
-            budget_history(0xcd, pad),
+            lattice_conversation::RequestHistory::first_step(budget_history(0xcd, pad))
+                .expect("测试历史应以用户消息结尾"),
             ModelTarget::test_target("test", "vision"),
         );
         req.client_request_id = Some("session-2".into());
@@ -3892,7 +3882,7 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
     for (provider, messages, expected_reads) in [
         (
             "test",
-            vec![user_text_item("核对纯文本长度与实发字节一致")],
+            vec![user_message("核对纯文本长度与实发字节一致")],
             0usize,
         ),
         ("test", vec![user_image_item(png_ref)], 1usize),
@@ -3900,7 +3890,11 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
     ] {
         let target = ModelTarget::test_target(provider, "vision");
         let resolved = turn.resolve(&target).await.unwrap();
-        let mut req = ChatRequest::new(messages, target);
+        let mut req = ChatRequest::new(
+            lattice_conversation::RequestHistory::first_step(messages)
+                .expect("测试历史应以用户消息结尾"),
+            target,
+        );
         req.client_request_id = Some("session-wire-len".into());
         let checked_len = resolved
             .check_request(&req)

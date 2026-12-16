@@ -53,17 +53,7 @@ async fn fake_stream_preserves_part_order_and_matches_its_live_projection() {
     let mut live = Vec::new();
     let attempt = ModelStepDriver::new(Arc::new(client), Arc::new(lattice_llm::NoImages))
         .run(
-            &ModelStepRequest {
-                effort: None,
-                system_prompt: None,
-                history: vec![],
-                model: lattice_conversation::ModelId::parse("test-model").unwrap(),
-                provider: lattice_conversation::ProviderId::parse("test").unwrap(),
-                tools: vec![],
-                cancel: None,
-                deadline: None,
-                session_id: None,
-            },
+            &ModelStepRequest::test_request(),
             Some(&mut |event| match event {
                 ModelStepEvent::TokenDelta { content } => live.push(format!("T:{content}")),
                 ModelStepEvent::ReasoningDelta { content } => live.push(format!("R:{content}")),
@@ -123,20 +113,7 @@ async fn typed_stream_failure_after_delta_preserves_retryability() {
             std::sync::Arc::new(client),
             std::sync::Arc::new(lattice_llm::NoImages),
         )
-        .run(
-            &ModelStepRequest {
-                effort: None,
-                system_prompt: None,
-                history: vec![],
-                model: lattice_conversation::ModelId::parse("test-model").unwrap(),
-                provider: lattice_conversation::ProviderId::parse("test").unwrap(),
-                tools: vec![],
-                cancel: None,
-                deadline: None,
-                session_id: None,
-            },
-            None,
-        )
+        .run(&ModelStepRequest::test_request(), None)
         .await
         .unwrap();
         assert!(matches!(

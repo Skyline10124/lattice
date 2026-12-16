@@ -229,10 +229,12 @@ async fn run_turn_request_with_images_preserves_order_and_reads_blobs_via_sessio
         ) -> std::result::Result<lattice_llm::LlmStream, Box<dyn std::error::Error + Send + Sync>>
         {
             let user_parts = request
-                .messages
+                .history
                 .iter()
                 .find_map(|item| match item {
-                    ConversationItem::Message(msg) if msg.role == MessageRole::User => {
+                    lattice_conversation::ConversationItemRef::Message(msg)
+                        if msg.role == MessageRole::User =>
+                    {
                         Some(msg.parts.clone())
                     }
                     _ => None,

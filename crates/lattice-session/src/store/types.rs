@@ -391,7 +391,7 @@ impl ApplyContextOp {
     }
 }
 
-/// 独立触发一轮模型推理（不追加 `Node::Input`，要求当前路径有效模型上下文非空）。
+/// 独立触发一轮模型推理（不追加 `Node::Input`，要求当前路径有效模型上下文以有效输入结尾）。
 #[derive(Clone)]
 pub struct TriggerTurn {
     pub session_id: SessionId,

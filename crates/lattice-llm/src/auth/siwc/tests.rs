@@ -380,7 +380,7 @@ async fn inference_waits_for_refresh_publication_and_uses_its_header_and_redacti
     let credentials = Arc::new(f.store.load().unwrap());
     let send = tokio::spawn(async move {
         let target = crate::ModelTarget::test_target("chatgpt", "model");
-        let mut request = crate::ChatRequest::new(vec![], target.clone());
+        let mut request = crate::test_request::chat_request(target.clone());
         request.client_request_id = Some("session".into());
         let origin = lattice_conversation::ReplayOrigin {
             protocol: crate::protocol::Protocol::Responses,

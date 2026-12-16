@@ -22,14 +22,14 @@ pub(crate) fn build_request_json(
     origin: &ReplayOrigin,
 ) -> Result<RequestBody, ProjectionError> {
     let projected =
-        request_messages_with_replay(origin, &request.messages, super::ReasoningReplay::None)?;
+        request_messages_with_replay(origin, &request.history, super::ReasoningReplay::None)?;
     let mut body = json!({
         "model": request.target.model.model(),
         "stream": true,
         "store": false,
     });
-    if let Some(system) = projected.system {
-        body["instructions"] = system.into();
+    if let Some(system) = &request.system_prompt {
+        body["instructions"] = system.clone().into();
     }
     if let Some(session) = &request.client_request_id {
         body["prompt_cache_key"] = session.clone().into();
@@ -63,7 +63,7 @@ pub(crate) fn build_request_json(
     let Value::Object(fields) = body else {
         unreachable!("请求顶层固定为 JSON 对象");
     };
-    Ok(RequestBody::new(fields, "input", projected.messages))
+    Ok(RequestBody::new(fields, "input", projected))
 }
 
 // 仅解码参与协议转换的字段；回显的 instructions、tools 等由 serde 跳过。
