@@ -21,8 +21,8 @@ mod validate;
 mod write;
 pub use binding::{BindingIdentity, InvocationBinding};
 pub use close::{
-    bound_provider_diagnostic, first_stopping_cause, prepare_terminal, resolve_attempt,
-    resolve_slot, resolve_step, retry_notices, step_stop_cause, stops_batch,
+    bound_provider_diagnostic, prepare_terminal, resolve_attempt, resolve_slot, resolve_step,
+    retry_notices,
 };
 use codec::Records;
 pub use input::{TurnInput, TurnInputPart, validate_turn_input_batch};

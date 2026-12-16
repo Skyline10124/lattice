@@ -73,7 +73,7 @@ pub use model_selection::{
     MAX_MODEL_ID_BYTES, MAX_PROVIDER_ID_BYTES, ModelId, ModelIdError, ModelRef, ModelRefError,
     ProviderId, ProviderIdError,
 };
-pub use outcome::ToolResultOutcome;
+pub use outcome::{ToolOutcome, ToolResultOutcome};
 pub use result::{
     IndeterminateCause, MAX_TOOL_CONTENT_BYTES, ResultPayload, StepContent, StepPairingError,
     StoredToolResult, SuccessContent, tool_content_digest, validate_step_pairing,

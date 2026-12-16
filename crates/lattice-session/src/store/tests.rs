@@ -6,7 +6,7 @@ use super::*;
 use lattice_conversation::{
     CostEstimate, InvocationId, MessagePart, MessageRole, MessageSemantic, ModelAttemptKey,
     ModelId, NativeMessage, OpaqueProviderState, Protocol, ProviderId, SessionId, TokenUsage,
-    ToolResultOutcome, TurnId, UnboundToolCall, UsageCompleteness,
+    ToolOutcome, ToolResultOutcome, TurnId, UnboundToolCall, UsageCompleteness,
 };
 use lattice_store::StateLayout;
 use redb::ReadableTable;
@@ -26,6 +26,7 @@ mod record_validation;
 mod reply_validation;
 mod session_settings;
 mod step_progress;
+mod subcall_measurement;
 mod transactions;
 mod turn_acceptance;
 mod upgrade;
@@ -259,18 +260,18 @@ fn dispatch() -> lattice_conversation::SubcallDispatch {
     )
 }
 
-fn ok_reply() -> ToolReply {
-    ToolReply::Succeeded(json!({"secret-result": 42}))
+fn ok_reply() -> ToolOutcome {
+    ToolOutcome::Succeeded(json!({"secret-result": 42}))
 }
 
-fn failed_reply(code: &str) -> ToolReply {
-    ToolReply::Failed(ToolError {
+fn failed_reply(code: &str) -> ToolOutcome {
+    ToolOutcome::Failed(ToolError {
         code: code.into(),
         message: "private-error".into(),
     })
 }
 
-fn terminal(binding: &InvocationBinding, reply: ToolReply) -> InvocationTerminal {
+fn terminal(binding: &InvocationBinding, reply: ToolOutcome) -> InvocationTerminal {
     prepare_terminal(binding, reply)
 }
 
@@ -278,7 +279,7 @@ fn finish(
     db: &SessionStore,
     lock: &SessionExecutionLock,
     binding: &InvocationBinding,
-    reply: ToolReply,
+    reply: ToolOutcome,
 ) {
     let started = db.start_invocation(lock, binding, now()).unwrap();
     assert_eq!(started.binding(), binding);

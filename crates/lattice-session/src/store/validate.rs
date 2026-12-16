@@ -193,6 +193,32 @@ fn bound_reply(
     Ok(())
 }
 
+/// 槽位只能决定批次自身的停止。外部取消、超时或退出从已保存的结束方式取得。
+fn batch_progress(progress: &StepProgress, slots: &[InvocationSlot]) -> Result<()> {
+    let batch = close::batch_state(slots)?;
+    let valid = match progress {
+        StepProgress::Executing => true,
+        StepProgress::Closed {
+            end: StepEnd::Continue,
+        } => batch == close::BatchState::Complete,
+        StepProgress::Closed {
+            end: end @ StepEnd::Stop { cause },
+        } => {
+            let stop = match cause {
+                StopCause::Cancelled => DispatchStop::Cancelled,
+                StopCause::Deadline => DispatchStop::Deadline,
+                _ => DispatchStop::ProcessExit,
+            };
+            batch.end(stop) == *end
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid("slots", "步骤阶段或结束方式与调用批次不符"));
+    }
+    Ok(())
+}
+
 pub(super) fn turn(r: &Records, s: SessionId, t: TurnId) -> Result<()> {
     let err = || corrupt("nodes", &t.to_string(), "invalid turn/step relation");
     let start_ref = r.turn_index.get(&t).ok_or_else(err)?;
@@ -305,6 +331,9 @@ pub(super) fn turn(r: &Records, s: SessionId, t: TurnId) -> Result<()> {
                 slots,
             )
             .map_err(|_| err())?;
+            if !slots.is_empty() {
+                batch_progress(progress, slots).map_err(|_| err())?;
+            }
         } else if !slots.is_empty() {
             // 保留绑定时，槽位必须有可核对的调用来源。
             return Err(err());

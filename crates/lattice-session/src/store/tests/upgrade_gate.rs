@@ -189,8 +189,8 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
         }
     }
     for (n, at, outcome, stop) in [
-        (5, ts(150), ToolReply::Cancelled, DispatchStop::Cancelled),
-        (6, ts(160), ToolReply::Deadline, DispatchStop::Deadline),
+        (5, ts(150), ToolOutcome::Cancelled, DispatchStop::Cancelled),
+        (6, ts(160), ToolOutcome::Deadline, DispatchStop::Deadline),
     ] {
         let turn = tid(n);
         let mut input = accept(sid(1), turn);

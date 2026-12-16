@@ -517,9 +517,9 @@ fn subcalls_persist_in_order_with_terminal_result() {
     use lattice_conversation::{SubcallEffects, SubcallOutcome, SubcallStage};
     for (reply, expected_outcome) in [
         (ok_reply(), ToolResultOutcome::Succeeded),
-        (ToolReply::Cancelled, ToolResultOutcome::Cancelled),
-        (ToolReply::Deadline, ToolResultOutcome::Deadline),
-        (ToolReply::Indeterminate, ToolResultOutcome::Indeterminate),
+        (ToolOutcome::Cancelled, ToolResultOutcome::Cancelled),
+        (ToolOutcome::Deadline, ToolResultOutcome::Deadline),
+        (ToolOutcome::Indeterminate, ToolResultOutcome::Indeterminate),
     ] {
         let (_dir, _layout, db) = store();
         let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
@@ -533,7 +533,7 @@ fn subcalls_persist_in_order_with_terminal_result() {
                 ordinal
             );
             let mut record = dispatch().into_record(ordinal);
-            if reply == ToolReply::Indeterminate {
+            if reply == ToolOutcome::Indeterminate {
                 expected.push(record);
                 break;
             }
@@ -619,8 +619,8 @@ fn invalid_subcall_transitions_leave_records_unchanged() {
     for reply in [
         ok_reply(),
         failed_reply("io"),
-        ToolReply::Cancelled,
-        ToolReply::Deadline,
+        ToolOutcome::Cancelled,
+        ToolOutcome::Deadline,
     ] {
         reject(&|| finish(reply.clone()));
     }
@@ -628,7 +628,7 @@ fn invalid_subcall_transitions_leave_records_unchanged() {
     reject(&|| settle(0));
     append().unwrap();
     reject(&|| settle(0));
-    finish(ToolReply::Indeterminate).unwrap();
+    finish(ToolOutcome::Indeterminate).unwrap();
     reject(&append);
     reject(&|| settle(1));
 }

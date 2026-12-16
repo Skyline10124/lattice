@@ -4,6 +4,7 @@
 use super::{observer::ObserverSink, types::*};
 use lattice_agent::LlmClient;
 use lattice_agent::testing::FakeStreamingLlmClient;
+use lattice_conversation::ToolOutcome;
 use lattice_llm::TokenUsage;
 use lattice_llm::testing::ScriptEvent;
 use lattice_session::store::SessionStore;
@@ -84,8 +85,8 @@ impl crate::TurnTools for StaticTestTools {
         _arguments: serde_json::Value,
         _cancel: Arc<std::sync::atomic::AtomicBool>,
         _deadline: tokio::time::Instant,
-    ) -> crate::ToolOutcome {
-        crate::ToolOutcome::Succeeded(serde_json::json!({ "tool": name, "ok": true }))
+    ) -> ToolOutcome {
+        ToolOutcome::Succeeded(serde_json::json!({ "tool": name, "ok": true }))
     }
 }
 

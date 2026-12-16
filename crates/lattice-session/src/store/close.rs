@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use lattice_conversation::ToolOutcome;
 
 /// 上游先脱敏；本函数仅按 Unicode 字符数执行持久诊断上限。
 pub fn bound_provider_diagnostic(already_redacted: &str) -> String {
@@ -11,9 +12,9 @@ pub fn bound_provider_diagnostic(already_redacted: &str) -> String {
         .collect()
 }
 
-pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolReply) -> InvocationTerminal {
+pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolOutcome) -> InvocationTerminal {
     let payload = match reply {
-        ToolReply::Succeeded(value) => {
+        ToolOutcome::Succeeded(value) => {
             let bytes = lattice_conversation::canonical_json(&value);
             let digest = lattice_conversation::tool_content_digest(&bytes);
             let byte_length = bytes.len() as u64;
@@ -30,10 +31,10 @@ pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolReply) -> Invoca
                 }
             })
         }
-        ToolReply::Failed(error) => ResultPayload::Failed(error),
-        ToolReply::Cancelled => ResultPayload::Cancelled,
-        ToolReply::Deadline => ResultPayload::Deadline,
-        ToolReply::Indeterminate => ResultPayload::Indeterminate(IndeterminateCause::Reported),
+        ToolOutcome::Failed(error) => ResultPayload::Failed(error),
+        ToolOutcome::Cancelled => ResultPayload::Cancelled,
+        ToolOutcome::Deadline => ResultPayload::Deadline,
+        ToolOutcome::Indeterminate => ResultPayload::Indeterminate(IndeterminateCause::Reported),
     };
     InvocationTerminal {
         result: StoredToolResult {
@@ -44,25 +45,23 @@ pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolReply) -> Invoca
     }
 }
 
-/// 只有执行器返回成功或失败时才继续下一调用；其余结局停止后续分发。
-pub fn stops_batch(payload: &ResultPayload) -> bool {
-    !matches!(
-        payload,
-        ResultPayload::Succeeded(_) | ResultPayload::Failed(_)
-    )
-}
-
-/// 槽位自身决定的停止原因。NotExecuted 与 NoResult 不带原因，由 Step 的外部停止说明。
-fn own_stop(binding: &InvocationBinding, payload: &ResultPayload) -> Option<StopCause> {
-    match payload {
+/// 已结算的终态决定是否停止分发。未返回的调用由槽位阶段判定。
+fn terminal_stop(result: &StoredToolResult) -> Option<StopCause> {
+    match &result.payload {
         ResultPayload::Cancelled => Some(StopCause::Cancelled),
         ResultPayload::Deadline => Some(StopCause::Deadline),
         ResultPayload::Indeterminate(IndeterminateCause::Reported) => {
             Some(StopCause::InvocationIndeterminate {
-                invocation_id: binding.invocation_id,
+                invocation_id: result.invocation_id,
             })
         }
         _ => None,
+    }
+}
+
+impl InvocationTerminal {
+    pub fn stops_batch(&self) -> bool {
+        terminal_stop(&self.result).is_some()
     }
 }
 
@@ -97,22 +96,46 @@ pub fn resolve_attempt(attempt: &AttemptRecord) -> (AttemptEnd, AttemptDiagnosti
     }
 }
 
-/// 按片段顺序返回第一个由槽位自身决定的停止原因。
-pub fn first_stopping_cause(slots: &[InvocationSlot]) -> Result<Option<StopCause>> {
-    Ok(slots
-        .iter()
-        .find_map(|s| own_stop(&s.binding, &resolve_slot(s).payload)))
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BatchState {
+    Complete,
+    Unfinished(usize),
+    Stopped(StopCause),
 }
 
-/// Step 的停止原因：槽位自身的停止优先；否则取关闭 Step 的外部停止。
-/// 所有槽位都返回成功或失败时，只有进程退出能让 Step 停下；取消或 Deadline 应先以 Continue 关闭，
-/// 再在同一事务预留并停止下一步，此时返回 `None`。
-pub fn step_stop_cause(slots: &[InvocationSlot], stop: DispatchStop) -> Result<Option<StopCause>> {
-    if let Some(cause) = first_stopping_cause(slots)? {
-        return Ok(Some(cause));
+/// 成功或失败的前缀之后，只有第一个槽位可能已经开始或返回。
+pub(super) fn batch_state(slots: &[InvocationSlot]) -> Result<BatchState> {
+    for (index, slot) in slots.iter().enumerate() {
+        let state = match &slot.progress {
+            SlotProgress::Registered | SlotProgress::Started => BatchState::Unfinished(index),
+            SlotProgress::Terminal { result } => match terminal_stop(result) {
+                Some(cause) => BatchState::Stopped(cause),
+                None => continue,
+            },
+        };
+        if slots[index + 1..]
+            .iter()
+            .any(|s| !matches!(s.progress, SlotProgress::Registered))
+        {
+            return Err(invalid(
+                "slots",
+                "在前序调用未返回或已停止批次后又分发了调用",
+            ));
+        }
+        return Ok(state);
     }
-    let unfinished = slots.iter().any(|s| stops_batch(&resolve_slot(s).payload));
-    Ok((unfinished || stop == DispatchStop::ProcessExit).then(|| stop.into()))
+    Ok(BatchState::Complete)
+}
+
+impl BatchState {
+    /// 批次完成后，外部取消和超时归入下一步。进程退出时没有下一步。
+    pub(super) fn end(self, stop: DispatchStop) -> StepEnd {
+        match self {
+            Self::Stopped(cause) => StepEnd::Stop { cause },
+            Self::Complete if stop != DispatchStop::ProcessExit => StepEnd::Continue,
+            _ => StepEnd::Stop { cause: stop.into() },
+        }
+    }
 }
 
 /// 按对照表从 Step 的 `progress` 与槽位给出结束方式。
@@ -121,10 +144,7 @@ pub fn resolve_step(progress: &StepProgress, slots: &[InvocationSlot]) -> Result
         StepProgress::Reserved | StepProgress::Requesting => Ok(StepEnd::Stop {
             cause: StopCause::ProcessExit,
         }),
-        StepProgress::Executing => Ok(StepEnd::Stop {
-            cause: step_stop_cause(slots, DispatchStop::ProcessExit)?
-                .unwrap_or(StopCause::ProcessExit),
-        }),
+        StepProgress::Executing => Ok(batch_state(slots)?.end(DispatchStop::ProcessExit)),
         StepProgress::Closed { end } => Ok(end.clone()),
     }
 }

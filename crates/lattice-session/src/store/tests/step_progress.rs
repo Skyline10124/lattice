@@ -30,47 +30,36 @@ fn progress_conclusions_and_stop_precedence() {
             }
         );
     }
-    for reply in [
-        ok_reply(),
-        failed_reply("execution_failed"),
-        ToolReply::Cancelled,
-        ToolReply::Deadline,
-        ToolReply::Indeterminate,
-    ] {
-        let term = terminal(&calls.bindings[0], reply.clone());
-        let slot = InvocationSlot {
-            subcalls: vec![],
-            binding: calls.bindings[0].clone(),
-            progress: SlotProgress::Terminal {
-                result: term.result.clone(),
-            },
-        };
-        assert_eq!(resolve_slot(&slot), term.result);
-        for stop in [
-            DispatchStop::Cancelled,
+    // 用相反的外部停止原因验证终态优先级。完整批次另由关闭事务测试覆盖。
+    for (reply, stop, cause) in [
+        (
+            ToolOutcome::Cancelled,
             DispatchStop::Deadline,
-            DispatchStop::ProcessExit,
-        ] {
-            let expected = match &reply {
-                ToolReply::Cancelled => Some(StopCause::Cancelled),
-                ToolReply::Deadline => Some(StopCause::Deadline),
-                ToolReply::Indeterminate => Some(StopCause::InvocationIndeterminate {
-                    invocation_id: iid(1),
-                }),
-                _ if stop == DispatchStop::ProcessExit => Some(StopCause::ProcessExit),
-                _ => None,
-            };
-            assert_eq!(
-                step_stop_cause(std::slice::from_ref(&slot), stop).unwrap(),
-                expected
-            );
-            let mut tail = registered.clone();
-            tail.binding = calls.bindings[1].clone();
-            assert_eq!(
-                step_stop_cause(&[slot.clone(), tail], stop).unwrap(),
-                expected.or_else(|| Some(stop.into()))
-            );
-        }
+            StopCause::Cancelled,
+        ),
+        (
+            ToolOutcome::Deadline,
+            DispatchStop::Cancelled,
+            StopCause::Deadline,
+        ),
+        (
+            ToolOutcome::Indeterminate,
+            DispatchStop::Cancelled,
+            StopCause::InvocationIndeterminate {
+                invocation_id: iid(1),
+            },
+        ),
+    ] {
+        let slot = InvocationSlot {
+            progress: SlotProgress::Terminal {
+                result: terminal(&registered.binding, reply).result,
+            },
+            ..registered.clone()
+        };
+        assert_eq!(
+            close::batch_state(&[slot]).unwrap().end(stop),
+            StepEnd::Stop { cause }
+        );
     }
     for progress in [
         StepProgress::Reserved,
@@ -194,7 +183,7 @@ fn every_commit_reopens_with_read_only_conclusions() {
                         terminal: terminal(
                             &calls.bindings[0],
                             if cut == 8 {
-                                ToolReply::Cancelled
+                                ToolOutcome::Cancelled
                             } else {
                                 ok_reply()
                             },
@@ -454,24 +443,41 @@ fn ordered_terminal_causes() {
         let Node::Step { slots, .. } = node_at(&db, 2) else {
             unreachable!()
         };
-        assert_eq!(first_stopping_cause(&slots).unwrap(), None);
         for slot in &slots[1..] {
             assert_eq!(slot.progress, SlotProgress::Registered);
             assert_eq!(resolve_slot(slot).payload, ResultPayload::NotExecuted);
         }
     }
-    for (reply, expected_outcome) in [
-        (ToolReply::Cancelled, PublicTurnOutcome::Cancelled),
-        (ToolReply::Deadline, PublicTurnOutcome::Failed),
-        (ToolReply::Indeterminate, PublicTurnOutcome::Failed),
+    for (reply, cause, outcome) in [
+        (
+            ToolOutcome::Cancelled,
+            StopCause::Cancelled,
+            PublicTurnOutcome::Cancelled,
+        ),
+        (
+            ToolOutcome::Deadline,
+            StopCause::Deadline,
+            PublicTurnOutcome::Failed,
+        ),
+        (
+            ToolOutcome::Indeterminate,
+            StopCause::InvocationIndeterminate {
+                invocation_id: iid(1),
+            },
+            PublicTurnOutcome::Failed,
+        ),
     ] {
-        let (_dir, _layout, db) = store();
+        let (_dir, layout, db) = store();
         let (lock, calls) = running(&db, sid(1), tid(1), 2, 1);
         finish(&db, &lock, &calls.bindings[0], reply);
         assert!(
             db.start_invocation(&lock, &calls.bindings[1], now())
                 .is_err()
         );
-        assert_eq!(detail(&db).summary.outcome, expected_outcome);
+        drop(lock);
+        drop(db);
+        let recovered = detail(&SessionStore::open(&layout).unwrap());
+        assert_eq!(recovered.steps[0].end, StepEnd::Stop { cause });
+        assert_eq!(recovered.summary.outcome, outcome);
     }
 }

@@ -200,9 +200,28 @@ mod tests {
     }
 
     #[test]
+    fn node_names_follow_the_session_across_agent_changes() {
+        let resolve = |base| {
+            resolve_settings(base, None, None, None, |_| unreachable!())
+                .unwrap()
+                .0
+        };
+        let agent = |name, nodes| {
+            SettingsBase::Agent(loaded_agent(name, None, None, "p", "agent.toml"), nodes)
+        };
+        let mut settings = resolve(agent("alpha", vec![]));
+        assert!(settings.node_names.is_empty());
+        settings.node_names.push("local".into());
+        let retained = resolve(SettingsBase::Current(&settings));
+        assert_eq!(retained.node_names, ["local"]);
+        let switched = resolve(agent("beta", retained.node_names));
+        assert_eq!(switched.node_names, ["local"]);
+    }
+
+    #[test]
     fn resolve_settings_covers_adr_0012_effort_branches_and_sources() {
         let existing = SessionSettings {
-            node_names: vec!["local".into()],
+            node_names: vec![],
             profile: effective("alpha", Some("local/default"), Some(Low)),
             system_prompt: Some("alpha prompt".into()),
             model: Some(model_ref("local/current")),
@@ -371,10 +390,6 @@ mod tests {
         ];
 
         for case in cases {
-            let expected_nodes = match &case.base {
-                SettingsBase::Agent(_, _) => vec![],
-                SettingsBase::Current(_) => vec!["local"],
-            };
             let mut queried = None;
             let (settings, adjustment) = resolve_settings(
                 case.base,
@@ -387,7 +402,6 @@ mod tests {
                 },
             )
             .unwrap_or_else(|err| panic!("{} 应成功，实际拒绝: {err}", case.label));
-            assert_eq!(settings.node_names, expected_nodes);
             assert_eq!(
                 queried.as_deref(),
                 case.expect_query,

@@ -176,4 +176,6 @@ Step 没有到达 `Closed` 时，它的结束方式是所在阶段的结论：`S
 2. 找不到时，取外部停止：`Cancelled`、`Deadline` 或 `ProcessExit`。NotExecuted 与 `Indeterminate(NoResult)` 自身不带原因，由这一步说明它们为什么停下。
 3. 所有槽位都返回 Succeeded 或 Failed 时，`Stop` 的原因只能是 ProcessExit；正常情况下关闭事务以 `Continue` 关闭该 Step。这时发现的取消、Deadline 或步骤上限，先以 `Continue` 关闭该 Step，再把同一事务预留的下一个 Step 以 `Stop { cause }` 关闭。
 
-这条规则用在两处：读取 `Executing` 的 Step 时，由它得出这一步的结论；关闭事务因槽位或外部停止而关闭 Step 时，由它得出写入的 `cause`。所以执行者何时消失不改变结局：进程在某个槽位推进到 `Started` 之前或之后退出，该槽位分别停在 NotExecuted 或 `Indeterminate(NoResult)`，Step 原因都是 ProcessExit。
+关闭事务、读取 `Executing` 的 Step 和会话库校验共用这条规则。关闭时据此写入 `cause`，读取时据此推导结论，校验时据此核对槽位与已保存的结束方式。
+
+如果停止批次的终态已经提交，进程在 Step 关闭前退出，重新打开后仍能从槽位得出同一停止原因。如果只有外部停止且关闭事务尚未提交，重新打开后只能得出 ProcessExit。

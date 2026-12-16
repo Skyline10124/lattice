@@ -1030,21 +1030,14 @@ impl SessionStore {
             else {
                 unreachable!()
             };
-            let position = slots
-                .iter()
-                .position(|s| !matches!(s.progress, SlotProgress::Terminal { .. }))
-                .ok_or_else(|| transition(key.turn_id, "no unfinished slot"))?;
-            if slots[..position].iter().any(|s| {
-                matches!(
-                    &s.progress,
-                    SlotProgress::Terminal { result } if close::stops_batch(&result.payload)
-                )
-            }) || slots[position].binding != *binding
-                || !matches!(slots[position].progress, SlotProgress::Registered)
-            {
-                return Err(transition(key.turn_id, "invocation cannot start"));
+            let close::BatchState::Unfinished(index) = close::batch_state(slots)? else {
+                return Err(transition(key.turn_id, "批次已经结束"));
+            };
+            let slot = &mut slots[index];
+            if slot.binding != *binding || !matches!(slot.progress, SlotProgress::Registered) {
+                return Err(transition(key.turn_id, "只能按顺序开始下一个待分发的调用"));
             }
-            slots[position].progress = SlotProgress::Started;
+            slot.progress = SlotProgress::Started;
             *updated_at = now;
             r.nodes.insert((lock.session_id, node_id), step);
             r.touch(lock.session_id, now)?;
@@ -1218,35 +1211,22 @@ impl SessionStore {
                 else {
                     unreachable!()
                 };
-                if let Some(stop) = stop
-                    && let Some(cause) = close::step_stop_cause(slots, stop)?
-                {
-                    *progress = StepProgress::Closed {
-                        end: StepEnd::Stop { cause },
-                    };
-                    *updated_at = now;
-                    r.nodes.insert((lock.session_id, node_id), step);
+                let batch = close::batch_state(slots)?;
+                let end = match stop {
+                    Some(stop) => batch.end(stop),
+                    None if batch == close::BatchState::Complete => StepEnd::Continue,
+                    None => {
+                        return Err(transition(key.turn_id, "调用未完成或批次已停止，无法继续"));
+                    }
+                };
+                let continues = end == StepEnd::Continue;
+                *progress = StepProgress::Closed { end };
+                *updated_at = now;
+                r.nodes.insert((lock.session_id, node_id), step);
+                if !continues {
                     r.touch(lock.session_id, now)?;
                     return r.closed_step(lock.session_id, key.turn_id, node_id, None);
                 }
-                if slots
-                    .iter()
-                    .any(|s| !matches!(s.progress, SlotProgress::Terminal { .. }))
-                {
-                    return Err(transition(key.turn_id, "cannot continue unfinished calls"));
-                }
-                if close::first_stopping_cause(slots)?.is_some()
-                    || slots
-                        .iter()
-                        .any(|s| close::stops_batch(&close::resolve_slot(s).payload))
-                {
-                    return Err(transition(key.turn_id, "cannot continue stopping calls"));
-                }
-                *progress = StepProgress::Closed {
-                    end: StepEnd::Continue,
-                };
-                *updated_at = now;
-                r.nodes.insert((lock.session_id, node_id), step);
                 let next_node_id = r.next_node(lock.session_id)?;
                 // 确定结果的批次继续结束；外部停止写到下一步，同次提交保留已决定的原因。
                 let next_stop = stop.map(StopCause::from).or_else(|| {

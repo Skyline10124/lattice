@@ -396,7 +396,7 @@ fn json_payload_field_names_are_not_store_records() {
     let value = json!({"evidence":{"kind":"recorded","value":{"custom":true},"custom":true}});
     db.start_invocation(&lock, &calls.bindings[0], now())
         .unwrap();
-    let terminal = prepare_terminal(&calls.bindings[0], ToolReply::Succeeded(value.clone()));
+    let terminal = prepare_terminal(&calls.bindings[0], ToolOutcome::Succeeded(value.clone()));
     db.finish_invocation(
         &lock,
         TerminalInput {

@@ -1051,6 +1051,10 @@ fn slots_survive_real_v11_through_v15_upgrades() {
                 PublicTurnOutcome::Failed,
             ),
         ] {
+            // 只有旧取消载荷需要改写，逐版验证它。其余形状在 v15 验证原样保留。
+            if version < 15 && outcome != ToolResultOutcome::Cancelled {
+                continue;
+            }
             let (_dir, db) = upgrade_second_turn(version, |node, tx| {
                 // 沿用旧库首轮的工具调用及绑定，在第二轮分配独立的调用标识和索引。
                 let mut first = old_step(tx, 2);

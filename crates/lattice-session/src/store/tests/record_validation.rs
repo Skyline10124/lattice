@@ -70,6 +70,7 @@ fn read_validation_rejects_broken_relations_and_shapes() {
         "config_digest",
         "catalog_digest",
         "intermediate_unclosed",
+        "continued_after_stop",
         "last_continue",
         "executing_reply",
         "reply_binding",
@@ -84,6 +85,10 @@ fn read_validation_rejects_broken_relations_and_shapes() {
         "slot_turn",
         "slot_arguments_digest",
         "slot_tool_identity",
+        "deadline_closed_as_cancelled",
+        "wrong_indeterminate_id",
+        "dispatched_after_stop",
+        "unfinished_with_unrelated_cause",
         "registered_subcall",
         "ordinal_gap",
         "unsettled_middle",
@@ -138,6 +143,15 @@ fn read_validation_rejects_broken_relations_and_shapes() {
                 r.configs.values_mut().next().unwrap().system_prompt = Some("changed".into())
             }
             "catalog_digest" => r.configs.values_mut().next().unwrap().catalog.digest = [0; 32],
+            "continued_after_stop" => {
+                let Node::Step { slots, .. } = r.nodes.get_mut(&(sid(1), NodeId(2))).unwrap()
+                else {
+                    unreachable!()
+                };
+                slots[0].progress = SlotProgress::Terminal {
+                    result: terminal(&slots[0].binding, ToolOutcome::Deadline).result,
+                };
+            }
             "intermediate_unclosed" => {
                 let Node::Step { progress, .. } = r.nodes.get_mut(&(sid(1), NodeId(2))).unwrap()
                 else {
@@ -221,6 +235,36 @@ fn read_validation_rejects_broken_relations_and_shapes() {
                     "reply_origin_missing" => reply.as_mut().unwrap().provider_origin = None,
                     "reply_slot_count" => {
                         slots.pop();
+                    }
+                    "deadline_closed_as_cancelled" | "wrong_indeterminate_id" => {
+                        let (reply, cause) = if case == "deadline_closed_as_cancelled" {
+                            (ToolOutcome::Deadline, StopCause::Cancelled)
+                        } else {
+                            (
+                                ToolOutcome::Indeterminate,
+                                StopCause::InvocationIndeterminate {
+                                    invocation_id: iid(2),
+                                },
+                            )
+                        };
+                        slots[1].progress = SlotProgress::Terminal {
+                            result: terminal(&slots[1].binding, reply).result,
+                        };
+                        *progress = StepProgress::Closed {
+                            end: StepEnd::Stop { cause },
+                        };
+                    }
+                    "dispatched_after_stop" => {
+                        slots[0].progress = SlotProgress::Terminal {
+                            result: terminal(&slots[0].binding, ToolOutcome::Cancelled).result,
+                        };
+                    }
+                    "unfinished_with_unrelated_cause" => {
+                        *progress = StepProgress::Closed {
+                            end: StepEnd::Stop {
+                                cause: StopCause::ModelStepLimit,
+                            },
+                        };
                     }
                     "registered_subcall" => slots[2].subcalls.push(dispatch().into_record(0)),
                     "ordinal_gap" => slots[1].subcalls.push(dispatch().into_record(1)),

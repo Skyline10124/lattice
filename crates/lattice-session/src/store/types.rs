@@ -321,15 +321,6 @@ impl InvocationTerminal {
         &self.result
     }
 }
-/// 工具执行器返回给协调层并可写入会话槽位终态的答复。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolReply {
-    Succeeded(serde_json::Value),
-    Failed(ToolError),
-    Cancelled,
-    Deadline,
-    Indeterminate,
-}
 pub use lattice_conversation::{
     IndeterminateCause, ResultPayload, StepContent, StoredToolResult, SuccessContent, ToolError,
 };

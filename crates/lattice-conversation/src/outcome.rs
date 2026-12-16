@@ -13,7 +13,17 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 工具执行结果的封闭枚举。
+/// 执行器对已开始调用的答复，成功时带尚未计算摘要的原始值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Succeeded(serde_json::Value),
+    Failed(crate::ToolError),
+    Cancelled,
+    Deadline,
+    Indeterminate,
+}
+
+/// 槽位的结局，包含按阶段推导的未执行与结果不确定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolResultOutcome {

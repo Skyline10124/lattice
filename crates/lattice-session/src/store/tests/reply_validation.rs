@@ -221,7 +221,7 @@ fn deep_results_are_rejected_before_commit() {
     for depth in [124, 80] {
         let json = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
         let value: Value = serde_json::from_str(&json).unwrap();
-        let terminal = prepare_terminal(&calls.bindings[0], ToolReply::Succeeded(value.clone()));
+        let terminal = prepare_terminal(&calls.bindings[0], ToolOutcome::Succeeded(value.clone()));
         let result = db.finish_invocation(
             &lock,
             TerminalInput {
@@ -278,7 +278,7 @@ fn tool_reply_mapping_and_privacy() {
     let binding = &calls.bindings[0];
     for (len, large) in [(65534, false), (65535, true)] {
         let value = json!("x".repeat(len));
-        let term = prepare_terminal(binding, ToolReply::Succeeded(value));
+        let term = prepare_terminal(binding, ToolOutcome::Succeeded(value));
         match term.result.payload {
             ResultPayload::Succeeded(SuccessContent::Json { byte_length, .. }) => {
                 assert_eq!((byte_length, large), (65536, false))
@@ -289,12 +289,12 @@ fn tool_reply_mapping_and_privacy() {
             _ => panic!("预期为成功结果"),
         }
     }
-    let a = prepare_terminal(binding, ToolReply::Succeeded(json!({"z":"树","a":1})));
-    let b = prepare_terminal(binding, ToolReply::Succeeded(json!({"a":1,"z":"树"})));
+    let a = prepare_terminal(binding, ToolOutcome::Succeeded(json!({"z":"树","a":1})));
+    let b = prepare_terminal(binding, ToolOutcome::Succeeded(json!({"a":1,"z":"树"})));
     assert_eq!(a, b);
     for (reply, expected) in [
         (
-            ToolReply::Failed(ToolError {
+            ToolOutcome::Failed(ToolError {
                 code: "execution_failed".into(),
                 message: "private-error".into(),
             }),
@@ -303,10 +303,10 @@ fn tool_reply_mapping_and_privacy() {
                 message: "private-error".into(),
             }),
         ),
-        (ToolReply::Cancelled, ResultPayload::Cancelled),
-        (ToolReply::Deadline, ResultPayload::Deadline),
+        (ToolOutcome::Cancelled, ResultPayload::Cancelled),
+        (ToolOutcome::Deadline, ResultPayload::Deadline),
         (
-            ToolReply::Indeterminate,
+            ToolOutcome::Indeterminate,
             ResultPayload::Indeterminate(IndeterminateCause::Reported),
         ),
     ] {
