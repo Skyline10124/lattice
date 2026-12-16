@@ -97,23 +97,8 @@ fn siwc_function_call_stream_uses_finished_items_when_completed_output_is_empty(
 
 #[test]
 fn request_controls_preserve_session_tools_metadata_and_effort() {
-    let mut request = ChatRequest::new(
-        lattice_conversation::RequestHistory::first_step(vec![
-            lattice_conversation::ConversationItem::Message(
-                lattice_conversation::NativeMessage::new(
-                    lattice_conversation::MessageRole::User,
-                    None,
-                    vec![lattice_conversation::MessagePart::semantic_only(
-                        lattice_conversation::MessageSemantic::Text {
-                            text: "测试输入".into(),
-                        },
-                    )],
-                ),
-            ),
-        ])
-        .expect("测试历史应以用户消息结尾"),
-        crate::ModelTarget::test_target("test", "model"),
-    );
+    let mut request =
+        crate::test_request::chat_request(crate::ModelTarget::test_target("test", "model"));
     request.client_request_id = Some("session-id".into());
     request.tools.push(crate::ToolDefinition::new(
         "observe__workspace",

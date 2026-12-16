@@ -21,6 +21,7 @@ use tracing::instrument::WithSubscriber;
 
 use super::{GatewayTurn, RequestGateway, TurnClient};
 use crate::models::test_support::{list_query, target_query};
+use crate::test_request::{first_step, user_message};
 use crate::test_tls::TLS;
 use crate::{ChatRequest, LlmEvent, ModelTarget, ReplyOutcome, StreamControl};
 
@@ -505,11 +506,8 @@ fn configure(dir: &std::path::Path, url: &str, protocol: &str, auth: &str) {
 }
 
 fn request(provider: &str) -> ChatRequest {
-    let mut request = ChatRequest::new(
-        lattice_conversation::RequestHistory::first_step(vec![user_message("测试输入")])
-            .expect("测试历史应以用户消息结尾"),
-        ModelTarget::test_target(provider, "model-id"),
-    );
+    let mut request =
+        crate::test_request::chat_request(ModelTarget::test_target(provider, "model-id"));
     request.client_request_id = Some("session-id".into());
     request
 }
@@ -1860,10 +1858,7 @@ async fn messages_max_tokens_uses_only_output_metadata() {
         let gateway =
             RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()]).unwrap();
         let mut request = request("test");
-        request.history = lattice_conversation::RequestHistory::first_step(vec![user_message(
-            "a prompt 超过一个 token 的窗口",
-        )])
-        .expect("测试历史应以用户消息结尾");
+        request.history = first_step("a prompt 超过一个 token 的窗口");
         complete(
             gateway
                 .open_turn()
@@ -1874,19 +1869,6 @@ async fn messages_max_tokens_uses_only_output_metadata() {
         .await;
         assert_eq!(server.next().await.body["max_tokens"], expected, "{limit}");
     }
-}
-
-fn user_message(text: &str) -> lattice_conversation::ConversationItem {
-    use lattice_conversation::{
-        BoundToolCall, ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    };
-    ConversationItem::Message(NativeMessage::<BoundToolCall>::new(
-        MessageRole::User,
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::Text {
-            text: text.to_owned(),
-        })],
-    ))
 }
 
 #[tokio::test]
@@ -2635,11 +2617,7 @@ async fn builtin_candidates_and_efforts_match_the_requests_they_resolve() {
                 request.target = target.clone();
                 request.target.effort = effort;
                 request.system_prompt = Some("builtin system".into());
-                request.history =
-                    lattice_conversation::RequestHistory::first_step(vec![user_message(
-                        "builtin input",
-                    )])
-                    .expect("测试历史应以用户消息结尾");
+                request.history = first_step("builtin input");
                 request.tools.push(crate::ToolDefinition::new(
                     "observe__workspace",
                     "read",
@@ -3427,19 +3405,6 @@ fn sample_png_16() -> (lattice_conversation::ImageRef, Vec<u8>) {
     )
 }
 
-fn user_text_item(text: &str) -> lattice_conversation::ConversationItem {
-    use lattice_conversation::{
-        ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage,
-    };
-    ConversationItem::Message(NativeMessage::new(
-        MessageRole::User,
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::Text {
-            text: text.into(),
-        })],
-    ))
-}
-
 fn user_image_item(
     image: lattice_conversation::ImageRef,
 ) -> lattice_conversation::ConversationItem {
@@ -3611,7 +3576,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
 
         // Some([Text]) + 纯文本请求放行。
         let plain_len = resolved
-            .check_request(&make_req(model, vec![user_text_item("纯文本问题")]))
+            .check_request(&make_req(model, vec![user_message("纯文本问题")]))
             .expect("纯文本请求在纯文本模型上应放行");
         assert!(plain_len > 0, "纯文本请求编码长度应大于 0");
 
@@ -3632,7 +3597,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
                 vec![
                     user_image_item(png_ref),
                     assistant_step,
-                    user_text_item("当前轮只发纯文本"),
+                    user_message("当前轮只发纯文本"),
                 ],
             ))
             .expect_err("历史路径包含用户图片时纯文本模型必须拒绝");
@@ -3664,7 +3629,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
         .resolve(&ModelTarget::test_target("test", "catalog-vision"))
         .await
         .unwrap();
-    let mut missing_session = make_req("catalog-vision", vec![user_text_item("hi")]);
+    let mut missing_session = make_req("catalog-vision", vec![user_message("hi")]);
     missing_session.client_request_id = None;
     assert!(
         matches!(
@@ -3673,7 +3638,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
         ),
         "缺少 SessionId 时 check_request 应按配置错误拒绝"
     );
-    let wrong_target = make_req("handwritten-vision", vec![user_text_item("hi")]);
+    let wrong_target = make_req("handwritten-vision", vec![user_message("hi")]);
     assert!(
         matches!(
             resolved.check_request(&wrong_target),
@@ -3694,7 +3659,7 @@ async fn check_request_enforces_input_modalities_and_request_invariants() {
                 ),
                 results: Vec::new(),
             }),
-            user_text_item("继续"),
+            user_message("继续"),
         ],
     );
     assert!(
@@ -3917,7 +3882,7 @@ async fn stream_chat_shares_preflight_without_reading_images_or_sending_http_on_
     for (provider, messages, expected_reads) in [
         (
             "test",
-            vec![user_text_item("核对纯文本长度与实发字节一致")],
+            vec![user_message("核对纯文本长度与实发字节一致")],
             0usize,
         ),
         ("test", vec![user_image_item(png_ref)], 1usize),

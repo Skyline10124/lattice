@@ -85,28 +85,8 @@ async fn run(frames: Vec<String>) -> (ModelStepAttempt, usize) {
     let attempt = driver
         .run(
             &ModelStepRequest {
-                effort: None,
-                system_prompt: None,
-                history: lattice_conversation::RequestHistory::first_step(vec![
-                    lattice_conversation::ConversationItem::Message(
-                        lattice_conversation::NativeMessage::new(
-                            lattice_conversation::MessageRole::User,
-                            None,
-                            vec![lattice_conversation::MessagePart::semantic_only(
-                                lattice_conversation::MessageSemantic::Text {
-                                    text: "测试输入".into(),
-                                },
-                            )],
-                        ),
-                    ),
-                ])
-                .expect("测试历史应以用户消息结尾"),
-                model: lattice_conversation::ModelId::parse("test-model").unwrap(),
                 provider: lattice_conversation::ProviderId::parse("openai").unwrap(),
-                tools: vec![],
-                cancel: None,
-                deadline: None,
-                session_id: None,
+                ..ModelStepRequest::test_request()
             },
             None,
         )

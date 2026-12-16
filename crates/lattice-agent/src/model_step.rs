@@ -374,6 +374,37 @@ fn model_step_opening_error(error: Box<dyn std::error::Error + Send + Sync>) -> 
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl ModelStepRequest {
+    /// 只含一条用户文本的首步请求，供驱动和流式测试使用。
+    pub fn test_request() -> Self {
+        use lattice_conversation::{
+            ConversationItem, MessagePart, MessageRole, MessageSemantic, ModelId, ProviderId,
+            RequestHistory,
+        };
+
+        let user = NativeMessage::new(
+            MessageRole::User,
+            None,
+            vec![MessagePart::semantic_only(MessageSemantic::Text {
+                text: "测试输入".into(),
+            })],
+        );
+        Self {
+            history: RequestHistory::first_step(vec![ConversationItem::Message(user)])
+                .expect("测试历史应以用户消息结尾"),
+            model: ModelId::parse("test-model").unwrap(),
+            provider: ProviderId::parse("test").unwrap(),
+            effort: None,
+            system_prompt: None,
+            tools: Vec::new(),
+            cancel: None,
+            deadline: None,
+            session_id: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod opening_error_tests {
     use super::*;
@@ -421,28 +452,8 @@ mod opening_error_tests {
                 Arc::new(lattice_llm::NoImages),
             );
             let step_request = ModelStepRequest {
-                effort: None,
-                system_prompt: None,
-                history: lattice_conversation::RequestHistory::first_step(vec![
-                    lattice_conversation::ConversationItem::Message(
-                        lattice_conversation::NativeMessage::new(
-                            lattice_conversation::MessageRole::User,
-                            None,
-                            vec![lattice_conversation::MessagePart::semantic_only(
-                                lattice_conversation::MessageSemantic::Text {
-                                    text: "测试输入".into(),
-                                },
-                            )],
-                        ),
-                    ),
-                ])
-                .expect("测试历史应以用户消息结尾"),
-                model: lattice_conversation::ModelId::parse("test-model").unwrap(),
-                provider: lattice_conversation::ProviderId::parse("test").unwrap(),
-                tools: Vec::new(),
-                cancel: None,
-                deadline: None,
                 session_id: Some("session-1".into()),
+                ..ModelStepRequest::test_request()
             };
             let err = driver
                 .run(&step_request, None)
@@ -596,7 +607,7 @@ mod tests {
             Some(lattice_conversation::Effort::Off),
             Some(lattice_conversation::Effort::High),
         ] {
-            let mut input = request();
+            let mut input = ModelStepRequest::test_request();
             input.effort = effort;
             driver.run(&input, None).await.unwrap();
         }
@@ -619,33 +630,6 @@ mod tests {
             ),
             Arc::new(lattice_llm::NoImages),
         )
-    }
-
-    fn request() -> ModelStepRequest {
-        ModelStepRequest {
-            effort: None,
-            system_prompt: None,
-            history: lattice_conversation::RequestHistory::first_step(vec![
-                lattice_conversation::ConversationItem::Message(
-                    lattice_conversation::NativeMessage::new(
-                        lattice_conversation::MessageRole::User,
-                        None,
-                        vec![lattice_conversation::MessagePart::semantic_only(
-                            lattice_conversation::MessageSemantic::Text {
-                                text: "测试输入".into(),
-                            },
-                        )],
-                    ),
-                ),
-            ])
-            .expect("测试历史应以用户消息结尾"),
-            model: lattice_conversation::ModelId::parse("test-model").unwrap(),
-            provider: lattice_conversation::ProviderId::parse("test").unwrap(),
-            tools: Vec::new(),
-            cancel: None,
-            deadline: None,
-            session_id: None,
-        }
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -720,7 +704,7 @@ mod tests {
                     .build(),
             );
             let driver = ModelStepDriver::new(client.clone(), Arc::new(lattice_llm::NoImages));
-            let mut request = request();
+            let mut request = ModelStepRequest::test_request();
             request.cancel = cancel.map(|cancelled| Arc::new(AtomicBool::new(cancelled)));
             request.deadline = match deadline {
                 Deadline::None => None,
@@ -786,7 +770,7 @@ mod tests {
                             usage: None,
                         },
                     ])
-                    .run(&request(), None),
+                    .run(&ModelStepRequest::test_request(), None),
                 )
                 .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             match expected {
@@ -875,7 +859,7 @@ mod tests {
             ),
         ] {
             let attempt = runtime()
-                .block_on(driver(events).run(&request(), None))
+                .block_on(driver(events).run(&ModelStepRequest::test_request(), None))
                 .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             assert!(
                 matches!(attempt, ModelStepAttempt::Stopped { cause, .. } if cause == expected_cause),
@@ -895,7 +879,7 @@ mod tests {
                 ),
                 Arc::new(lattice_llm::NoImages),
             )
-            .run(&request(), None),
+            .run(&ModelStepRequest::test_request(), None),
         );
         assert!(matches!(
             result,
@@ -919,7 +903,10 @@ mod tests {
         });
         runtime().block_on(async {
             driver(events)
-                .run(&request(), Some(&mut |event| seen.push(event)))
+                .run(
+                    &ModelStepRequest::test_request(),
+                    Some(&mut |event| seen.push(event)),
+                )
                 .await
                 .expect("attempt runs");
         });
@@ -987,11 +974,11 @@ mod tests {
             expected_dyn,
         );
         driver
-            .run(&request(), None)
+            .run(&ModelStepRequest::test_request(), None)
             .await
             .expect("第一次尝试应成功");
         driver
-            .run(&request(), None)
+            .run(&ModelStepRequest::test_request(), None)
             .await
             .expect("第二次尝试应成功");
         assert_eq!(

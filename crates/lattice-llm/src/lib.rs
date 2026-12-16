@@ -39,6 +39,8 @@ mod stub;
 #[cfg(test)]
 mod test_reply;
 #[cfg(test)]
+mod test_request;
+#[cfg(test)]
 mod test_tls;
 mod transport;
 mod types;

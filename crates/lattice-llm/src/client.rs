@@ -1073,23 +1073,8 @@ mod tests {
     use crate::{LlmEvent, ReplyOutcome, ReplyStop};
 
     fn chat_request() -> ChatRequest {
-        let mut request = ChatRequest::new(
-            lattice_conversation::RequestHistory::first_step(vec![
-                lattice_conversation::ConversationItem::Message(
-                    lattice_conversation::NativeMessage::new(
-                        lattice_conversation::MessageRole::User,
-                        None,
-                        vec![lattice_conversation::MessagePart::semantic_only(
-                            lattice_conversation::MessageSemantic::Text {
-                                text: "测试输入".into(),
-                            },
-                        )],
-                    ),
-                ),
-            ])
-            .expect("测试历史应以用户消息结尾"),
-            crate::ModelTarget::test_target("test", "model"),
-        );
+        let mut request =
+            crate::test_request::chat_request(crate::ModelTarget::test_target("test", "model"));
         request.client_request_id = Some("test-session".into());
         request
     }
@@ -1498,9 +1483,9 @@ mod tests {
     fn cache_features_mark_only_existing_request_content() {
         use crate::protocol::{Cache, ChatCompletionsFeatures, MessagesFeatures, ReasoningReplay};
         use crate::test_reply::{bind_replay_step, cache_controls, wire_to_native};
+        use crate::test_request::{first_step, user_message};
         use lattice_conversation::{
-            ConversationItem, MessagePart, MessageRole, MessageSemantic, NativeMessage, ProviderId,
-            ReplayOrigin, StepContent,
+            ConversationItem, MessageRole, NativeMessage, ProviderId, ReplayOrigin, StepContent,
         };
         use serde_json::json;
         let markers = |paths: &[&str]| {
@@ -1509,22 +1494,9 @@ mod tests {
                 .map(|path| (path.to_string(), json!({"type":"ephemeral"})))
                 .collect::<Vec<_>>()
         };
-        let message = |role, text: &str| {
-            ConversationItem::Message(NativeMessage::new(
-                role,
-                None,
-                vec![MessagePart::semantic_only(MessageSemantic::Text {
-                    text: text.into(),
-                })],
-            ))
-        };
         let mut request = chat_request();
         request.system_prompt = Some("system".into());
-        request.history = lattice_conversation::RequestHistory::first_step(vec![message(
-            MessageRole::User,
-            "question",
-        )])
-        .expect("测试历史应以用户消息结尾");
+        request.history = first_step("question");
         let history = request.history.clone();
         for protocol in [
             Protocol::ChatCompletions,
@@ -1589,7 +1561,7 @@ mod tests {
         for with_system in [true, false] {
             request.system_prompt = with_system.then(|| "system".into());
             let prefix = vec![
-                message(MessageRole::User, "earlier"),
+                user_message("earlier"),
                 ConversationItem::Step(StepContent {
                     assistant: signed.clone(),
                     results: vec![],
@@ -1694,7 +1666,7 @@ mod tests {
                     assistant,
                     results: vec![],
                 }));
-                items.push(message(MessageRole::User, ""));
+                items.push(user_message(""));
                 request.history = lattice_conversation::RequestHistory::first_step(items)
                     .expect("测试历史应以用户消息结尾");
                 let history = request.history.clone();
