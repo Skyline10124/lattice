@@ -25,7 +25,7 @@ lattice run "描述这张图。" --session "$SESSION_ID" --image ./screenshot.pn
 
 # 只写入输入或编辑上下文，不触发推理；随后按当前上下文触发一轮
 lattice session feed "$SESSION_ID" "先写入一条待讨论笔记。" --channel cli/note
-lattice session context-op "$SESSION_ID" --omit-node 5
+lattice session context-op "$SESSION_ID" --omit-node 4
 lattice session trigger "$SESSION_ID" --expected-position 6
 ```
 

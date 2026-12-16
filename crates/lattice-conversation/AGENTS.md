@@ -23,11 +23,11 @@ provider 中立的纯数据对话类型：身份、结构地址、规范 JSON �
 | `src/limits.rs` | 回复字节计量与上限常量 |
 | `src/outcome.rs` | 调用结局 |
 | `src/tool_error.rs` | 工具执行失败载荷 |
-| `src/result.rs` | 结构化工具结果 |
+| `src/result.rs` | 结构化工具结果、Step 内容与 Step 内调用和结果的配对校验 |
 | `src/attempt.rs` | 模型尝试的中断与批次拒绝记录 |
 | `src/stop_cause.rs` | 模型尝试与步骤的停止原因 |
 | `src/usage.rs` | 用量、完整性与费用数据 |
-| `src/history.rs` | 对话历史项 |
+| `src/history.rs` | 对话历史项，以及以首步或工具续步结尾的模型请求历史 |
 
 ## 先读
 
