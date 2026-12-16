@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// 单帧 JSON 负载最大字节数（8 MiB，不含 4 字节大端长度前缀）。
 pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const _: () = assert!(MAX_FRAME_BYTES <= u32::MAX as usize);
 
 /// 协议帧：连接内唯一的 `request_id` 与消息体。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +37,8 @@ pub enum FrameError {
     FrameTooLarge { length: Option<usize>, max: usize },
     /// 帧负载不是有效的 UTF-8 字节序列。
     InvalidUtf8(std::str::Utf8Error),
-    /// 帧负载不是合法的协议 JSON。
-    InvalidJson(serde_json::Error),
+    /// 帧负载解码失败，包括 JSON 语法、字段类型和协议值校验错误。
+    Decode(serde_json::Error),
     /// 序列化消息时出错。
     Serialize(serde_json::Error),
 }
@@ -64,7 +65,7 @@ impl fmt::Display for FrameError {
                 write!(f, "待编码的帧负载超过单帧上限 {max} 字节")
             }
             Self::InvalidUtf8(err) => write!(f, "帧负载不是有效 UTF-8：{err}"),
-            Self::InvalidJson(err) => write!(f, "帧负载 JSON 解析失败：{err}"),
+            Self::Decode(err) => write!(f, "帧负载解码失败：{err}"),
             Self::Serialize(err) => write!(f, "帧负载 JSON 序列化失败：{err}"),
         }
     }
@@ -75,7 +76,7 @@ impl std::error::Error for FrameError {
         match self {
             Self::Io(err) => Some(err),
             Self::InvalidUtf8(err) => Some(err),
-            Self::InvalidJson(err) | Self::Serialize(err) => Some(err),
+            Self::Decode(err) | Self::Serialize(err) => Some(err),
             Self::TruncatedPrefix { .. }
             | Self::TruncatedPayload { .. }
             | Self::EmptyFrame
@@ -84,87 +85,55 @@ impl std::error::Error for FrameError {
     }
 }
 
-/// 仅统计紧凑 JSON 字节数而不分配输出缓冲区的有界计数器；超出 `limit` 即中止写入。
-struct BoundedCounter {
-    count: usize,
-    limit: usize,
+/// 计长时写入 io::sink()，编码时写入帧缓冲区。两者在同一处限制负载大小。
+struct BoundedWriter<W> {
+    inner: W,
+    remaining: usize,
     exceeded: bool,
 }
 
-impl Write for BoundedCounter {
+impl<W: Write> Write for BoundedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > self.limit.saturating_sub(self.count) {
+        if buf.len() > self.remaining {
             self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "序列化输出超过字节上限",
             ));
         }
-        self.count += buf.len();
-        Ok(buf.len())
+        let written = self.inner.write(buf)?;
+        self.remaining -= written;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.inner.flush()
     }
 }
 
-/// 测量紧凑 JSON 序列化长度；超过 `limit` 时提前中止并返回 `Ok(None)`。
-pub(crate) fn json_len_within<T: Serialize>(
+/// 返回紧凑 JSON 的字节数，超限时提前中止并返回 Ok(None)。
+fn write_json_within<W: Write, T: Serialize>(
+    inner: W,
     value: &T,
     limit: usize,
 ) -> Result<Option<usize>, serde_json::Error> {
-    let mut counter = BoundedCounter {
-        count: 0,
-        limit,
+    let mut writer = BoundedWriter {
+        inner,
+        remaining: limit,
         exceeded: false,
     };
-    match serde_json::to_writer(&mut counter, value) {
-        Ok(()) => Ok(Some(counter.count)),
-        Err(_) if counter.exceeded => Ok(None),
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(Some(limit - writer.remaining)),
+        Err(_) if writer.exceeded => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// 在 `MAX_FRAME_BYTES` 内缓冲编码帧，避免对超大输入先分配任意大小的字节数组。
-struct BoundedFrameBuffer {
-    buf: Vec<u8>,
+pub(crate) fn json_len_within<T: Serialize>(
+    value: &T,
     limit: usize,
-    exceeded: bool,
-}
-
-impl BoundedFrameBuffer {
-    fn new(limit: usize) -> Self {
-        // 头部 4 字节留作大端长度前缀，写入前直接回填。
-        Self {
-            buf: vec![0u8; 4],
-            limit,
-            exceeded: false,
-        }
-    }
-
-    fn payload_len(&self) -> usize {
-        self.buf.len() - 4
-    }
-}
-
-impl Write for BoundedFrameBuffer {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let current = self.payload_len();
-        if data.len() > self.limit.saturating_sub(current) {
-            self.exceeded = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "帧负载超过单帧上限",
-            ));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+) -> Result<Option<usize>, serde_json::Error> {
+    write_json_within(io::sink(), value, limit)
 }
 
 /// 从字节流读取并解码一帧；在帧边界遇到正常 EOF 时返回 `Ok(None)`。
@@ -224,7 +193,7 @@ pub(super) fn read_payload<R: Read, T: DeserializeOwned>(
     }
 
     let text = std::str::from_utf8(&payload).map_err(FrameError::InvalidUtf8)?;
-    let frame = serde_json::from_str::<T>(text).map_err(FrameError::InvalidJson)?;
+    let frame = serde_json::from_str::<T>(text).map_err(FrameError::Decode)?;
     Ok(Some(frame))
 }
 
@@ -240,28 +209,16 @@ pub(super) fn write_payload<W: Write, T: Serialize>(
     writer: &mut W,
     frame: &T,
 ) -> Result<(), FrameError> {
-    let mut buffer = BoundedFrameBuffer::new(MAX_FRAME_BYTES);
-    if let Err(err) = serde_json::to_writer(&mut buffer, frame) {
-        if buffer.exceeded {
-            return Err(FrameError::FrameTooLarge {
-                length: None,
-                max: MAX_FRAME_BYTES,
-            });
-        }
-        return Err(FrameError::Serialize(err));
-    }
-
-    let payload_len = buffer.payload_len();
-    if payload_len == 0 {
-        return Err(FrameError::EmptyFrame);
-    }
-    let len_u32 = u32::try_from(payload_len).map_err(|_| FrameError::FrameTooLarge {
-        length: Some(payload_len),
-        max: MAX_FRAME_BYTES,
-    })?;
-    buffer.buf[0..4].copy_from_slice(&len_u32.to_be_bytes());
-    writer.write_all(&buffer.buf).map_err(FrameError::Io)?;
-    Ok(())
+    // 预留长度前缀，完整编码并确认未超限后才向外写出。
+    let mut buffer = vec![0; 4];
+    let len = write_json_within(&mut buffer, frame, MAX_FRAME_BYTES)
+        .map_err(FrameError::Serialize)?
+        .ok_or(FrameError::FrameTooLarge {
+            length: None,
+            max: MAX_FRAME_BYTES,
+        })?;
+    buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    writer.write_all(&buffer).map_err(FrameError::Io)
 }
 
 #[cfg(test)]
@@ -282,6 +239,20 @@ mod tests {
         let mut reader = wire.as_slice();
         assert_eq!(read_frame(&mut reader).unwrap(), Some(frame));
         assert_eq!(read_frame::<_, String>(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn decode_covers_json_syntax_field_types_and_protocol_validation() {
+        for payload in [
+            r#"{"request_id":1,"message":}"#,
+            r#"{"request_id":1,"message":42}"#,
+            r#"{"request_id":1,"message":"short"}"#,
+        ] {
+            let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(payload.as_bytes());
+            let err = read_frame::<_, crate::CatalogDigest>(&mut bytes.as_slice()).unwrap_err();
+            assert!(matches!(err, FrameError::Decode(_)), "{err}");
+        }
     }
 
     #[test]
@@ -318,6 +289,23 @@ mod tests {
             Err(FrameError::FrameTooLarge { .. })
         ));
         assert_eq!(reader, b"body");
+    }
+
+    #[test]
+    fn invalid_path_encoding_is_a_serialization_error_before_any_write() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+        let frame = Frame {
+            request_id: 1,
+            message: Path::new(OsStr::from_bytes(b"/\xff")),
+        };
+        assert!(json_len_within(&frame, MAX_FRAME_BYTES).is_err());
+        let mut bytes = Vec::new();
+        assert!(matches!(
+            write_frame(&mut bytes, &frame),
+            Err(FrameError::Serialize(_))
+        ));
+        assert!(bytes.is_empty());
     }
 
     #[test]

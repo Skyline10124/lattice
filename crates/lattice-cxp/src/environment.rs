@@ -4,13 +4,12 @@
 //! 环境简述、句柄、效果与使用模式的形状校验。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::frame::json_len_within;
-use crate::is_starlark_identifier;
+use crate::{ValidationError, is_starlark_identifier};
 
 /// 环境简述紧凑 JSON 序列化的最大字节数（4 KiB）。
 const MAX_ENVIRONMENT_SUMMARY_BYTES: usize = 4096;
@@ -75,57 +74,6 @@ pub struct EnvironmentSummary {
     seams: Vec<Seam>,
 }
 
-/// 环境简述形状校验错误。
-#[derive(Debug)]
-pub enum EnvironmentError {
-    EmptyHandleName,
-    InvalidIdentifier { name: String },
-    InvalidPath { path: PathBuf },
-    DuplicateHandleName { name: String },
-    UnknownSeamFrom { handle: String },
-    UnknownSeamTo { handle: String },
-    TooLarge { max: usize },
-    Serialize(serde_json::Error),
-}
-
-impl fmt::Display for EnvironmentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidIdentifier { name } => write!(f, "句柄名或种类不是合法标识符：{name}"),
-            Self::InvalidPath { path } => write!(f, "目录句柄路径不合法：{}", path.display()),
-            Self::EmptyHandleName => write!(f, "环境简述中的句柄名称不能为空"),
-            Self::DuplicateHandleName { name } => {
-                write!(f, "环境简述中的句柄名称重复：{name}")
-            }
-            Self::UnknownSeamFrom { handle } => {
-                write!(f, "环境简述中的边引用了未知的起点句柄：{handle}")
-            }
-            Self::UnknownSeamTo { handle } => {
-                write!(f, "环境简述中的边引用了未知的终点句柄：{handle}")
-            }
-            Self::TooLarge { max } => {
-                write!(f, "环境简述紧凑 JSON 序列化超过上限 {max} 字节")
-            }
-            Self::Serialize(err) => write!(f, "环境简述序列化失败：{err}"),
-        }
-    }
-}
-
-impl std::error::Error for EnvironmentError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Serialize(err) => Some(err),
-            Self::EmptyHandleName
-            | Self::InvalidIdentifier { .. }
-            | Self::InvalidPath { .. }
-            | Self::DuplicateHandleName { .. }
-            | Self::UnknownSeamFrom { .. }
-            | Self::UnknownSeamTo { .. }
-            | Self::TooLarge { .. } => None,
-        }
-    }
-}
-
 pub(super) fn valid_path(path: &Path) -> bool {
     // Path::components 会略过路径中间的点分量，须按原始分隔符检查。
     path.is_absolute()
@@ -138,49 +86,57 @@ pub(super) fn valid_path(path: &Path) -> bool {
 
 impl EnvironmentSummary {
     /// 构造并校验环境简述的唯一入口（同时供 `Deserialize` 复用）。
-    pub fn new(handles: Vec<Handle>, seams: Vec<Seam>) -> Result<Self, EnvironmentError> {
+    pub fn new(handles: Vec<Handle>, seams: Vec<Seam>) -> Result<Self, ValidationError> {
         let mut names = BTreeSet::new();
         for handle in &handles {
             if handle.name.is_empty() {
-                return Err(EnvironmentError::EmptyHandleName);
+                return Err(ValidationError("环境简述中的句柄名称不能为空".into()));
             }
             for name in [&handle.name, &handle.kind] {
                 if !is_starlark_identifier(name) {
-                    return Err(EnvironmentError::InvalidIdentifier { name: name.clone() });
+                    return Err(ValidationError(format!(
+                        "句柄名或种类不是合法标识符：{name}"
+                    )));
                 }
             }
             if let Some(path) = &handle.path
                 && !valid_path(path)
             {
-                return Err(EnvironmentError::InvalidPath { path: path.clone() });
+                return Err(ValidationError(format!(
+                    "目录句柄路径不合法：{}",
+                    path.display()
+                )));
             }
             if !names.insert(handle.name.as_str()) {
-                return Err(EnvironmentError::DuplicateHandleName {
-                    name: handle.name.clone(),
-                });
+                return Err(ValidationError(format!(
+                    "环境简述中的句柄名称重复：{}",
+                    handle.name
+                )));
             }
         }
 
         for seam in &seams {
             if !names.contains(seam.from.as_str()) {
-                return Err(EnvironmentError::UnknownSeamFrom {
-                    handle: seam.from.clone(),
-                });
+                return Err(ValidationError(format!(
+                    "环境简述中的边引用了未知的起点句柄：{}",
+                    seam.from
+                )));
             }
             if !names.contains(seam.to.as_str()) {
-                return Err(EnvironmentError::UnknownSeamTo {
-                    handle: seam.to.clone(),
-                });
+                return Err(ValidationError(format!(
+                    "环境简述中的边引用了未知的终点句柄：{}",
+                    seam.to
+                )));
             }
         }
 
         let summary = Self { handles, seams };
         let within = json_len_within(&summary, MAX_ENVIRONMENT_SUMMARY_BYTES)
-            .map_err(EnvironmentError::Serialize)?;
+            .map_err(|err| ValidationError(format!("环境简述序列化失败：{err}")))?;
         if within.is_none() {
-            return Err(EnvironmentError::TooLarge {
-                max: MAX_ENVIRONMENT_SUMMARY_BYTES,
-            });
+            return Err(ValidationError(format!(
+                "环境简述紧凑 JSON 序列化超过上限 {MAX_ENVIRONMENT_SUMMARY_BYTES} 字节"
+            )));
         }
 
         Ok(summary)

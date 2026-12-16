@@ -10,50 +10,27 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::environment::EnvironmentSummary;
-use crate::{OpDecl, RecordDecl};
+use crate::{OpDecl, RecordDecl, ValidationError};
 
 /// 目录规范摘要（SHA-256 小写 64 位十六进制字符串）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CatalogDigest(String);
 
-/// 解析 [`CatalogDigest`] 的错误。
-#[derive(Debug, PartialEq, Eq)]
-pub enum CatalogDigestError {
-    InvalidLength { actual: usize },
-    InvalidHexChar { index: usize, ch: char },
-}
-
-impl fmt::Display for CatalogDigestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength { actual } => {
-                write!(
-                    f,
-                    "catalog_digest 长度应为 64 个十六进制字符，实际为 {actual}"
-                )
-            }
-            Self::InvalidHexChar { index, ch } => {
-                write!(
-                    f,
-                    "catalog_digest 第 {index} 位不是小写十六进制字符：{ch:?}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for CatalogDigestError {}
-
 impl CatalogDigest {
     /// 校验并解析 64 位小写十六进制 SHA-256 摘要字符串。
-    pub fn parse(hex: impl AsRef<str>) -> Result<Self, CatalogDigestError> {
+    pub fn parse(hex: impl AsRef<str>) -> Result<Self, ValidationError> {
         let s = hex.as_ref();
         if s.len() != 64 {
-            return Err(CatalogDigestError::InvalidLength { actual: s.len() });
+            return Err(ValidationError(format!(
+                "catalog_digest 长度应为 64 个十六进制字符，实际为 {}",
+                s.len()
+            )));
         }
         for (index, ch) in s.char_indices() {
             if !matches!(ch, '0'..='9' | 'a'..='f') {
-                return Err(CatalogDigestError::InvalidHexChar { index, ch });
+                return Err(ValidationError(format!(
+                    "catalog_digest 第 {index} 位不是小写十六进制字符：{ch:?}"
+                )));
             }
         }
         Ok(Self(s.to_owned()))
@@ -88,7 +65,7 @@ impl fmt::Display for CatalogDigest {
 }
 
 impl FromStr for CatalogDigest {
-    type Err = CatalogDigestError;
+    type Err = ValidationError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
@@ -96,7 +73,7 @@ impl FromStr for CatalogDigest {
 }
 
 impl TryFrom<&str> for CatalogDigest {
-    type Error = CatalogDigestError;
+    type Error = ValidationError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::parse(value)
@@ -104,7 +81,7 @@ impl TryFrom<&str> for CatalogDigest {
 }
 
 impl TryFrom<String> for CatalogDigest {
-    type Error = CatalogDigestError;
+    type Error = ValidationError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::parse(&value)

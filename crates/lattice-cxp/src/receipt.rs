@@ -3,10 +3,9 @@
 
 //! 完整回执与单帧上限截断、`residue` 约束与 16 KiB 回执摘要裁剪。
 
-use std::fmt;
-
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::ValidationError;
 use crate::digest::CatalogDigest;
 use crate::environment::EffectKind;
 use crate::frame::{Frame, MAX_FRAME_BYTES, json_len_within};
@@ -81,46 +80,26 @@ pub struct EffectEntry {
     changes: Vec<Change>,
 }
 
-/// 构造或解码 [`EffectEntry`] 时的校验错误。
-#[derive(Debug, PartialEq, Eq)]
-pub enum EffectEntryError {
-    InvalidResidue { kind: EffectKind, residue: Residue },
-    MissingExternalDescription,
-}
-
-impl fmt::Display for EffectEntryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidResidue { kind, residue } => {
-                write!(f, "效果种类 {kind:?} 不允许携带残余 {residue:?}")
-            }
-            Self::MissingExternalDescription => {
-                write!(f, "外部影响必须提供非空的目标与动作描述")
-            }
-        }
-    }
-}
-
-impl std::error::Error for EffectEntryError {}
-
 impl EffectEntry {
     /// 构造并校验效果条目与各变更项的 `residue` 合法范围。
     pub fn new(
         handle: impl Into<String>,
         kind: EffectKind,
         changes: Vec<Change>,
-    ) -> Result<Self, EffectEntryError> {
+    ) -> Result<Self, ValidationError> {
         for change in &changes {
             if !is_residue_allowed(kind, change.residue) {
-                return Err(EffectEntryError::InvalidResidue {
-                    kind,
-                    residue: change.residue,
-                });
+                return Err(ValidationError(format!(
+                    "效果种类 {kind:?} 不允许携带残余 {:?}",
+                    change.residue
+                )));
             }
             if change.residue == Residue::External
                 && (change.target.is_empty() || change.action.is_empty())
             {
-                return Err(EffectEntryError::MissingExternalDescription);
+                return Err(ValidationError(
+                    "外部影响必须提供非空的目标与动作描述".into(),
+                ));
             }
         }
         Ok(Self {

@@ -4,10 +4,9 @@
 //! 节点名与套接字路径。
 
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+
+use crate::ValidationError;
 
 const MAX_NAME_LEN: usize = 32;
 
@@ -72,38 +71,20 @@ pub(super) fn is_keyword(name: &str) -> bool {
 #[serde(transparent)]
 pub struct NodeName(String);
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum NodeNameError {
-    Invalid,
-    Reserved,
-}
-
-impl fmt::Display for NodeNameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid => write!(
-                f,
-                "节点名须以小写字母开头，仅含小写字母、数字或下划线，至多 {MAX_NAME_LEN} 个 ASCII 字符"
-            ),
-            Self::Reserved => f.write_str("节点名与关键字或内置名称重名"),
-        }
-    }
-}
-
-impl std::error::Error for NodeNameError {}
-
 impl NodeName {
-    pub fn parse(name: &str) -> Result<Self, NodeNameError> {
+    pub fn parse(name: &str) -> Result<Self, ValidationError> {
         if name.len() > MAX_NAME_LEN
             || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         {
-            return Err(NodeNameError::Invalid);
+            return Err(ValidationError(format!(
+                "节点名须以小写字母开头，仅含小写字母、数字或下划线，至多 {MAX_NAME_LEN} 个 ASCII 字符"
+            )));
         }
         if RESERVED_NODE_NAMES.contains(&name) {
-            return Err(NodeNameError::Reserved);
+            return Err(ValidationError("节点名与关键字或内置名称重名".into()));
         }
         Ok(Self(name.to_owned()))
     }

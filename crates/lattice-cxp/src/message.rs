@@ -13,7 +13,9 @@ use crate::digest::CatalogDigest;
 use crate::environment::{EnvironmentSummary, valid_path};
 use crate::frame::{MAX_FRAME_BYTES, json_len_within};
 use crate::receipt::{MAX_RECEIPT_SUMMARY_BYTES, Receipt, ReceiptSummary};
-use crate::{OpDecl, RecordDecl, ReturnType, SkillEntry, Ty, is_starlark_identifier};
+use crate::{
+    OpDecl, RecordDecl, ReturnType, SkillEntry, Ty, ValidationError, is_starlark_identifier,
+};
 
 pub const CXP_VERSION: ProtocolVersion = ProtocolVersion(2);
 const MAX_SKILLS_BYTES: usize = 16 * 1024;
@@ -231,69 +233,29 @@ pub struct DescribeOk {
     skills: Vec<SkillEntry>,
 }
 
-#[derive(Debug)]
-pub enum DescribeError {
-    InvalidPath(PathBuf),
-    InvalidIdentifier(String),
-    DuplicateName(String),
-    DuplicateOp { handle_kind: String, method: String },
-    UnknownRecord(String),
-    UnknownSkillHandle(String),
-    SkillsTooLarge,
-    Serialize(serde_json::Error),
-}
-
-impl fmt::Display for DescribeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPath(path) => write!(f, "私有路径不合法：{}", path.display()),
-            Self::InvalidIdentifier(name) => write!(f, "声明中的标识符不合法：{name}"),
-            Self::DuplicateName(name) => write!(f, "声明中的名称重复：{name}"),
-            Self::DuplicateOp {
-                handle_kind,
-                method,
-            } => write!(f, "操作重复：{handle_kind}.{method}"),
-            Self::UnknownRecord(name) => write!(f, "引用的记录不存在：{name}"),
-            Self::UnknownSkillHandle(name) => write!(f, "技能引用的句柄不存在：{name}"),
-            Self::SkillsTooLarge => write!(f, "技能索引超过 {MAX_SKILLS_BYTES} 字节"),
-            Self::Serialize(err) => write!(f, "技能索引序列化失败：{err}"),
-        }
-    }
-}
-
-impl std::error::Error for DescribeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        if let Self::Serialize(err) = self {
-            Some(err)
-        } else {
-            None
-        }
-    }
-}
-
-fn check_identifier(name: &str) -> Result<(), DescribeError> {
+fn check_identifier(name: &str) -> Result<(), ValidationError> {
     if !is_starlark_identifier(name) {
-        return Err(DescribeError::InvalidIdentifier(name.to_owned()));
+        return Err(ValidationError(format!("声明中的标识符不合法：{name}")));
     }
     Ok(())
 }
 
-fn add_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), DescribeError> {
+fn add_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), ValidationError> {
     check_identifier(name)?;
     if !names.insert(name) {
-        return Err(DescribeError::DuplicateName(name.to_owned()));
+        return Err(ValidationError(format!("声明中的名称重复：{name}")));
     }
     Ok(())
 }
 
-fn check_type(mut ty: &Ty, records: &BTreeSet<&str>) -> Result<(), DescribeError> {
+fn check_type(mut ty: &Ty, records: &BTreeSet<&str>) -> Result<(), ValidationError> {
     while let Ty::Option(inner) | Ty::List(inner) = ty {
         ty = inner;
     }
     if let Ty::Record(name) = ty
         && !records.contains(name.as_str())
     {
-        return Err(DescribeError::UnknownRecord(name.clone()));
+        return Err(ValidationError(format!("引用的记录不存在：{name}")));
     }
     Ok(())
 }
@@ -306,10 +268,13 @@ impl DescribeOk {
         ops: Vec<OpDecl>,
         records: Vec<RecordDecl>,
         skills: Vec<SkillEntry>,
-    ) -> Result<Self, DescribeError> {
+    ) -> Result<Self, ValidationError> {
         for path in &private_paths {
             if !valid_path(path) {
-                return Err(DescribeError::InvalidPath(path.clone()));
+                return Err(ValidationError(format!(
+                    "私有路径不合法：{}",
+                    path.display()
+                )));
             }
         }
 
@@ -331,10 +296,10 @@ impl DescribeOk {
             check_identifier(&op.handle_kind)?;
             check_identifier(&op.method)?;
             if !methods.insert((&op.handle_kind, &op.method)) {
-                return Err(DescribeError::DuplicateOp {
-                    handle_kind: op.handle_kind.clone(),
-                    method: op.method.clone(),
-                });
+                return Err(ValidationError(format!(
+                    "操作重复：{}.{}",
+                    op.handle_kind, op.method
+                )));
             }
             let mut params = BTreeSet::new();
             for param in &op.params {
@@ -349,10 +314,12 @@ impl DescribeOk {
             }
         }
         if json_len_within(&skills, MAX_SKILLS_BYTES)
-            .map_err(DescribeError::Serialize)?
+            .map_err(|err| ValidationError(format!("技能索引序列化失败：{err}")))?
             .is_none()
         {
-            return Err(DescribeError::SkillsTooLarge);
+            return Err(ValidationError(format!(
+                "技能索引超过 {MAX_SKILLS_BYTES} 字节"
+            )));
         }
         for skill in &skills {
             if !environment_summary
@@ -360,7 +327,10 @@ impl DescribeOk {
                 .iter()
                 .any(|h| h.name == skill.handle)
             {
-                return Err(DescribeError::UnknownSkillHandle(skill.handle.clone()));
+                return Err(ValidationError(format!(
+                    "技能引用的句柄不存在：{}",
+                    skill.handle
+                )));
             }
         }
         Ok(Self {
