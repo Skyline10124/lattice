@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
+exclude = ["crates/lattice-act"]
 members = [
     "crates/net-guard",
     "crates/lattice-redact",
     "crates/lattice-store",
     "crates/lattice-ipc",
     "crates/lattice-cxp",
-    "crates/lattice-act",
     "crates/lattice-local",
     "crates/lattice-llm",
     "crates/lattice-server",
@@ -49,9 +49,6 @@ lattice-tui      = { path = "crates/lattice-tui" }
 lattice-profile  = { path = "crates/lattice-profile" }
 
 # External dependencies — shared versions
-allocative = "0.3.6"
-starlark = "=0.14.2"
-starlark_syntax = "=0.14.2"
 async-trait = "0.1"
 chrono = "0.4"
 futures = "0.3"

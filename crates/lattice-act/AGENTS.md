@@ -25,4 +25,10 @@
 
 - 只提供二进制目标。管道消息和帧编解码由 `lattice-cxp` 持有。
 - 在读取命令前装入过滤器。修改白名单时，用过滤器下的真实脚本核对必要性，并同步[进程约束](../../docs/architecture/cxp/act.md#进程约束)。
-- 运行 `cargo test -p lattice-act` 与 `cargo clippy -p lattice-act --all-targets -- -D warnings`。改动依赖时另运行 `cargo xtask crate-boundary`。
+- 在仓库根目录运行以下检查。改动依赖时另运行 `cargo xtask crate-boundary`。
+
+```sh
+cargo fmt --manifest-path crates/lattice-act/Cargo.toml --all --check
+cargo clippy --manifest-path crates/lattice-act/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path crates/lattice-act/Cargo.toml
+```

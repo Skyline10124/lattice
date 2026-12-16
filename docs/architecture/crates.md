@@ -12,6 +12,8 @@ status: active
 
 ## 组件与依赖关系
 
+`lattice-act` 使用独立的 Cargo 工作区，避免 `starlark` 为 `serde_json` 启用的 `arbitrary_precision` 经特性合并改变主工作区的 JSON 数值解码。
+
 ```mermaid
 flowchart LR
     ACT["lattice-act"] --> CXP["lattice-cxp"]
@@ -87,16 +89,22 @@ flowchart LR
 
 ## 依赖边界门禁
 
-[`xtask/src/crate_boundary.rs`](../../xtask/src/crate_boundary.rs) 检查下面三组规则，在本地 `cargo xtask ci` 与 `ci.yml`、`full-gate.yml` 中运行。
+[`xtask/src/crate_boundary.rs`](../../xtask/src/crate_boundary.rs) 检查下面四组规则，在本地 `cargo xtask ci` 与 `ci.yml`、`full-gate.yml` 中运行。
+
+### 主工作区隔离
+
+| 检查范围 | 禁止出现的包 |
+| --- | --- |
+| 主工作区启用全部特性后的完整解析图，含普通、构建和开发依赖 | `starlark`、`lattice-act` |
 
 ### 内部直接依赖规则
 
-适用于受检包的 `dependencies` 与 `build-dependencies`（含可选、改名与 `target` 专属声明）；`dev-dependencies` 不计入：
+主工作区检查 `dependencies` 与 `build-dependencies`，独立工作区还检查 `dev-dependencies`。两者都检查可选、改名与 `target` 专属声明。
 
 | 受检包 | 内部直接依赖规则 |
 | --- | --- |
 | `lattice-cxp` | 不依赖任何内部 workspace 成员 |
-| `lattice-act` | 只允许依赖 `lattice-cxp` |
+| `lattice-act` | 读取独立工作区的元数据，与主工作区成员同名的依赖只允许 `lattice-cxp` |
 | `lattice-redact` | 不依赖任何内部 workspace 成员 |
 | `lattice-context` | 只允许依赖 `lattice-conversation` |
 | `lattice-session` | 只允许依赖 `lattice-context`、`lattice-conversation`、`lattice-store` |
