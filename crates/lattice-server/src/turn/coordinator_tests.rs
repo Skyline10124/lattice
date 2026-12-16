@@ -1,6 +1,12 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::saga::{LiveExecution, run_coordinator_saga};
+use lattice_agent::{LlmClient, ModelStepDriver};
+use lattice_conversation::{SubcallDispatch, SubcallEffects, SubcallOutcome, SubcallStage};
+use lattice_llm::testing::ScriptEvent;
+use lattice_llm::{ChatRequest, LlmStream};
+
 use super::*;
 use lattice_conversation::{
     MessagePart, MessageRole, MessageSemantic, NativeMessage, Protocol, ToolOutcome, TurnId,
@@ -28,7 +34,7 @@ fn input() -> AcceptTurn {
         catalog: ToolCatalogSnapshot::new(vec![ToolCatalogEntry {
             name: "observe__workspace".into(),
             tool_identity: "test:observe__workspace@1".into(),
-            description: "读取".into(),
+            description: "测试工具".into(),
             input_schema: json!({"type":"object"}),
         }])
         .unwrap(),
@@ -119,6 +125,15 @@ struct CallbackTools {
     run: Box<CallbackFn>,
 }
 
+fn tool_spec(name: &str) -> crate::ToolSpec {
+    crate::ToolSpec {
+        name: name.to_owned(),
+        description: "测试工具".into(),
+        input_schema: json!({"type":"object"}),
+        tool_identity: format!("test:{name}@1"),
+    }
+}
+
 impl CallbackTools {
     fn single(
         name: &str,
@@ -134,12 +149,7 @@ impl CallbackTools {
         + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
-            specs: vec![crate::ToolSpec {
-                name: name.to_owned(),
-                description: "测试工具".into(),
-                input_schema: json!({"type":"object"}),
-                tool_identity: format!("test:{name}@1"),
-            }],
+            specs: vec![tool_spec(name)],
             run: Box::new(run),
         })
     }
@@ -156,6 +166,7 @@ impl crate::TurnTools for CallbackTools {
         started: StartedInvocation,
         name: &str,
         arguments: serde_json::Value,
+        _subcalls: crate::Subcalls,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         deadline: tokio::time::Instant,
     ) -> ToolOutcome {
@@ -194,11 +205,12 @@ impl crate::ToolExecutor for SharedExecutor {
                 started: StartedInvocation,
                 name: &str,
                 arguments: serde_json::Value,
+                subcalls: crate::Subcalls,
                 cancel: Arc<std::sync::atomic::AtomicBool>,
                 deadline: tokio::time::Instant,
             ) -> ToolOutcome {
                 self.0
-                    .execute(started, name, arguments, cancel, deadline)
+                    .execute(started, name, arguments, subcalls, cancel, deadline)
                     .await
             }
         }
@@ -359,64 +371,84 @@ async fn collision_retries_only_registration_and_preserves_reply() {
     );
 }
 
+struct ScriptedModel(std::sync::Mutex<Vec<ChatRequest>>);
+#[async_trait::async_trait]
+impl LlmClient for ScriptedModel {
+    async fn stream_chat(
+        &self,
+        request: ChatRequest,
+        _images: Arc<dyn lattice_llm::ImageSource>,
+        control: lattice_llm::StreamControl,
+    ) -> std::result::Result<LlmStream, Box<dyn std::error::Error + Send + Sync>> {
+        let mut requests = self.0.lock().unwrap();
+        let source = lattice_conversation::ReplayOrigin {
+            protocol: Protocol::ChatCompletions,
+            provider_id: request.target.model.provider().clone(),
+        };
+        requests.push(request);
+        let parts = if requests.len() == 1 {
+            vec![
+                MessagePart::semantic_only(MessageSemantic::Text {
+                    text: "先读取".into(),
+                }),
+                MessagePart::semantic_only(MessageSemantic::ToolCall {
+                    call: UnboundToolCall {
+                        provider_call_id: Some("read-1".into()),
+                        name: "observe__workspace".into(),
+                        arguments: json!({"path":"visible.txt"}),
+                    },
+                }),
+                MessagePart::semantic_only(MessageSemantic::ToolCall {
+                    call: UnboundToolCall {
+                        provider_call_id: Some("read-2".into()),
+                        name: "observe__workspace".into(),
+                        arguments: json!({"path":"../outside.txt"}),
+                    },
+                }),
+            ]
+        } else {
+            vec![MessagePart::semantic_only(MessageSemantic::Text {
+                text: "已解释".into(),
+            })]
+        };
+        let mut events = lattice_llm::testing::parts_events(parts);
+        events.push(ScriptEvent::Done {
+            finish_reason: lattice_conversation::FinishReason::stop(),
+            usage: None,
+        });
+        Ok(lattice_llm::testing::script_stream(source, events, control))
+    }
+}
+
+fn setup_turn(
+    io: CoordinatorStoreIo,
+    tools: Arc<dyn crate::TurnTools>,
+    observer: Arc<ObserverSink>,
+    origin: AttemptOrigin,
+) -> (TurnCoordinator, Arc<ScriptedModel>, LiveExecution) {
+    let coordinator = TurnCoordinator::new(io, Arc::new(RandomIdSource));
+    let llm = Arc::new(ScriptedModel(std::sync::Mutex::new(Vec::new())));
+    let live = LiveExecution {
+        model: crate::turn::saga::ModelExecution::Injected {
+            driver: Arc::new(ModelStepDriver::new(
+                llm.clone(),
+                Arc::new(lattice_llm::NoImages),
+            )),
+            origin,
+        },
+        tools,
+        observer,
+        cancel: Arc::default(),
+        shutdown: Arc::default(),
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        retry: Default::default(),
+    };
+    (coordinator, llm, live)
+}
+
 #[tokio::test]
 async fn live_multicall_closes_continue_then_finish_from_structured_history() {
-    use super::super::{
-        observer::ObserverSink,
-        saga::{LiveExecution, run_coordinator_saga},
-    };
-    use lattice_agent::{LlmClient, ModelStepDriver};
     use lattice_conversation::ToolError;
-    use lattice_llm::testing::ScriptEvent;
-    use lattice_llm::{ChatRequest, LlmStream};
-    struct Model(std::sync::Mutex<Vec<ChatRequest>>);
-    #[async_trait::async_trait]
-    impl LlmClient for Model {
-        async fn stream_chat(
-            &self,
-            request: ChatRequest,
-            _images: Arc<dyn lattice_llm::ImageSource>,
-            control: lattice_llm::StreamControl,
-        ) -> std::result::Result<LlmStream, Box<dyn std::error::Error + Send + Sync>> {
-            let mut requests = self.0.lock().unwrap();
-            let source = lattice_conversation::ReplayOrigin {
-                protocol: Protocol::ChatCompletions,
-                provider_id: request.target.model.provider().clone(),
-            };
-            requests.push(request);
-            let parts = if requests.len() == 1 {
-                vec![
-                    MessagePart::semantic_only(MessageSemantic::Text {
-                        text: "先读取".into(),
-                    }),
-                    MessagePart::semantic_only(MessageSemantic::ToolCall {
-                        call: UnboundToolCall {
-                            provider_call_id: Some("read-1".into()),
-                            name: "observe__workspace".into(),
-                            arguments: json!({"path":"visible.txt"}),
-                        },
-                    }),
-                    MessagePart::semantic_only(MessageSemantic::ToolCall {
-                        call: UnboundToolCall {
-                            provider_call_id: Some("read-2".into()),
-                            name: "observe__workspace".into(),
-                            arguments: json!({"path":"../outside.txt"}),
-                        },
-                    }),
-                ]
-            } else {
-                vec![MessagePart::semantic_only(MessageSemantic::Text {
-                    text: "已解释".into(),
-                })]
-            };
-            let mut events = lattice_llm::testing::parts_events(parts);
-            events.push(ScriptEvent::Done {
-                finish_reason: lattice_conversation::FinishReason::stop(),
-                usage: None,
-            });
-            Ok(lattice_llm::testing::script_stream(source, events, control))
-        }
-    }
     let workspace = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let layout = StateLayout::in_state_root(state.path());
@@ -456,34 +488,19 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
     .unwrap();
     accepted.config.effort = Some(lattice_conversation::Effort::High);
     seed_and_accept(&io, accepted).await;
-    let coordinator = TurnCoordinator::new(io, Arc::new(RandomIdSource));
-    let llm = Arc::new(Model(std::sync::Mutex::new(Vec::new())));
     let observer = Arc::new(ObserverSink::default());
-    let detail = run_coordinator_saga(
-        &coordinator,
-        tid(1),
-        LiveExecution {
-            model: crate::turn::saga::ModelExecution::Injected {
-                driver: Arc::new(ModelStepDriver::new(
-                    llm.clone(),
-                    Arc::new(lattice_llm::NoImages),
-                )),
-                origin: AttemptOrigin {
-                    provider_id: lattice_conversation::ProviderId::parse("openai-compatible")
-                        .unwrap(),
-                    protocol: AttemptProtocol::ChatCompletions,
-                },
-            },
-            tools,
-            observer: observer.clone(),
-            cancel: Arc::default(),
-            shutdown: Arc::default(),
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            retry: Default::default(),
+    let (coordinator, llm, live) = setup_turn(
+        io,
+        tools,
+        observer.clone(),
+        AttemptOrigin {
+            provider_id: lattice_conversation::ProviderId::parse("openai-compatible").unwrap(),
+            protocol: AttemptProtocol::ChatCompletions,
         },
-    )
-    .await
-    .unwrap();
+    );
+    let detail = run_coordinator_saga(&coordinator, tid(1), live)
+        .await
+        .unwrap();
     assert_eq!(detail.summary.outcome, PublicTurnOutcome::Completed);
     assert_eq!(detail.steps.len(), 2);
     assert_eq!(detail.steps[0].node, NodeId(2));
@@ -526,6 +543,206 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
     assert!(
         matches!(requests[1].history.iter().next_back().unwrap(), lattice_conversation::ConversationItemRef::Step(step) if step.results.len() == 2)
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubcallScript {
+    Continue,
+    Deadline,
+    SettleFault,
+}
+
+struct ScriptedTools {
+    script: SubcallScript,
+    store: Arc<SessionStore>,
+    observer: Arc<ObserverSink>,
+    specs: Vec<crate::ToolSpec>,
+}
+
+impl ScriptedTools {
+    async fn snapshot(
+        &self,
+        cursor: &Arc<std::sync::Mutex<super::super::observer::PushState>>,
+        expected: &[lattice_conversation::SubcallRecord],
+    ) {
+        let store = self.store.clone();
+        let observer = self.observer.clone();
+        let cursor = cursor.clone();
+        let (entry, updates) = tokio::task::spawn_blocking(move || {
+            let entry = store
+                .begin_read()
+                .unwrap()
+                .entry(NodeRef {
+                    session_id: sid(),
+                    node: NodeId(2),
+                })
+                .unwrap();
+            let updates = observer.capture(&store, sid(), &cursor).unwrap();
+            (entry, updates)
+        })
+        .await
+        .unwrap();
+        let ConversationEntry::Step {
+            step,
+            reply: Some(reply),
+            ..
+        } = &entry
+        else {
+            panic!("应读到完整步骤")
+        };
+        assert_eq!(step.slots[0].progress, SlotState::Started);
+        assert_eq!(step.slots[0].subcalls, expected);
+        assert!(reply.results[0].subcalls.is_empty());
+        let pushed = updates.iter().any(|update| {
+            matches!(update, lattice_ipc::ViewUpdate::Entry { entry: pushed } if **pushed == entry)
+        });
+        assert!(pushed, "观察者应收到最新的完整步骤");
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::TurnTools for ScriptedTools {
+    fn specs(&self) -> &[crate::ToolSpec] {
+        &self.specs
+    }
+
+    async fn execute(
+        &self,
+        _started: StartedInvocation,
+        _name: &str,
+        arguments: serde_json::Value,
+        subcalls: crate::Subcalls,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+        deadline: tokio::time::Instant,
+    ) -> ToolOutcome {
+        if arguments["path"] != "visible.txt" {
+            assert!(
+                self.script == SubcallScript::Continue,
+                "停止后不得分发第二个槽位"
+            );
+            return ToolOutcome::Succeeded(json!(null));
+        }
+        if self.script == SubcallScript::Deadline {
+            tokio::time::sleep_until(deadline + std::time::Duration::from_millis(1)).await;
+        }
+        let cursor = self.observer.register();
+        self.snapshot(&cursor, &[]).await;
+        let mut changed = self.observer.subscribe();
+        let dispatch =
+            || SubcallDispatch::new("dev".into(), "fs".into(), "read".into(), &arguments);
+        let ordinal = subcalls.dispatch(dispatch()).await.unwrap();
+        assert_eq!(ordinal, 0);
+        assert!(changed.has_changed().unwrap());
+        let mut expected = dispatch().into_record(0);
+        self.snapshot(&cursor, std::slice::from_ref(&expected))
+            .await;
+        changed.borrow_and_update();
+        let outcome = SubcallOutcome::Succeeded {
+            content_bytes: Some(4),
+        };
+        let effects = SubcallEffects::Unavailable;
+        let result = subcalls
+            .settle(ordinal, outcome.clone(), effects.clone())
+            .await;
+        if self.script == SubcallScript::SettleFault {
+            assert!(
+                matches!(result, Err(crate::ApiError::Store(error)) if matches!(error.as_ref(), StoreError::CommitFailed { .. }))
+            );
+            return ToolOutcome::Indeterminate;
+        }
+        result.unwrap();
+        assert!(changed.has_changed().unwrap());
+        expected.stage = SubcallStage::Settled { outcome, effects };
+        self.snapshot(&cursor, &[expected]).await;
+        if self.script == SubcallScript::Deadline {
+            ToolOutcome::Deadline
+        } else {
+            ToolOutcome::Succeeded(json!("完成"))
+        }
+    }
+}
+
+async fn run_subcalls(script: SubcallScript) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStore::create(&StateLayout::in_state_root(tmp.path())).unwrap());
+    let mut io = CoordinatorStoreIo::acquire(store.clone(), sid())
+        .await
+        .unwrap();
+    seed_and_accept(&io, input()).await;
+    if script == SubcallScript::SettleFault {
+        io.settle_fault = Some(TestCommitFault::UnknownBefore);
+    }
+    let observer = Arc::new(ObserverSink::default());
+    let tools = Arc::new(ScriptedTools {
+        script,
+        store: store.clone(),
+        observer: observer.clone(),
+        specs: vec![tool_spec("observe__workspace")],
+    });
+    let (coordinator, llm, live) = setup_turn(io, tools, observer, origin());
+    let result = run_coordinator_saga(&coordinator, tid(1), live).await;
+    match script {
+        SubcallScript::Continue => {
+            assert_eq!(
+                result.unwrap().summary.outcome,
+                PublicTurnOutcome::Completed
+            );
+            let requests = llm.0.lock().unwrap();
+            let Some(lattice_conversation::ConversationItemRef::Step(step)) =
+                requests[1].history.iter().next_back()
+            else {
+                panic!("续步请求应含工具步骤")
+            };
+            assert_eq!(
+                lattice_conversation::project_tool_result(&step.results[0]),
+                r#"{"content":"完成","effects":[{"call":"dev.fs.read","effects":[],"incomplete":"unavailable"}]}"#
+            );
+        }
+        SubcallScript::Deadline => {
+            let detail = result.unwrap();
+            assert_eq!(
+                detail.steps[0].end,
+                StepEnd::Stop {
+                    cause: StopCause::Deadline
+                }
+            );
+            assert_eq!(
+                detail.steps[0].slots[0].outcome,
+                lattice_conversation::ToolResultOutcome::Deadline
+            );
+        }
+        SubcallScript::SettleFault => {
+            assert!(matches!(
+                result,
+                Err(CoordinatorIoError::Store(StoreError::WriteDisabled))
+            ));
+            let detail = coordinator
+                .io
+                .read(|read| read.turn_detail(sid(), tid(1)))
+                .await
+                .unwrap();
+            let slots = &detail.steps[0].slots;
+            assert_eq!(slots[0].progress, SlotState::Started);
+            assert_eq!(slots[1].progress, SlotState::Registered);
+            assert_eq!(slots[0].subcalls.len(), 1);
+            assert_eq!(slots[0].subcalls[0].stage, SubcallStage::Dispatched);
+        }
+    }
+}
+
+#[tokio::test]
+async fn subcalls_commit_and_republish_before_return_and_reach_continuation() {
+    run_subcalls(SubcallScript::Continue).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn subcalls_commit_after_deadline() {
+    run_subcalls(SubcallScript::Deadline).await;
+}
+
+#[tokio::test]
+async fn subcall_settle_fault_leaves_started_slot_and_stops_batch() {
+    run_subcalls(SubcallScript::SettleFault).await;
 }
 
 #[tokio::test]

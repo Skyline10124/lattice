@@ -38,6 +38,7 @@ pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolOutcome) -> Invo
     };
     InvocationTerminal {
         result: StoredToolResult {
+            subcalls: vec![],
             invocation_id: binding.invocation_id,
             name: binding.identity.method.clone(),
             payload,
@@ -69,11 +70,13 @@ impl InvocationTerminal {
 pub fn resolve_slot(slot: &InvocationSlot) -> StoredToolResult {
     match &slot.progress {
         SlotProgress::Registered => StoredToolResult {
+            subcalls: vec![],
             invocation_id: slot.binding.invocation_id,
             name: slot.binding.identity.method.clone(),
             payload: ResultPayload::NotExecuted,
         },
         SlotProgress::Started => StoredToolResult {
+            subcalls: vec![],
             invocation_id: slot.binding.invocation_id,
             name: slot.binding.identity.method.clone(),
             payload: ResultPayload::Indeterminate(IndeterminateCause::NoResult),

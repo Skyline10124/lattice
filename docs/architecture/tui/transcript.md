@@ -115,6 +115,14 @@ status: active
 | `Terminal` | 按其中真实 outcome 与内容可用性显示成功、失败、已取消、已超时或内容不可用，包括 Succeeded 且内容不可用的组合 |
 | 观察中断时仍在运行 | 观察未知，重新 `watch` 后按新的条目显示 |
 
+工具块在顶层工具行下按序号显示[子调用](../session/steps.md#子调用记录)。Step 条目整条重推时，TUI 按 InvocationId 找到对应工具块，原位更新子调用及其外部效果。
+
+- 子调用行缩进 2 列，写作 `<节点名>.<句柄>.<方法> <参数预览> · <状态>`，参数截断与状态显示沿用工具行规则。
+- 每项已知变更按记录顺序另起一行，缩进 4 列，以 DimMeta 显示 `<action> <target>`。
+- [外部效果不完整](../session/conversation.md#工具结果投影)时，在变更之后另起一行，缩进 4 列，使用 DimMeta。`indeterminate` 显示“外部效果未确认”，`truncated` 显示“外部效果已截断，未列出其余项”，`unavailable` 显示“外部效果不可用”。
+
+`Dispatched` 在本轮执行期间显示运行中，观察中断后显示观察未知，这两种状态都不显示原因行。本轮结束时仍停在 `Dispatched` 的子调用与已结算为 `Indeterminate` 的子调用都按槽位的 Indeterminate 显示。
+
 工具显示不改变消息顺序，也不建立执行事实存储。
 
 ## 工具结果与返回内容

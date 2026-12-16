@@ -5,7 +5,10 @@
 
 use std::{future::Future, sync::Arc};
 
-use lattice_conversation::{InvocationId, ModelAttemptKey, SessionId};
+use super::{observer::ObserverSink, tools::Subcalls};
+use lattice_conversation::{
+    InvocationId, ModelAttemptKey, SessionId, SubcallDispatch, SubcallEffects, SubcallOutcome,
+};
 use lattice_session::store::*;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +31,7 @@ impl IdSource for RandomIdSource {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CoordinatorStoreIo {
     api: crate::session::SessionApi,
     lock: Arc<SessionExecutionLock>,
@@ -35,6 +39,8 @@ pub(crate) struct CoordinatorStoreIo {
     pub(super) handoff_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(super) finish_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) settle_fault: Option<TestCommitFault>,
     #[cfg(test)]
     pub(super) close_fault: Option<TestCommitFault>,
 }
@@ -59,6 +65,8 @@ impl CoordinatorStoreIo {
             handoff_probe: None,
             #[cfg(test)]
             finish_probe: None,
+            #[cfg(test)]
+            settle_fault: None,
             #[cfg(test)]
             close_fault: None,
         })
@@ -200,6 +208,55 @@ impl CoordinatorStoreIo {
         self.write(move |store, lock| store.start_invocation(lock, &binding, chrono::Utc::now()))
             .await
     }
+    pub(super) fn subcalls(
+        &self,
+        started: &StartedInvocation,
+        node: NodeId,
+        observer: Arc<ObserverSink>,
+    ) -> Subcalls {
+        Subcalls::new(self.clone(), started, node, observer)
+    }
+
+    pub(super) async fn dispatch_subcall(
+        &self,
+        invocation: InvocationId,
+        dispatch: SubcallDispatch,
+    ) -> Result<u32> {
+        self.write(move |store, lock| {
+            store.dispatch_subcall(lock, invocation, dispatch, chrono::Utc::now())
+        })
+        .await
+    }
+
+    pub(super) async fn settle_subcall(
+        &self,
+        invocation: InvocationId,
+        ordinal: u32,
+        outcome: SubcallOutcome,
+        effects: SubcallEffects,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let fault = self.settle_fault;
+        self.write(move |store, lock| {
+            let settle = || {
+                store.settle_subcall(
+                    lock,
+                    invocation,
+                    ordinal,
+                    outcome,
+                    effects,
+                    chrono::Utc::now(),
+                )
+            };
+            #[cfg(test)]
+            if let Some(fault) = fault {
+                return with_test_commit_fault(fault, settle);
+            }
+            settle()
+        })
+        .await
+    }
+
     pub(crate) async fn finish_invocation(&self, terminal: TerminalInput) -> Result<()> {
         #[cfg(test)]
         let probe = self.finish_probe.clone();

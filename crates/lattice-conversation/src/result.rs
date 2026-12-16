@@ -5,12 +5,13 @@
 
 use std::collections::BTreeSet;
 
-use crate::hex_digest;
 use crate::{
-    BoundToolCall, ImagePlacementError, InvocationId, MessageRole, NativeMessage, ToolError,
-    ToolResultOutcome, validate_image_placement,
+    BoundToolCall, ImagePlacementError, InvocationId, MessageRole, NativeMessage, SubcallRecord,
+    ToolError, ToolResultOutcome, bound_tool_error_message, canonical_json, hex_digest,
+    validate_image_placement,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const MAX_TOOL_CONTENT_BYTES: usize = 65_536;
@@ -40,6 +41,9 @@ pub struct StoredToolResult {
     pub invocation_id: InvocationId,
     pub name: String,
     pub payload: ResultPayload,
+    /// 只在模型上下文中从槽位装入，持久记录与视图回复均不重复编码。
+    #[serde(skip)]
+    pub subcalls: Vec<SubcallRecord>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -92,6 +96,80 @@ pub enum SuccessContent {
 pub struct StepContent {
     pub assistant: NativeMessage<BoundToolCall>,
     pub results: Vec<StoredToolResult>,
+}
+
+/// 返回模型请求和有效上下文计量共用的规范工具结果。
+pub fn project_tool_result(result: &StoredToolResult) -> String {
+    let content = match &result.payload {
+        ResultPayload::Succeeded(SuccessContent::Json { value, .. }) => {
+            if result.subcalls.is_empty() {
+                return canonical_json(value);
+            }
+            value.clone()
+        }
+        ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
+            digest,
+            byte_length,
+        }) => json!({
+            "outcome": "succeeded", "content_unavailable": "output_too_large",
+            "digest": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "byte_length": byte_length,
+        }),
+        ResultPayload::Failed(error) => {
+            json!({"error":{"code":&error.code, "message": bound_tool_error_message(&error.message)}})
+        }
+        ResultPayload::Cancelled => json!({"outcome":"cancelled"}),
+        ResultPayload::Deadline => json!({"outcome":"deadline"}),
+        ResultPayload::NotExecuted => json!({"outcome":"not_executed"}),
+        ResultPayload::Indeterminate(cause) => json!({"outcome":"indeterminate","cause":cause}),
+    };
+    if result.subcalls.is_empty() {
+        return canonical_json(&content);
+    }
+    let mut projection = json!({"effects": project_effects(&result.subcalls)});
+    projection["content"] = content;
+    canonical_json(&projection)
+}
+
+fn project_effects(records: &[SubcallRecord]) -> Vec<Value> {
+    let mut items = Vec::new();
+    let mut bytes = 2; // 数组的方括号
+    let mut omitted = 0usize;
+    for record in records {
+        let (entries, reason) = record.known_effects();
+        if entries.is_empty() && reason.is_none() {
+            continue;
+        }
+        if omitted > 0 {
+            omitted += 1;
+            continue;
+        }
+        let mut item = json!({"call": record.call_name(), "effects": entries});
+        if let Some(reason) = reason {
+            item["incomplete"] = json!(reason);
+        }
+        let size = canonical_json(&item).len() + usize::from(!items.is_empty());
+        if bytes + size > MAX_TOOL_CONTENT_BYTES {
+            omitted = 1;
+        } else {
+            bytes += size;
+            items.push(item);
+        }
+    }
+    // 仅在确实超限时为末条计数腾出空间，回退时计数的位数也可能增加。
+    while omitted > 0 {
+        let marker = json!({"omitted": omitted});
+        if bytes + canonical_json(&marker).len() + usize::from(!items.is_empty())
+            <= MAX_TOOL_CONTENT_BYTES
+        {
+            items.push(marker);
+            break;
+        }
+        let last = items.pop().expect("空数组能放下省略计数");
+        bytes -= canonical_json(&last).len() + usize::from(!items.is_empty());
+        omitted += 1;
+    }
+    items
 }
 
 /// 步骤内部的助手消息或工具调用与结果配对不合法。
@@ -197,6 +275,7 @@ mod tests {
                     call,
                 }));
             valid.results.push(StoredToolResult {
+                subcalls: vec![],
                 invocation_id: id,
                 name: "read_file".into(),
                 payload: ResultPayload::NotExecuted,
@@ -272,5 +351,148 @@ mod tests {
         ] {
             assert_eq!(validate_step_pairing(&step), expected, "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::{
+        SubcallChange, SubcallDispatch, SubcallEffect, SubcallEffects, SubcallOutcome, SubcallStage,
+    };
+    use serde_json::json;
+
+    fn result() -> StoredToolResult {
+        StoredToolResult {
+            subcalls: vec![],
+            invocation_id: InvocationId::parse("11111111-1111-4111-8111-111111111111").unwrap(),
+            name: "act".into(),
+            payload: ResultPayload::Deadline,
+        }
+    }
+
+    fn record(ordinal: u32, method: &str, stage: SubcallStage) -> SubcallRecord {
+        let mut record = SubcallDispatch::new("dev".into(), "fs".into(), method.into(), &json!({}))
+            .into_record(ordinal);
+        record.stage = stage;
+        record
+    }
+
+    fn settled(effects: SubcallEffects) -> SubcallStage {
+        SubcallStage::Settled {
+            outcome: SubcallOutcome::Succeeded {
+                content_bytes: Some(2),
+            },
+            effects,
+        }
+    }
+
+    #[test]
+    fn project_tool_result_wraps_content_even_when_all_effects_are_omitted() {
+        let mut result = result();
+        assert_eq!(project_tool_result(&result), r#"{"outcome":"deadline"}"#);
+        result.subcalls.push(record(
+            0,
+            "read",
+            SubcallStage::Settled {
+                outcome: SubcallOutcome::Failed {
+                    error: Some(ToolError {
+                        code: "not_executed".into(),
+                        message: "未执行".into(),
+                    }),
+                },
+                effects: SubcallEffects::Complete { entries: vec![] },
+            },
+        ));
+        assert_eq!(
+            project_tool_result(&result),
+            r#"{"content":{"outcome":"deadline"},"effects":[]}"#
+        );
+    }
+
+    #[test]
+    fn project_tool_result_lists_known_changes_and_first_incomplete_reason_in_order() {
+        let entries = vec![SubcallEffect {
+            handle: "fs".into(),
+            kind: "file".into(),
+            changes: vec![SubcallChange {
+                action: "write".into(),
+                target: "x".into(),
+                residue: "none".into(),
+            }],
+        }];
+        let mut result = result();
+        result.payload = ResultPayload::Indeterminate(IndeterminateCause::Reported);
+        result.subcalls = vec![
+            record(
+                0,
+                "a",
+                settled(SubcallEffects::Complete {
+                    entries: entries.clone(),
+                }),
+            ),
+            record(
+                1,
+                "b",
+                settled(SubcallEffects::Truncated {
+                    entries: entries.clone(),
+                }),
+            ),
+            record(2, "c", settled(SubcallEffects::Unavailable)),
+            record(
+                3,
+                "d",
+                SubcallStage::Settled {
+                    outcome: SubcallOutcome::Indeterminate,
+                    effects: SubcallEffects::Truncated { entries },
+                },
+            ),
+        ];
+        assert_eq!(
+            project_tool_result(&result),
+            concat!(
+                r#"{"content":{"cause":"reported","outcome":"indeterminate"},"effects":["#,
+                r#"{"call":"dev.fs.a","effects":[{"changes":[{"action":"write","residue":"none","target":"x"}],"handle":"fs","kind":"file"}]},"#,
+                r#"{"call":"dev.fs.b","effects":[{"changes":[{"action":"write","residue":"none","target":"x"}],"handle":"fs","kind":"file"}],"incomplete":"truncated"},"#,
+                r#"{"call":"dev.fs.c","effects":[],"incomplete":"unavailable"},"#,
+                r#"{"call":"dev.fs.d","effects":[{"changes":[{"action":"write","residue":"none","target":"x"}],"handle":"fs","kind":"file"}],"incomplete":"indeterminate"}]}"#,
+            )
+        );
+        result.payload = ResultPayload::Indeterminate(IndeterminateCause::NoResult);
+        result.subcalls = vec![record(0, "e", SubcallStage::Dispatched)];
+        assert_eq!(
+            project_tool_result(&result),
+            r#"{"content":{"cause":"no_result","outcome":"indeterminate"},"effects":[{"call":"dev.fs.e","effects":[],"incomplete":"indeterminate"}]}"#
+        );
+    }
+
+    #[test]
+    fn project_tool_result_retains_longest_prefix_including_omission_count() {
+        let mut result = result();
+        let entry = r#"{"call":"dev.fs.a","effects":[],"incomplete":"unavailable"}"#;
+        let prefix = r#"{"content":{"outcome":"deadline"},"effects":"#;
+        let count = (65_536 - 1) / (entry.len() + 1);
+        let padding = 65_536 - 1 - count * (entry.len() + 1);
+        let last = "a".repeat(1 + padding);
+        result.subcalls = (0..count as u32)
+            .map(|i| record(i, "a", settled(SubcallEffects::Unavailable)))
+            .collect();
+        result.subcalls.last_mut().unwrap().method = last.clone();
+        let head = format!("{entry},").repeat(count - 1);
+        let tail = format!(r#"{{"call":"dev.fs.{last}","effects":[],"incomplete":"unavailable"}}"#);
+        assert_eq!(
+            project_tool_result(&result),
+            format!("{prefix}[{head}{tail}]}}")
+        );
+        // 原前缀已经占满数组，加入下一条后还需移出原末条，给省略计数留出空间。
+        result.subcalls.push(record(
+            count as u32,
+            "b",
+            settled(SubcallEffects::Unavailable),
+        ));
+        assert_eq!(
+            project_tool_result(&result),
+            format!(r#"{prefix}[{head}{{"omitted":2}}]}}"#)
+        );
     }
 }

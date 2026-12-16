@@ -101,6 +101,39 @@ pub struct SubcallChange {
     pub residue: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteReason {
+    Indeterminate,
+    Truncated,
+    Unavailable,
+}
+
+impl SubcallRecord {
+    pub fn call_name(&self) -> String {
+        format!("{}.{}.{}", self.node_name, self.handle, self.method)
+    }
+
+    /// 模型与界面共用已知条目和不完整原因的优先级。
+    pub fn known_effects(&self) -> (&[SubcallEffect], Option<IncompleteReason>) {
+        let SubcallStage::Settled { outcome, effects } = &self.stage else {
+            return (&[], Some(IncompleteReason::Indeterminate));
+        };
+        let (entries, reason) = match effects {
+            SubcallEffects::Complete { entries } => (entries.as_slice(), None),
+            SubcallEffects::Truncated { entries } => {
+                (entries.as_slice(), Some(IncompleteReason::Truncated))
+            }
+            SubcallEffects::Unavailable => (&[][..], Some(IncompleteReason::Unavailable)),
+        };
+        if matches!(outcome, SubcallOutcome::Indeterminate) {
+            (entries, Some(IncompleteReason::Indeterminate))
+        } else {
+            (entries, reason)
+        }
+    }
+}
+
 redacted_debug!(SubcallDispatch, SubcallRecord, SubcallStage, SubcallOutcome);
 
 #[cfg(test)]

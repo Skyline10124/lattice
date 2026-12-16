@@ -503,6 +503,10 @@ pub(crate) async fn run_coordinator_saga(
             )
             .await?;
             live.healthy()?;
+            let subcalls =
+                coordinator
+                    .io
+                    .subcalls(&started, registered.node, live.observer.clone());
             let turn_tools = live.tools.clone();
             let method = call.name.clone();
             let params = call.arguments.clone();
@@ -514,7 +518,14 @@ pub(crate) async fn run_coordinator_saga(
                 .start_execution(
                     async move {
                         turn_tools
-                            .execute(started, &method, params, call_cancel, call_deadline)
+                            .execute(
+                                started,
+                                &method,
+                                params,
+                                subcalls,
+                                call_cancel,
+                                call_deadline,
+                            )
                             .await
                     },
                     live.cancel.clone(),

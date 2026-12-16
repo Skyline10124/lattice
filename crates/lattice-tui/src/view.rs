@@ -477,6 +477,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                 name,
                 arguments,
                 state,
+                subcalls,
                 ..
             } => {
                 ensure_assistant_header(
@@ -487,6 +488,9 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                     content_w,
                 );
                 lines.extend(tool_lines(name, arguments, state, content_w));
+                for call in subcalls {
+                    lines.extend(subcall_lines(call, content_w));
+                }
             }
             Block::Status(status) => {
                 // Dock 暂驻的那一条不在对话记录重复显示；释放或被顶掉后在原本的
@@ -612,6 +616,29 @@ fn hanging(lines: Vec<Line<'static>>, first: Option<Span<'static>>) -> Vec<Line<
             line
         })
         .collect()
+}
+
+fn subcall_lines(call: &crate::app::Subcall, content_w: u16) -> Vec<Line<'static>> {
+    use lattice_local::IncompleteReason;
+    let width = content_w.saturating_sub(2);
+    let mut lines = tool_lines(&call.name, &call.arguments, &call.state, width);
+    let mut detail = |text: &str| {
+        lines.extend(hanging(
+            body(text, width.saturating_sub(2), role_style(Role::DimMeta)),
+            None,
+        ));
+    };
+    for (action, target) in &call.changes {
+        detail(&format!("{action} {target}"));
+    }
+    if let Some(reason) = call.incomplete {
+        detail(match reason {
+            IncompleteReason::Indeterminate => "外部效果未确认",
+            IncompleteReason::Truncated => "外部效果已截断，未列出其余项",
+            IncompleteReason::Unavailable => "外部效果不可用",
+        });
+    }
+    hanging(lines, None)
 }
 
 /// 工具行：`<工具名> <参数> · <状态>`。参数是单行 JSON，按留给它的宽度截断并以 `…` 结尾，

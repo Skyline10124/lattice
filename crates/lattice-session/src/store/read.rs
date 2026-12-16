@@ -1339,7 +1339,7 @@ impl SessionRead {
             return Err(missing("node", position.0));
         }
         resolve_path_with_loader(session, position, pending, |node_id| {
-            self.find_node(session, node_id)
+            self.path_node(session, node_id).map(Some)
         })
     }
 
@@ -1357,7 +1357,7 @@ impl SessionRead {
             return Err(missing("node", pos.0));
         }
         let effective = resolve_path_with_loader(session, pos, None, |node_id| {
-            self.find_node(session, node_id)
+            self.path_node(session, node_id).map(Some)
         })?;
         Ok((pos, effective.inspect()))
     }

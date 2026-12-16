@@ -1001,6 +1001,7 @@ impl SessionStore {
             r.nodes.insert((lock.session_id, node_id), step);
             r.touch(lock.session_id, now)?;
             Ok(RegisteredCalls {
+                node: node_id,
                 key: StepKey {
                     turn_id: reply.key.turn_id,
                     ordinal: reply.key.model_step_ordinal,

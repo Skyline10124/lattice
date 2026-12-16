@@ -4,7 +4,7 @@
 //! 视图推送、历史查询与回执的消费：条目按 NodeId 维护，状态消息按是否新到进入 Dock 或对话记录。
 use super::fixtures::*;
 use super::*;
-use lattice_local::{CostEstimate, LocalErrorKind, UsageCompleteness::*};
+use lattice_local::{CostEstimate, LocalErrorKind, SubcallStage, UsageCompleteness::*};
 
 /// 结局行写 TurnId 的前 8 个字符。
 fn closing_text(turn: TurnId) -> String {
@@ -1078,18 +1078,24 @@ fn lost_observation_marks_running_tools_unknown_and_keeps_the_turn_running() {
         vec![
             user(1, t, 1, "prompt"),
             step(2, t, 0)
-                .tool(1, false)
+                .act(&[("read", SubcallStage::Dispatched)])
                 .completed_attempt(1)
                 .executing()
                 .entry(),
         ],
     );
+    let shown = transcript(&app);
+    assert!(shown.contains("  dev.fs.read {} · 运行中"));
+    assert!(!shown.contains("外部效果"));
     app.apply_view(LocalUpdate::Connection {
         status: ConnectionStatus::Idle,
     });
     assert_eq!(app.phase, TurnPhase::Streaming);
     assert!(!app.connected);
     assert_eq!(tool_states(&app), [ToolState::Unknown]);
+    let shown = transcript(&app);
+    assert!(shown.contains("  dev.fs.read {} · 观察结果未知"));
+    assert!(!shown.contains("外部效果"));
     let warn = app.dock.message().unwrap();
     assert_eq!(
         (warn.level.clone(), warn.closing.clone()),
@@ -1911,6 +1917,101 @@ fn tool_lines_show_arguments_and_static_running() {
         .find(|line| line.contains("observe__workspace"))
         .unwrap();
     assert_eq!(line, r#"✓ observe__workspace {"… · 4 B"#, "{narrow:#?}");
+}
+
+#[test]
+fn ended_step_lists_subcalls_changes_and_incomplete_reasons_in_order() {
+    use lattice_local::{SubcallChange, SubcallEffect, SubcallEffects, SubcallOutcome, ToolError};
+    let mut app = test_app(true);
+    let t = turn(1);
+    let change = |action: &str, target: &str| SubcallChange {
+        action: action.into(),
+        target: target.into(),
+        residue: "none".into(),
+    };
+    let entries = vec![SubcallEffect {
+        handle: "fs".into(),
+        kind: "file".into(),
+        changes: vec![change("write", "a"), change("delete", "b")],
+    }];
+    let calls = [
+        (
+            "write",
+            SubcallStage::Settled {
+                outcome: SubcallOutcome::Succeeded {
+                    content_bytes: Some(12),
+                },
+                effects: SubcallEffects::Complete { entries },
+            },
+        ),
+        (
+            "open",
+            SubcallStage::Settled {
+                outcome: SubcallOutcome::Failed {
+                    error: Some(ToolError {
+                        code: "io".into(),
+                        message: "读取失败".into(),
+                    }),
+                },
+                effects: SubcallEffects::Complete { entries: vec![] },
+            },
+        ),
+        (
+            "move",
+            SubcallStage::Settled {
+                outcome: SubcallOutcome::Succeeded {
+                    content_bytes: Some(5),
+                },
+                effects: SubcallEffects::Truncated { entries: vec![] },
+            },
+        ),
+        (
+            "list",
+            SubcallStage::Settled {
+                outcome: SubcallOutcome::Succeeded {
+                    content_bytes: None,
+                },
+                effects: SubcallEffects::Unavailable,
+            },
+        ),
+        ("read", SubcallStage::Dispatched),
+    ];
+    open_view(
+        &mut app,
+        head(2, Some(t), false),
+        vec![
+            user(1, t, 1, "prompt"),
+            step(2, t, 0)
+                .completed_attempt(1)
+                .executing()
+                .act(&calls)
+                .entry(),
+        ],
+    );
+    let shown = transcript(&app);
+    let rows = shown
+        .lines()
+        .skip_while(|row| !row.contains("dev.fs.write"))
+        .take_while(|row| row.starts_with("  "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            "  ✓ dev.fs.write {} · 12 B",
+            "    write a",
+            "    delete b",
+            "  ▾ ✗ dev.fs.open {}",
+            "    读取失败",
+            "  ✓ dev.fs.move {} · 5 B",
+            "    外部效果已截断，未列出其余项",
+            "  dev.fs.list {} · succeeded；结果材料不可用",
+            "    外部效果不可用",
+            "  ▾ ✗ dev.fs.read {}",
+            "    indeterminate",
+            "    外部效果未确认",
+        ],
+        "{shown}"
+    );
 }
 
 #[test]
