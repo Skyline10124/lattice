@@ -47,7 +47,7 @@ impl Samples {
     fn report(self) {
         for (name, mut values) in [
             ("耗时（微秒）", self.micros),
-            ("步骤编码（字节）", self.encoded),
+            ("步骤编码（不含子调用，字节）", self.encoded),
             ("进程写入（字节）", self.written),
         ] {
             values.sort_unstable();
@@ -64,10 +64,10 @@ impl Samples {
 }
 
 #[test]
-#[ignore = "手动测量整步重写的耗时和字节数"]
+#[ignore = "手动测量分发和结算的耗时和字节数"]
 fn measure_subcall_commits() {
     for (label, preview, target) in [("典型档", 600, 50), ("上限档", 1024, 16250)] {
-        let (_dir, _layout, db) = store();
+        let (_dir, layout, db) = store();
         let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
         let binding = &calls.bindings[0];
         db.start_invocation(&lock, binding, Utc::now()).unwrap();
@@ -97,6 +97,21 @@ fn measure_subcall_commits() {
             samples.measure(&db, node, || {
                 db.settle_subcall(&lock, id, ordinal, outcome, effects, Utc::now())
             });
+        }
+        drop((lock, db));
+        let reopened = SessionStore::open(&layout).unwrap();
+        let turn = detail(&reopened);
+        let records = &turn.steps[0].slots[0].subcalls;
+        assert_eq!(records.len(), 256);
+        for record in records {
+            let lattice_conversation::SubcallStage::Settled {
+                effects: SubcallEffects::Complete { entries },
+                ..
+            } = &record.stage
+            else {
+                panic!("重开后应保留完整的结算效果");
+            };
+            assert_eq!(entries[0].changes[0].target.len(), target);
         }
         println!("{label}，512 次提交");
         samples.report();

@@ -139,12 +139,17 @@ pub(super) fn subcalls(slot: &InvocationSlot) -> std::result::Result<(), &'stati
             if index + 1 != slot.subcalls.len() {
                 return Err("仅最后一条子调用可以未结算");
             }
-            if let SlotProgress::Terminal { result } = &slot.progress
-                && !matches!(result.payload, ResultPayload::Indeterminate(_))
-            {
-                return Err("槽位有未结算的子调用，只能写入不确定终态");
-            }
+            pending_subcall(&slot.progress)?;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn pending_subcall(progress: &SlotProgress) -> std::result::Result<(), &'static str> {
+    if let SlotProgress::Terminal { result } = progress
+        && !matches!(result.payload, ResultPayload::Indeterminate(_))
+    {
+        return Err("槽位有未结算的子调用，只能写入不确定终态");
     }
     Ok(())
 }

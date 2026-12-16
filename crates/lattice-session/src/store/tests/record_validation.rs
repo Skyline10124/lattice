@@ -570,3 +570,25 @@ fn local_reads_reject_broken_references() {
         assert!(before == records(&db), "rewind changed {case}");
     }
 }
+
+#[test]
+fn strict_open_rejects_orphan_and_miskeyed_subcalls() {
+    for (owner, ordinal) in [(iid(2), 0), (iid(1), 1)] {
+        let (_dir, layout, db) = store();
+        let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+        db.start_invocation(&lock, &calls.bindings[0], now())
+            .unwrap();
+        let tx = db.db.begin_write().unwrap();
+        let key = subcalls::key(owner, ordinal);
+        let value = encode(&dispatch().into_record(0)).unwrap();
+        tx.open_table(SUBCALLS)
+            .unwrap()
+            .insert(key.as_slice(), value.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        drop((lock, db));
+        assert!(
+            matches!(SessionStore::open(&layout), Err(StoreError::Corruption { table, .. }) if table == "subcalls")
+        );
+    }
+}

@@ -17,7 +17,8 @@ pub(super) const TURN_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new
 pub(super) const INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("invocation_index");
 pub(super) const BLOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("blobs");
 pub(super) const BLOB_META: TableDefinition<&str, &[u8]> = TableDefinition::new("blob_meta");
-pub(super) const VERSION: u32 = 16;
+pub(super) const SUBCALLS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("subcalls");
+pub(super) const VERSION: u32 = 17;
 /// redb 页缓存上限（32 MiB），防止图片大页在打开或运行期长期占满默认 1 GiB 读缓存。
 pub(super) const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -342,9 +343,17 @@ macro_rules! load_records {
             r.blobs
                 .insert(digest, decode_blob_meta(key_str, v.value())?);
         }
-        let blobs_table = $tx.open_table(BLOBS).map_err(table_error)?;
         {
             use redb::ReadableTableMetadata;
+            let table = $tx.open_table(SUBCALLS).map_err(table_error)?;
+            let mut count = 0;
+            for node in r.nodes.values_mut() {
+                count += subcalls::load(&table, node)?;
+            }
+            if count != table.len()? {
+                return Err(corrupt("subcalls", "len", "存在未归属到调用槽位的子调用"));
+            }
+            let blobs_table = $tx.open_table(BLOBS).map_err(table_error)?;
             if blobs_table.len()? != r.blobs.len() as u64 {
                 return Err(corrupt("blobs", "len", "blobs 与 blob_meta 条目数量不一致"));
             }
@@ -371,6 +380,7 @@ pub(super) fn initialize(tx: &redb::WriteTransaction) -> Result<()> {
     tx.open_table(SESSIONS).map_err(table_error)?;
     tx.open_table(SESSION_SETTINGS).map_err(table_error)?;
     tx.open_table(NODES).map_err(table_error)?;
+    tx.open_table(SUBCALLS).map_err(table_error)?;
     tx.open_table(CONFIGS).map_err(table_error)?;
     tx.open_table(TURN_INDEX).map_err(table_error)?;
     tx.open_table(INDEX).map_err(table_error)?;

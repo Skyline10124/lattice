@@ -152,15 +152,20 @@ macro_rules! load_local {
                 )? {
                     let (key, value) = entry?;
                     let (_, n) = decode_node_key(key.value())?;
-                    let decoded: Node =
-                        decode("nodes", &format!("{session}/{}", n.0), value.value())?;
-                    if n != node_ref.node
-                        && !matches!(&decoded, Node::Step { turn_id: actual, .. } if *actual == id)
-                    {
-                        break;
+                    let belongs = |node: &Node| n == node_ref.node
+                        || matches!(node, Node::Step { turn_id, .. } if *turn_id == id);
+                    if let Some(node) = r.nodes.get(&(session, n)) {
+                        if !belongs(node) {
+                            break;
+                        }
+                    } else {
+                        let node = decode("nodes", &format!("{session}/{}", n.0), value.value())?;
+                        if !belongs(&node) {
+                            break;
+                        }
+                        r.nodes.insert((session, n), node);
                     }
                     scope.nodes.insert(n);
-                    r.nodes.insert((session, n), decoded);
                 }
             }
         }
@@ -271,7 +276,7 @@ macro_rules! load_local {
                 entry.insert(decode("configs", &key, value.value())?);
             }
         }
-        let slots: Vec<_> = r
+        let ids = r
             .nodes
             .values()
             .filter_map(|n| match n {
@@ -279,16 +284,15 @@ macro_rules! load_local {
                 _ => None,
             })
             .flatten()
-            .cloned()
-            .collect();
-        for slot in slots {
-            let id = slot.binding.invocation_id;
+            .map(|slot| slot.binding.invocation_id);
+        for id in ids {
+            let key = id.as_str();
             let entry: InvocationIndexEntry = decode(
                 "invocation_index",
-                &id.to_string(),
+                &key,
                 index
-                    .get(id.to_string().as_str())?
-                    .ok_or_else(|| corrupt("invocation_index", &id.to_string(), "missing index"))?
+                    .get(key.as_str())?
+                    .ok_or_else(|| corrupt("invocation_index", &key, "缺少调用索引"))?
                     .value(),
             )?;
             r.index.insert(id, entry);

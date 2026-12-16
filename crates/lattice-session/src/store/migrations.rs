@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 
 pub(super) const MIN_UPGRADE_VERSION: u32 = 11;
 
-/// 转换持有七张规范 JSON 表（含 v13 起新增的 `blob_meta`）；图片原始字节由升级框架逐条改写版本头。
+/// 转换持有各张规范 JSON 表；图片原始字节由升级框架逐条改写版本头。
 pub(super) struct JsonStoreSnapshot {
     pub sessions: BTreeMap<String, serde_json::Value>,
     pub session_settings: BTreeMap<String, serde_json::Value>,
     pub nodes: BTreeMap<Vec<u8>, serde_json::Value>,
+    pub subcalls: BTreeMap<Vec<u8>, serde_json::Value>,
     pub configs: BTreeMap<String, serde_json::Value>,
     pub turn_index: BTreeMap<String, serde_json::Value>,
     pub invocation_index: BTreeMap<String, serde_json::Value>,
@@ -61,6 +62,11 @@ pub(super) const REGISTRY: &[VersionStep] = &[
         from: 15,
         to: 16,
         transition: VersionTransition::Migrate(migrate_v15_to_v16),
+    },
+    VersionStep {
+        from: 16,
+        to: 17,
+        transition: VersionTransition::Migrate(migrate_v16_to_v17),
     },
 ];
 
@@ -234,6 +240,48 @@ fn migrate_v15_to_v16(
                 }
                 Some("indeterminate") if payload["payload"] == "reported" => {}
                 _ => return Err("旧槽位终态的结局无效".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 移出槽位内的子调用。先核对原顺序，避免按键排序意外修复损坏的序号。
+pub(super) fn migrate_v16_to_v17(
+    snapshot: &mut JsonStoreSnapshot,
+    _ctx: &upgrade::MigrationContext<'_>,
+) -> std::result::Result<(), String> {
+    use serde_json::Value;
+    for node in snapshot.nodes.values_mut() {
+        if node["kind"] != "step" {
+            continue;
+        }
+        for slot in node
+            .get_mut("slots")
+            .and_then(Value::as_array_mut)
+            .ok_or("步骤缺少 slots 数组")?
+        {
+            let id = slot["binding"]["invocation_id"]
+                .as_str()
+                .ok_or("槽位缺少调用标识")?;
+            let id = lattice_conversation::InvocationId::parse(id).map_err(|_| "调用标识无效")?;
+            let Some(Value::Array(records)) =
+                slot.as_object_mut().and_then(|s| s.remove("subcalls"))
+            else {
+                return Err("槽位缺少子调用数组".into());
+            };
+            for (index, record) in records.into_iter().enumerate() {
+                let ordinal = u32::try_from(index).map_err(|_| "子调用序号溢出")?;
+                if record["ordinal"] != ordinal {
+                    return Err("子调用序号不连续".into());
+                }
+                if snapshot
+                    .subcalls
+                    .insert(subcalls::key(id, ordinal), record)
+                    .is_some()
+                {
+                    return Err("子调用键重复".into());
+                }
             }
         }
     }

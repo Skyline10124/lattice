@@ -632,3 +632,47 @@ fn invalid_subcall_transitions_leave_records_unchanged() {
     reject(&append);
     reject(&|| settle(1));
 }
+
+#[test]
+fn subcalls_commit_without_rewriting_an_unchanged_step() {
+    let (_dir, layout, db) = store();
+    let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+    db.start_invocation(&lock, &calls.bindings[0], now())
+        .unwrap();
+    let before = db.begin_read().unwrap();
+    let node = before.turn_node(tid(1)).unwrap().unwrap();
+    let raw_step = |read: &SessionRead| {
+        let nodes = read.tx.open_table(NODES).unwrap();
+        nodes
+            .get(node_key(node.session_id, node.node).as_slice())
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec()
+    };
+    db.dispatch_subcall(&lock, iid(1), dispatch(), now())
+        .unwrap();
+    let after = db.begin_read().unwrap();
+    assert!(
+        raw_step(&before) == raw_step(&after),
+        "时间戳相同时，分发不应改变步骤编码"
+    );
+    assert!(
+        before.turn_detail(sid(1), tid(1)).unwrap().steps[0].slots[0]
+            .subcalls
+            .is_empty()
+    );
+    let expected = vec![dispatch().into_record(0)];
+    let ConversationEntry::Step { step, .. } = after.entry(node).unwrap() else {
+        panic!("应读到步骤")
+    };
+    assert_eq!(step.slots[0].subcalls, expected);
+    let view = after.view(sid(1), 1).unwrap();
+    let Some(ConversationEntry::Step { step, .. }) = view.entries.last() else {
+        panic!("历史末条应为步骤")
+    };
+    assert_eq!(step.slots[0].subcalls, expected);
+    drop((before, after, lock, db));
+    let reopened = SessionStore::open(&layout).unwrap();
+    assert_eq!(detail(&reopened).steps[0].slots[0].subcalls, expected);
+}

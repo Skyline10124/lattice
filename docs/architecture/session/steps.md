@@ -104,7 +104,9 @@ Succeeded 与 Failed 允许继续下一调用。Cancelled、Deadline 与 `Indete
 
 ## 子调用记录
 
-一次工具调用期间发出的[子调用](../../reference/glossary.md)按序号保存在所属槽位中。它没有自己的 InvocationId，不进入 InvocationId 索引，ContextOp 不能指向它。
+一次工具调用期间发出的[子调用](../../reference/glossary.md)归所属槽位所有。它没有自己的 InvocationId，不进入 InvocationId 索引，ContextOp 不能指向它。
+
+会话库在[子调用表](README.md#表读取范围与-rewind)中按序号逐条保存记录。分发和结算各提交一次，每次只需读取所属槽位的末条记录。子调用记录与 Step、会话的更新时间在同一事务提交，时间戳未变化时也提交记录。读取步骤、轮次详情或历史条目时，在同一读事务中按序号取回记录。
 
 | 阶段 | 写入内容 |
 | --- | --- |

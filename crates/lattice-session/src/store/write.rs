@@ -6,7 +6,7 @@ use super::*;
 use lattice_conversation::{
     BoundToolCall, ImageRef, InvocationId, MessagePart, MessageSemantic, ModelAttemptKey,
     ModelMessageAddress, NativeMessage, SubcallDispatch, SubcallEffects, SubcallOutcome,
-    SubcallStage, ToolCallAddress,
+    SubcallRecord, SubcallStage, ToolCallAddress,
 };
 use redb::ReadableTable;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +40,7 @@ impl Records {
         }
     }
 
-    pub(super) fn turn_steps(&self, s: SessionId, t: TurnId) -> Result<Vec<(NodeId, Node)>> {
+    pub(super) fn turn_steps(&self, s: SessionId, t: TurnId) -> Result<Vec<(NodeId, &Node)>> {
         let start_ref = self
             .turn_index
             .get(&t)
@@ -52,7 +52,7 @@ impl Records {
             .range((s, start_ref.node)..=(s, NodeId(u64::MAX)))
         {
             match node {
-                Node::Step { turn_id, .. } if *turn_id == t => steps.push((*n, node.clone())),
+                Node::Step { turn_id, .. } if *turn_id == t => steps.push((*n, node)),
                 _ => break,
             }
         }
@@ -150,17 +150,16 @@ impl Records {
         let session = self.sessions.get(&s).ok_or_else(|| missing("session", s))?;
         let config = self.turn_config(s, t)?;
         let steps = self.turn_steps(s, t)?;
-        let (node_id, step) = steps
+        let &(node_id, step) = steps
             .last()
-            .ok_or_else(|| transition(t, "turn has no steps"))?
-            .clone();
+            .ok_or_else(|| transition(t, "turn has no steps"))?;
         let Node::Step { progress, .. } = &step else {
             return Err(transition(t, "turn tip is not a step"));
         };
         if progress.is_closed() || session.current != node_id || self.max_node(s) != Some(node_id) {
             return Err(transition(t, "step is not the mutable session tip"));
         }
-        Ok((node_id, config, step))
+        Ok((node_id, config, step.clone()))
     }
 
     fn requesting(
@@ -267,7 +266,8 @@ impl SessionStore {
             }
         }
         validate::local(&after, &scope)?;
-        if before == after {
+        // 同一时间戳下分发或结算可能只改动子调用表，仍须提交。
+        if before == after && !matches!(selection, Selection::Invocation(_)) {
             return Ok(value);
         }
         codec::attach_path(&self.path, codec::persist(&tx, &before, &after))?;
@@ -1054,10 +1054,18 @@ impl SessionStore {
         dispatch: SubcallDispatch,
         now: Timestamp,
     ) -> Result<u32> {
-        self.update_started(lock, invocation_id, now, |slot, _| {
-            let ordinal = slot.subcalls.len() as u32;
-            slot.subcalls.push(dispatch.into_record(ordinal));
-            Ok(ordinal)
+        self.update_started(lock, invocation_id, now, |_, turn, last| {
+            let ordinal = match last {
+                None => 0,
+                Some(record) if matches!(record.stage, SubcallStage::Dispatched) => {
+                    return Err(transition(turn, "上一次子调用尚未结算"));
+                }
+                Some(record) => record
+                    .ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| transition(turn, "子调用序号溢出"))?,
+            };
+            Ok((ordinal, Some(dispatch.into_record(ordinal))))
         })
     }
 
@@ -1070,16 +1078,14 @@ impl SessionStore {
         effects: SubcallEffects,
         now: Timestamp,
     ) -> Result<()> {
-        self.update_started(lock, invocation_id, now, |slot, turn| {
-            let record = slot
-                .subcalls
-                .last_mut()
+        self.update_started(lock, invocation_id, now, |_, turn, last| {
+            let mut record = last
                 .filter(|record| {
                     record.ordinal == ordinal && matches!(record.stage, SubcallStage::Dispatched)
                 })
                 .ok_or_else(|| transition(turn, "只能结算最后一条待结算的子调用"))?;
             record.stage = SubcallStage::Settled { outcome, effects };
-            Ok(())
+            Ok(((), Some(record)))
         })
     }
 
@@ -1089,7 +1095,7 @@ impl SessionStore {
         input: TerminalInput,
         now: Timestamp,
     ) -> Result<()> {
-        self.update_started(lock, input.invocation_id, now, |slot, turn| {
+        self.update_started(lock, input.invocation_id, now, |slot, turn, last| {
             if matches!(
                 input.terminal.result.payload,
                 ResultPayload::NotExecuted
@@ -1101,7 +1107,11 @@ impl SessionStore {
             slot.progress = SlotProgress::Terminal {
                 result: input.terminal.result,
             };
-            Ok(())
+            if last.is_some_and(|r| matches!(r.stage, SubcallStage::Dispatched)) {
+                validate::pending_subcall(&slot.progress)
+                    .map_err(|detail| transition(turn, detail))?;
+            }
+            Ok(((), None))
         })
     }
 
@@ -1110,9 +1120,13 @@ impl SessionStore {
         lock: &SessionExecutionLock,
         invocation_id: InvocationId,
         now: Timestamp,
-        update: impl FnOnce(&mut InvocationSlot, TurnId) -> Result<T>,
+        update: impl FnOnce(
+            &mut InvocationSlot,
+            TurnId,
+            Option<SubcallRecord>,
+        ) -> Result<(T, Option<SubcallRecord>)>,
     ) -> Result<T> {
-        self.write(lock, Selection::Invocation(invocation_id), |r, _| {
+        self.write(lock, Selection::Invocation(invocation_id), |r, tx| {
             let address = r
                 .index
                 .get(&invocation_id)
@@ -1136,8 +1150,13 @@ impl SessionStore {
             if !matches!(slot.progress, SlotProgress::Started) {
                 return Err(transition(key.turn_id, "只能更新已开始且尚未返回的调用"));
             }
-            let value = update(slot, key.turn_id)?;
-            validate::subcalls(slot).map_err(|detail| transition(key.turn_id, detail))?;
+            let mut table = tx.open_table(codec::SUBCALLS).map_err(codec::table_error)?;
+            let last = subcalls::last(&table, invocation_id)?;
+            let (value, changed) = update(slot, key.turn_id, last)?;
+            if let Some(record) = changed {
+                let key = subcalls::key(invocation_id, record.ordinal);
+                table.insert(key.as_slice(), codec::encode(&record)?.as_slice())?;
+            }
             *updated_at = now;
             r.nodes.insert((lock.session_id, node_id), step);
             r.touch(lock.session_id, now)?;

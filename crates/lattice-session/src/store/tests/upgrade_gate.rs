@@ -269,7 +269,7 @@ struct SessionProjection {
 #[derive(Serialize)]
 struct NodeProjection {
     id: NodeId,
-    node: Node,
+    node: Value,
 }
 
 #[derive(Serialize)]
@@ -283,6 +283,17 @@ struct TurnProjection {
 pub(super) struct BlobProjection {
     sha256: String,
     pub(super) bytes_hex: String,
+}
+
+// 夹具比较完整逻辑记录，包含从独立表读回的子调用。
+pub(super) fn project_node(node: &Node) -> Value {
+    let mut value = json!(node);
+    if let Node::Step { slots, .. } = node {
+        for (index, slot) in slots.iter().enumerate() {
+            value["slots"][index]["subcalls"] = json!(slot.subcalls);
+        }
+    }
+    value
 }
 
 pub(super) fn project_store(db: &SessionStore) -> StoreProjection {
@@ -332,7 +343,10 @@ pub(super) fn project_store(db: &SessionStore) -> StoreProjection {
                 }
                 Node::Root | Node::Step { .. } => {}
             }
-            nodes.push(NodeProjection { id, node });
+            nodes.push(NodeProjection {
+                id,
+                node: project_node(&node),
+            });
             if let Some(start) = row.turn_start {
                 let turn_id = start.turn_id;
                 turns.push(TurnProjection {

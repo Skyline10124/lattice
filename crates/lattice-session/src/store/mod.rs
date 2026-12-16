@@ -15,6 +15,7 @@ mod migrations;
 mod open;
 mod read;
 mod settings;
+mod subcalls;
 mod types;
 mod upgrade;
 mod validate;

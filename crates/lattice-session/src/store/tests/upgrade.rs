@@ -158,6 +158,7 @@ fn each_json(snapshot: &mut JsonStoreSnapshot, mut edit: impl FnMut(&mut Value))
         .values_mut()
         .chain(snapshot.session_settings.values_mut())
         .chain(snapshot.nodes.values_mut())
+        .chain(snapshot.subcalls.values_mut())
         .chain(snapshot.configs.values_mut())
         .chain(snapshot.turn_index.values_mut())
         .chain(snapshot.invocation_index.values_mut())
@@ -183,7 +184,7 @@ fn last_step(
 ) -> std::result::Result<(), String> {
     each_json(snapshot, |value| *value = value["stage"].take());
     snapshot.blob_meta = ctx.scan_blobs_meta()?;
-    Ok(())
+    migrations::migrate_v16_to_v17(snapshot, ctx)
 }
 
 fn fail_step(
@@ -273,10 +274,24 @@ fn downgrade(layout: &StateLayout) {
             }
         }};
     }
+    // 合成旧库也用 v16 的内联形状，完整保留夹具中的子调用。
+    let records = load_write(&tx).unwrap();
+    {
+        let mut nodes = tx.open_table(NODES).unwrap();
+        for ((session, node), value) in records.nodes {
+            let legacy = json!({"legacy": upgrade_gate::project_node(&value), "obsolete": true});
+            nodes
+                .insert(
+                    node_key(session, node).as_slice(),
+                    old_record(OLD, &legacy).as_slice(),
+                )
+                .unwrap();
+        }
+    }
     for def in [SESSIONS, SESSION_SETTINGS, CONFIGS, TURN_INDEX, INDEX] {
         rewrite!(def, as_str, true);
     }
-    rewrite!(NODES, as_slice, true);
+    tx.delete_table(SUBCALLS).unwrap();
     rewrite!(BLOBS, as_str, false);
     if OLD < 13 {
         tx.delete_table(BLOB_META).unwrap();
@@ -328,18 +343,22 @@ pub(super) fn raw_records(path: &std::path::Path) -> BTreeMap<String, RawTable> 
             );
         }
     }
-    let table = tx.open_table(NODES).unwrap();
-    out.insert(
-        "nodes".into(),
-        table
-            .iter()
-            .unwrap()
-            .map(|entry| {
-                let (key, value) = entry.unwrap();
-                (key.value().to_vec(), value.value().to_vec())
-            })
-            .collect(),
-    );
+    for def in [NODES, SUBCALLS] {
+        let Ok(table) = tx.open_table(def) else {
+            continue;
+        };
+        out.insert(
+            redb::TableHandle::name(&def).to_owned(),
+            table
+                .iter()
+                .unwrap()
+                .map(|entry| {
+                    let (key, value) = entry.unwrap();
+                    (key.value().to_vec(), value.value().to_vec())
+                })
+                .collect(),
+        );
+    }
     out
 }
 
@@ -718,6 +737,7 @@ fn v11_migration_only_adds_legacy_completed_reason() {
         sessions: untouched.clone(),
         session_settings: untouched.clone(),
         nodes,
+        subcalls: BTreeMap::new(),
         configs: untouched.clone(),
         turn_index: untouched.clone(),
         invocation_index: untouched.clone(),

@@ -359,9 +359,21 @@ fn overwrite_records(tx: &redb::WriteTransaction, r: &Records) {
     string_table!(TURN_INDEX, &r.turn_index);
     string_table!(INDEX, &r.index);
     {
+        let mut children = tx.open_table(SUBCALLS).unwrap();
+        children.retain(|_, _| false).unwrap();
         let mut t = tx.open_table(NODES).unwrap();
         t.retain(|_, _| false).unwrap();
         for ((s, n), v) in &r.nodes {
+            if let Node::Step { slots, .. } = v {
+                for slot in slots {
+                    for record in &slot.subcalls {
+                        let key = subcalls::key(slot.binding.invocation_id, record.ordinal);
+                        children
+                            .insert(key.as_slice(), bytes(record).as_slice())
+                            .unwrap();
+                    }
+                }
+            }
             t.insert(node_key(*s, *n).as_slice(), bytes(v).as_slice())
                 .unwrap();
         }

@@ -301,6 +301,8 @@ pub enum StepEnd {
 pub struct InvocationSlot {
     pub binding: InvocationBinding,
     pub progress: SlotProgress,
+    /// 明细从同一读事务的 subcalls 表装入，不随 Step 编码。
+    #[serde(skip)]
     pub subcalls: Vec<lattice_conversation::SubcallRecord>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

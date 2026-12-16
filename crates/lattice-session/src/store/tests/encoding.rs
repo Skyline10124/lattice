@@ -28,7 +28,7 @@ fn structured_result_wire() {
 }
 
 #[test]
-fn domain_types_v16_wire() {
+fn domain_types_v17_wire() {
     let settings_wire = json!({
         "node_names": ["local"],
         "profile": {
@@ -224,7 +224,7 @@ fn keys_versions_and_encoding() {
         let meta = read.tx.open_table(META).unwrap();
         assert_eq!(
             meta.get("store_format_version").unwrap().unwrap().value(),
-            b"\x00\x00\x00\x1016"
+            b"\x00\x00\x00\x1117"
         );
     }
     let (_lock, _calls) = running(&db, sid(1), tid(1), 1, 1);
