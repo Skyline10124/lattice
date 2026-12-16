@@ -3,6 +3,7 @@
 
 //! ADR 0014 模型上下文域公开 CLI 与端到端行为场景：
 //! - 多渠道 `session feed`、`session inspect`、`session context-op`、`session trigger`；
+//! - 助手回复后未追加输入时，再次 `trigger` 被拒绝，会话树和模型请求数保持不变；
 //! - 全部 7 种 `ContextEdit`（含 Anthropic 签名推理剥离、无 `rewind` 图片恢复、多工具调用编辑）；
 //! - `send`/`feed`/`context-op`/`trigger` 的 `--expected-position` 并发冲突保护。
 
@@ -66,7 +67,6 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         sequence(vec![
             SseScript::plain("首轮助手回复"),
             SseScript::plain("首次触发回复"),
-            SseScript::plain("带期望位点触发回复"),
         ]),
     );
     std::fs::write(world.project_dir().join("shot.png"), PNG_MAGIC).expect("写入 PNG 测试图失败");
@@ -253,7 +253,7 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         )
         .unwrap();
 
-        // 5. session trigger 基于归约后的多渠道上下文触发模型推理。
+        // 5. 用匹配的位点与 --model 触发归约后的多渠道上下文。
         let trigger_cmd = send
             .run_command(&[
                 "--json",
@@ -262,6 +262,10 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
                 &sid,
                 "--channel",
                 "cli/trigger",
+                "--model",
+                "local/ctx",
+                "--expected-position",
+                &op_node.to_string(),
             ])
             .expect("执行 session trigger 失败");
         evidence.record_command("session trigger 触发归约后推理", &trigger_cmd);
@@ -399,43 +403,34 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         )
         .unwrap();
 
-        let feed_cmd = send
-            .run_command(&["--json", "session", "feed", &sid, "请按编辑后的历史继续"])
-            .expect("触发前追加用户输入失败");
-        evidence.record_command("触发前追加用户输入", &feed_cmd);
-        require(feed_cmd.is_clean_exit(0), "触发前 feed 应退出 0").unwrap();
-
-        // 使用最新位点 + --model 调用 trigger（验证 configure_once + expected_settings + expected_position 路径）。
-        let cur_inspect_cmd = send
-            .run_command(&["--json", "session", "inspect", &sid])
-            .expect("查询最新位点失败");
-        let cur_pos = serde_json::from_slice::<Value>(&cur_inspect_cmd.stdout).unwrap()["position"]
-            .as_u64()
-            .unwrap();
-        let cur_pos_arg = cur_pos.to_string();
-        let matched_trigger_cmd = send
-            .run_command(&[
-                "--json",
-                "session",
-                "trigger",
-                &sid,
-                "--model",
-                "local/ctx",
-                "--expected-position",
-                &cur_pos_arg,
-            ])
-            .expect("执行匹配位点 trigger 失败");
-        evidence.record_command(
-            "匹配位点与 --model 的 session trigger",
-            &matched_trigger_cmd,
+        // 7. 助手已经回复，未追加输入时再次 trigger 应在接受前被拒绝。
+        let session_log = || {
+            let cmd = send
+                .run_command(&["--json", "session", "log", &sid])
+                .expect("查询会话树失败");
+            assert!(cmd.is_clean_exit(0), "查询会话树应退出 0");
+            serde_json::from_slice::<Value>(&cmd.stdout).expect("会话树应为 JSON")
+        };
+        let before = session_log();
+        let repeated = execution(
+            send.run_command(&["--json", "session", "trigger", &sid])
+                .expect("再次执行 trigger 失败"),
         );
-        let matched_trigger = accepted(matched_trigger_cmd).unwrap();
+        evidence.record_command("助手回复后无新输入再次触发", &repeated.command);
+        assert_clean_send(&repeated).unwrap();
+        let rejection = repeated.rejection().expect("无新输入时应返回 rejected");
         require(
-            matched_trigger.is_clean_exit(0)
-                && matched_trigger.reply_text() == "带期望位点触发回复",
-            "匹配当前位点的 trigger 应成功完成",
+            repeated.is_clean_exit(2) && rejection.kind == "bad_request",
+            format!("再次触发应因末尾为助手步骤被拒绝：{rejection:?}"),
         )
         .unwrap();
+        let after = session_log();
+        assert_eq!(
+            after["session"]["current"], before["session"]["current"],
+            "拒绝后当前位置应保持不变"
+        );
+        assert_eq!(after["nodes"], before["nodes"], "拒绝后会话节点应保持不变");
+        assert_eq!(server.captured_requests().len(), 2, "拒绝后不得请求模型");
 
         let log_cmd = send
             .run_command(&["session", "log", &sid])
@@ -455,7 +450,7 @@ fn context_domain_feed_inspect_edits_trigger_and_expected_position() {
         server
             .shutdown(spec.step_timeout())
             .expect("关闭假模型服务失败");
-        record_session(&send, &mut evidence, &sid, json!({"requests": 3}));
+        record_session(&send, &mut evidence, &sid, json!({"requests": 2}));
     }));
     finish_recorded(evidence, checked);
 }
