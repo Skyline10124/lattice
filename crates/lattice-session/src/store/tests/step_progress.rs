@@ -8,6 +8,7 @@ fn progress_conclusions_and_stop_precedence() {
     let (_d, _l, db) = store();
     let (_lock, calls) = running(&db, sid(1), tid(1), 2, 1);
     let registered = InvocationSlot {
+        subcalls: vec![],
         binding: calls.bindings[0].clone(),
         progress: SlotProgress::Registered,
     };
@@ -33,10 +34,12 @@ fn progress_conclusions_and_stop_precedence() {
         ok_reply(),
         failed_reply("execution_failed"),
         ToolReply::Cancelled,
+        ToolReply::Deadline,
         ToolReply::Indeterminate,
     ] {
         let term = terminal(&calls.bindings[0], reply.clone());
         let slot = InvocationSlot {
+            subcalls: vec![],
             binding: calls.bindings[0].clone(),
             progress: SlotProgress::Terminal {
                 result: term.result.clone(),
@@ -50,6 +53,7 @@ fn progress_conclusions_and_stop_precedence() {
         ] {
             let expected = match &reply {
                 ToolReply::Cancelled => Some(StopCause::Cancelled),
+                ToolReply::Deadline => Some(StopCause::Deadline),
                 ToolReply::Indeterminate => Some(StopCause::InvocationIndeterminate {
                     invocation_id: iid(1),
                 }),
@@ -288,7 +292,9 @@ fn every_commit_reopens_with_read_only_conclusions() {
                 first.outcome,
                 if cut == 5 {
                     ToolResultOutcome::NotExecuted
-                } else if cut == 6 || cut == 8 {
+                } else if cut == 8 {
+                    ToolResultOutcome::Cancelled
+                } else if cut == 6 {
                     ToolResultOutcome::Indeterminate
                 } else {
                     ToolResultOutcome::Succeeded
@@ -456,6 +462,7 @@ fn ordered_terminal_causes() {
     }
     for (reply, expected_outcome) in [
         (ToolReply::Cancelled, PublicTurnOutcome::Cancelled),
+        (ToolReply::Deadline, PublicTurnOutcome::Failed),
         (ToolReply::Indeterminate, PublicTurnOutcome::Failed),
     ] {
         let (_dir, _layout, db) = store();

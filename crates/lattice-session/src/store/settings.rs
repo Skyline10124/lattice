@@ -23,6 +23,7 @@ pub struct EffectiveProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSettings {
+    pub node_names: Vec<String>,
     pub profile: EffectiveProfile,
     pub system_prompt: Option<String>,
     pub model: Option<ModelRef>,
@@ -54,6 +55,7 @@ impl SessionSettings {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(config: &super::FrozenTurnConfig) -> Self {
         Self {
+            node_names: vec![],
             profile: EffectiveProfile {
                 agent_name: config.agent_name.clone(),
                 description: None,
@@ -93,6 +95,7 @@ mod tests {
 
     fn base_settings() -> SessionSettings {
         SessionSettings {
+            node_names: vec![],
             profile: EffectiveProfile {
                 agent_name: AgentName::parse("coder").expect("解析测试 AgentName"),
                 description: Some("编码助手".to_string()),

@@ -556,12 +556,19 @@ fn cross_project_operator_lifecycle_cursor_and_payload_isolation() {
                 assert!(out.is_clean_exit(2));
             }
             let closed = stage(&world, &spec, &mut evidence, sid, &turn);
-            // 已进入启动态的调用没有确定结果：崩溃时是未取得结果，取消时是执行器返回的已取消。
-            assert_eq!(closed["steps"][0]["slots"][0]["outcome"], "indeterminate");
-            assert_eq!(
-                closed["steps"][0]["slots"][0]["reason"],
-                json!({"kind":"indeterminate","value":if crash { "no_result" } else { "cancelled" }})
-            );
+            let first = &closed["steps"][0]["slots"][0];
+            if crash {
+                assert_eq!(first["progress"]["state"], "started");
+                assert_eq!(first["outcome"], "indeterminate");
+                assert_eq!(
+                    first["reason"],
+                    json!({"kind":"indeterminate","value":"no_result"})
+                );
+            } else {
+                assert_eq!(first["progress"]["state"], "terminal");
+                assert_eq!(first["outcome"], "cancelled");
+                assert!(first["reason"].is_null());
+            }
             assert_eq!(
                 closed["steps"][0]["end"]["cause"]["cause"],
                 if crash { "process_exit" } else { "cancelled" }
@@ -606,7 +613,13 @@ fn cross_project_operator_lifecycle_cursor_and_payload_isolation() {
             .collect();
         assert_eq!(
             outcomes,
-            BTreeSet::from(["succeeded", "failed", "not_executed", "indeterminate"])
+            BTreeSet::from([
+                "succeeded",
+                "failed",
+                "not_executed",
+                "indeterminate",
+                "cancelled"
+            ])
         );
         for (turn_list, expected_sid) in [
             (alpha_turns.as_slice(), sid),
@@ -2403,9 +2416,10 @@ fn cancelled_slot_live_and_crash_share_ordered_closure() {
                 orphan_before = Some(orphan.clone());
                 assert_eq!(orphan["summary"]["outcome"], "cancelled");
                 assert_eq!(orphan["summary"]["progress"]["progress"], "executing");
+                assert_eq!(orphan["steps"][1]["slots"][1]["outcome"], "cancelled");
                 assert_eq!(
-                    orphan["steps"][1]["slots"][1]["reason"],
-                    json!({"kind":"indeterminate","value":"cancelled"})
+                    orphan["steps"][1]["slots"][1]["progress"]["state"],
+                    "terminal"
                 );
                 assert_eq!(
                     orphan["steps"][1]["slots"][2]["progress"]["state"],
@@ -2449,11 +2463,9 @@ fn cancelled_slot_live_and_crash_share_ordered_closure() {
             let slots = state["slots"].as_array().unwrap();
             assert_eq!(slots.len(), 3);
             assert_eq!(slots[0], running["steps"][1]["slots"][0]);
-            assert_eq!(slots[1]["outcome"], "indeterminate");
-            assert_eq!(
-                slots[1]["reason"],
-                json!({"kind":"indeterminate","value":"cancelled"})
-            );
+            assert_eq!(slots[1]["progress"]["state"], "terminal");
+            assert_eq!(slots[1]["outcome"], "cancelled");
+            assert!(slots[1]["reason"].is_null());
             assert_eq!(slots[2]["outcome"], "not_executed");
             assert!(slots[2]["reason"].is_null());
             // 实时取消与崩溃恢复后都停在第二步：用户消息与两个步骤各占一条条目，末端步骤带结局。

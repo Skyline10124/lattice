@@ -250,6 +250,15 @@ fn running(
     (lock, calls)
 }
 
+fn dispatch() -> lattice_conversation::SubcallDispatch {
+    lattice_conversation::SubcallDispatch::new(
+        "本地".into(),
+        "fs".into(),
+        "read".into(),
+        &json!({"path":"a"}),
+    )
+}
+
 fn ok_reply() -> ToolReply {
     ToolReply::Succeeded(json!({"secret-result": 42}))
 }

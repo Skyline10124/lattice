@@ -17,8 +17,9 @@ use lattice_context::{
 use lattice_conversation::{
     BoundToolCall, CostEstimate, CostSummary, FinishReason, FinishReasonKind, IndeterminateCause,
     MessagePart, MessageRole, MessageSemantic, ModelMessageAddress, NativeMessage, ReplayOrigin,
-    ResultPayload, SessionId, StepContent, StoredToolResult, SuccessContent, TokenSummary,
-    TokenUsage, ToolResultOutcome, TurnId, UsageCompleteness, UsageSummary,
+    ResultPayload, SessionId, StepContent, StoredToolResult, SubcallEffects, SubcallOutcome,
+    SubcallRecord, SubcallStage, SuccessContent, TokenSummary, TokenUsage, ToolResultOutcome,
+    TurnId, UsageCompleteness, UsageSummary,
 };
 use lattice_session::store::{
     AttemptDetail, AttemptEnd, AttemptEndDetail, AttemptProgressDetail, BindingIdentity,
@@ -177,6 +178,7 @@ struct SlotFixture {
     invocation_id: lattice_conversation::InvocationId,
     binding: BindingIdentity,
     state: SlotStateFixture,
+    subcalls: Vec<SubcallRecord>,
 }
 
 struct StepSpec {
@@ -341,6 +343,16 @@ fn hand_project_slot(slot: &SlotFixture) -> (SlotDetail, StoredToolResult) {
                         MaterialSummary::NoContent,
                     )
                 }
+                ResultPayload::Cancelled => (
+                    ToolResultOutcome::Cancelled,
+                    None,
+                    MaterialSummary::NoContent,
+                ),
+                ResultPayload::Deadline => (
+                    ToolResultOutcome::Deadline,
+                    None,
+                    MaterialSummary::NoContent,
+                ),
                 ResultPayload::NotExecuted => {
                     panic!("持久 Terminal 槽位不得存放 NotExecuted（未执行由 Registered 槽位表达）")
                 }
@@ -361,6 +373,7 @@ fn hand_project_slot(slot: &SlotFixture) -> (SlotDetail, StoredToolResult) {
 
     (
         SlotDetail {
+            subcalls: slot.subcalls.clone(),
             invocation_id: slot.invocation_id,
             binding: slot.binding.clone(),
             progress,
@@ -434,9 +447,8 @@ fn hand_effective_step_end(progress: &StepProgress, slots: &[SlotFixture]) -> St
         StepProgress::Executing => {
             let slot_cause = slots.iter().find_map(|slot| match &slot.state {
                 SlotStateFixture::Terminal(result) => match &result.payload {
-                    ResultPayload::Indeterminate(IndeterminateCause::Cancelled) => {
-                        Some(StopCause::Cancelled)
-                    }
+                    ResultPayload::Deadline => Some(StopCause::Deadline),
+                    ResultPayload::Cancelled => Some(StopCause::Cancelled),
                     ResultPayload::Indeterminate(IndeterminateCause::Reported) => {
                         Some(StopCause::InvocationIndeterminate {
                             invocation_id: slot.invocation_id,
@@ -937,6 +949,7 @@ pub(super) fn scenario_success_tool_then_finish() -> BuiltScenario {
     let binding =
         binding_identity_for_call(&call, "builtin:read_file@v1", ARGS_CARGO_TOML_DIGEST_HEX);
     let slot = SlotFixture {
+        subcalls: vec![],
         invocation_id: call.invocation_id,
         binding,
         state: SlotStateFixture::Terminal(StoredToolResult {
@@ -1057,6 +1070,7 @@ pub(super) fn scenario_tool_failed() -> BuiltScenario {
     let binding =
         binding_identity_for_call(&call, "builtin:read_file@v1", ARGS_MISSING_TXT_DIGEST_HEX);
     let failed_slot = SlotFixture {
+        subcalls: vec![],
         invocation_id: call.invocation_id,
         binding,
         state: SlotStateFixture::Terminal(StoredToolResult {
@@ -1119,11 +1133,35 @@ pub(super) fn scenario_tool_failed() -> BuiltScenario {
     })
 }
 
-/// 场景 4：用户取消（槽位 0 取消终止、槽位 1 仍为 `Registered`/`NotExecuted`，Step 以 `Stop { Cancelled }` 关闭）。
+/// 首个调用取消或超时，后续槽位留在登记阶段。
 pub(super) fn scenario_cancelled() -> BuiltScenario {
+    stopped_tool(
+        ResultPayload::Cancelled,
+        SubcallOutcome::Cancelled,
+        StopCause::Cancelled,
+    )
+}
+
+pub(super) fn scenario_deadline() -> BuiltScenario {
+    stopped_tool(
+        ResultPayload::Deadline,
+        SubcallOutcome::Deadline,
+        StopCause::Deadline,
+    )
+}
+
+fn stopped_tool(
+    payload: ResultPayload,
+    outcome: SubcallOutcome,
+    cause: StopCause,
+) -> BuiltScenario {
     let call_0 = bound_call_sleep_cmd(turn_id_1(), 0, 0, invocation_id_1());
     let call_1 = bound_call_read_cargo(turn_id_1(), 0, 1, invocation_id_2(), None);
     let slot_0 = SlotFixture {
+        subcalls: vec![super::conversation::subcall(SubcallStage::Settled {
+            outcome,
+            effects: SubcallEffects::Unavailable,
+        })],
         invocation_id: call_0.invocation_id,
         binding: binding_identity_for_call(
             &call_0,
@@ -1133,10 +1171,11 @@ pub(super) fn scenario_cancelled() -> BuiltScenario {
         state: SlotStateFixture::Terminal(StoredToolResult {
             invocation_id: invocation_id_1(),
             name: "run_shell".to_owned(),
-            payload: ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+            payload,
         }),
     };
     let slot_1 = SlotFixture {
+        subcalls: vec![],
         invocation_id: call_1.invocation_id,
         binding: binding_identity_for_call(
             &call_1,
@@ -1166,9 +1205,7 @@ pub(super) fn scenario_cancelled() -> BuiltScenario {
         user_parts: user_text_parts("运行耗时命令后读取配置"),
         steps: vec![StepSpec {
             progress: StepProgress::Closed {
-                end: StepEnd::Stop {
-                    cause: StopCause::Cancelled,
-                },
+                end: StepEnd::Stop { cause },
             },
             attempts: vec![completed_attempt(
                 FinishReason::tool_calls(),
@@ -1219,6 +1256,7 @@ pub(super) fn scenario_orphan_executing() -> BuiltScenario {
     let call_0 = bound_call_read_cargo(turn_id_2(), 0, 0, invocation_id_1(), Some("call_exec_0"));
     let call_1 = bound_call_read_missing(turn_id_2(), 0, 1, invocation_id_2());
     let slot_0 = SlotFixture {
+        subcalls: vec![],
         invocation_id: call_0.invocation_id,
         binding: binding_identity_for_call(
             &call_0,
@@ -1232,6 +1270,7 @@ pub(super) fn scenario_orphan_executing() -> BuiltScenario {
         }),
     };
     let slot_1 = SlotFixture {
+        subcalls: vec![],
         invocation_id: call_1.invocation_id,
         binding: binding_identity_for_call(
             &call_1,
@@ -1277,6 +1316,7 @@ pub(super) fn scenario_orphan_executing() -> BuiltScenario {
 pub(super) fn scenario_indeterminate_no_result() -> BuiltScenario {
     let call = bound_call_sleep_cmd(turn_id_3(), 0, 0, invocation_id_1());
     let started_slot = SlotFixture {
+        subcalls: vec![],
         invocation_id: call.invocation_id,
         binding: binding_identity_for_call(
             &call,

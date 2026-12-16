@@ -7,7 +7,8 @@ use lattice_conversation::{
     BoundToolCall, CostEstimate, CostSummary, Effort, FinishReason, FinishReasonKind,
     ImageMediaType, ImageRef, IndeterminateCause, InputModality, InvocationId, MessagePart,
     MessageRole, MessageSemantic, ModelMessageAddress, NativeMessage, OpaqueProviderState,
-    Protocol, ReplayOrigin, ResultPayload, SuccessContent, TokenSummary, TokenUsage,
+    Protocol, ReplayOrigin, ResultPayload, SubcallChange, SubcallEffect, SubcallEffects,
+    SubcallOutcome, SubcallRecord, SubcallStage, SuccessContent, TokenSummary, TokenUsage,
     ToolCallAddress, ToolCallValidation, ToolError, ToolResultOutcome, TurnId, UsageCompleteness,
 };
 use serde_json::json;
@@ -157,7 +158,71 @@ pub(super) fn image_ref_sample() -> ImageRef {
     }
 }
 
+fn effect() -> SubcallEffect {
+    SubcallEffect {
+        handle: "fs".into(),
+        kind: "file".into(),
+        changes: vec![SubcallChange {
+            target: "a.txt".into(),
+            action: "write".into(),
+            residue: "present".into(),
+        }],
+    }
+}
+
+pub(super) fn subcall(stage: SubcallStage) -> SubcallRecord {
+    SubcallRecord {
+        ordinal: 0,
+        node_name: "local".into(),
+        handle: "fs".into(),
+        method: "write".into(),
+        arguments_preview: r#"{"path":"a.txt"}"#.into(),
+        arguments_bytes: 16,
+        stage,
+    }
+}
+
 pub(super) fn register(book: &mut CaseBook) {
+    let settled = SubcallStage::Settled {
+        outcome: SubcallOutcome::Succeeded {
+            content_bytes: Some(12),
+        },
+        effects: SubcallEffects::Complete {
+            entries: vec![effect()],
+        },
+    };
+    book.insert_struct_pair(
+        "subcall_record",
+        &subcall(settled.clone()),
+        &subcall(SubcallStage::Dispatched),
+    );
+    enum_fragments!(book, "subcall_stage", SubcallStage {
+        ("dispatched", SubcallStage::Dispatched => SubcallStage::Dispatched),
+        ("settled", SubcallStage::Settled {..} => settled),
+    });
+    enum_fragments!(book, "subcall_outcome", SubcallOutcome {
+        ("succeeded", SubcallOutcome::Succeeded {..} => SubcallOutcome::Succeeded {content_bytes: Some(12)}),
+        ("failed", SubcallOutcome::Failed {..} => SubcallOutcome::Failed {error: Some(tool_error_not_found())}),
+        ("cancelled", SubcallOutcome::Cancelled => SubcallOutcome::Cancelled),
+        ("deadline", SubcallOutcome::Deadline => SubcallOutcome::Deadline),
+        ("indeterminate", SubcallOutcome::Indeterminate => SubcallOutcome::Indeterminate),
+    });
+    book.insert(
+        "fragment/subcall_outcome/succeeded_expired",
+        &SubcallOutcome::Succeeded {
+            content_bytes: None,
+        },
+    );
+    book.insert(
+        "fragment/subcall_outcome/failed_expired",
+        &SubcallOutcome::Failed { error: None },
+    );
+    enum_fragments!(book, "subcall_effects", SubcallEffects {
+        ("complete", SubcallEffects::Complete {..} => SubcallEffects::Complete {entries: vec![]}),
+        ("truncated", SubcallEffects::Truncated {..} => SubcallEffects::Truncated {entries: vec![effect()]}),
+        ("unavailable", SubcallEffects::Unavailable => SubcallEffects::Unavailable),
+    });
+
     enum_fragments!(book, "finish_reason_kind", FinishReasonKind {
         ("stop", FinishReasonKind::Stop => FinishReasonKind::Stop),
         ("tool_calls", FinishReasonKind::ToolCalls => FinishReasonKind::ToolCalls),
@@ -329,6 +394,8 @@ pub(super) fn register(book: &mut CaseBook) {
         book,
         "tool_result_outcome",
         ToolResultOutcome {
+            ("cancelled", ToolResultOutcome::Cancelled => ToolResultOutcome::Cancelled),
+            ("deadline", ToolResultOutcome::Deadline => ToolResultOutcome::Deadline),
             ("succeeded", ToolResultOutcome::Succeeded => ToolResultOutcome::Succeeded),
             ("failed", ToolResultOutcome::Failed => ToolResultOutcome::Failed),
             ("not_executed", ToolResultOutcome::NotExecuted => ToolResultOutcome::NotExecuted),
@@ -341,7 +408,6 @@ pub(super) fn register(book: &mut CaseBook) {
         "indeterminate_cause",
         IndeterminateCause {
             ("no_result", IndeterminateCause::NoResult => IndeterminateCause::NoResult),
-            ("cancelled", IndeterminateCause::Cancelled => IndeterminateCause::Cancelled),
             ("reported", IndeterminateCause::Reported => IndeterminateCause::Reported),
         }
     );
@@ -359,6 +425,8 @@ pub(super) fn register(book: &mut CaseBook) {
         book,
         "result_payload",
         ResultPayload {
+            ("cancelled", ResultPayload::Cancelled => ResultPayload::Cancelled),
+            ("deadline", ResultPayload::Deadline => ResultPayload::Deadline),
             (
                 "succeeded",
                 ResultPayload::Succeeded(_) => ResultPayload::Succeeded(success_content_json_sample())

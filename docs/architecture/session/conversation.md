@@ -20,7 +20,16 @@ Tool 参数整理为规范 JSON 对象并计算摘要。有效调用要求参数
 
 空串、数组、标量与畸形 JSON 都不能作为 Tool 参数。被拒绝的尝试不产生可执行调用或 InvocationId，它的助手正文也不作为成功消息。超限的批次不截断为可执行批次。这些限制让每个调用槽位始终对应一条完整有效的回复。
 
-工具结果按结局保存载荷：成功输出按保存上限存正文或 `OutputTooLarge` 摘要；失败为 `ToolError { code, message }`，`code` 是字符串形式的机器错误码（[ADR 0009](../../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)）；不确定结果保存原因；未执行的结果没有载荷。它们投影给模型的形式见[调用槽位](steps.md#调用槽位)。
+每次工具调用有六种可能的结局，投影形式见[调用槽位](steps.md#调用槽位)。
+
+| 结局 | 载荷 |
+| --- | --- |
+| Succeeded | 完整 JSON 或超出保存上限时的 `OutputTooLarge` 摘要与长度 |
+| Failed | `ToolError { code, message }`，其中 `code` 是字符串形式的机器错误码 |
+| Cancelled、Deadline、NotExecuted | 无 |
+| Indeterminate | 原因 `NoResult` 或 `Reported` |
+
+`ReplaceToolResult` 只适用于 Succeeded 和 Failed。
 
 ### 用户图片与单轮输入规范化
 

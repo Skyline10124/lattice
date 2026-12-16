@@ -1108,7 +1108,10 @@ fn apply_edit<T: EditTarget>(
                         code: err.code.clone(),
                         message: text.as_str().to_owned(),
                     }),
-                    ResultPayload::NotExecuted | ResultPayload::Indeterminate(_) => {
+                    ResultPayload::Cancelled
+                    | ResultPayload::Deadline
+                    | ResultPayload::NotExecuted
+                    | ResultPayload::Indeterminate(_) => {
                         return Err(ContextError::ToolResultNotReplaceable {
                             invocation: *invocation,
                             outcome: result.payload.outcome(),

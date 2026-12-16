@@ -611,6 +611,7 @@ async fn first_acceptance_reopens_with_frozen_facts_and_used_turn_conflicts() {
     let session_id = sid();
     let turn_profile = crate::profile::TurnProfile::from_loaded(&loaded_profile);
     let settings = lattice_session::store::SessionSettings {
+        node_names: vec![],
         profile: turn_profile.effective,
         system_prompt: turn_profile.system_prompt,
         model: loaded_profile.profile.agent.model,
@@ -1012,7 +1013,7 @@ async fn unlisted_tool_name_closes_step_with_invalid_batch() {
 }
 
 #[tokio::test]
-async fn executor_deadline_after_started_leaves_slot_started_no_result_and_skips_rest() {
+async fn executor_deadline_records_terminal_and_skips_rest() {
     use super::super::test_support::{happy_events, setup_fixture};
     use lattice_agent::testing::FakeStreamingLlmClient;
     use lattice_conversation::ToolResultOutcome;
@@ -1060,12 +1061,9 @@ async fn executor_deadline_after_started_leaves_slot_started_no_result_and_skips
     );
     let slots = &detail.steps[0].slots;
     assert_eq!(slots.len(), 2);
-    assert_eq!(slots[0].progress, SlotState::Started);
-    assert_eq!(slots[0].outcome, ToolResultOutcome::Indeterminate);
-    assert_eq!(
-        slots[0].reason,
-        Some(SlotReason::Indeterminate(IndeterminateCause::NoResult))
-    );
+    assert!(matches!(slots[0].progress, SlotState::Terminal { .. }));
+    assert_eq!(slots[0].outcome, ToolResultOutcome::Deadline);
+    assert_eq!(slots[0].reason, None);
     assert_eq!(slots[1].progress, SlotState::Registered);
     assert_eq!(slots[1].outcome, ToolResultOutcome::NotExecuted);
     assert_eq!(slots[1].reason, None);
@@ -1077,16 +1075,18 @@ async fn executor_cancelled_and_indeterminate_outcomes_stop_batch_and_record_ter
     use lattice_agent::testing::FakeStreamingLlmClient;
     use lattice_conversation::ToolResultOutcome;
 
-    for (outcome, expected_turn, expected_reason) in [
+    for (outcome, expected_turn, expected_slot, expected_reason) in [
         (
             crate::ToolOutcome::Cancelled,
             PublicTurnOutcome::Cancelled,
-            SlotReason::Indeterminate(IndeterminateCause::Cancelled),
+            ToolResultOutcome::Cancelled,
+            None,
         ),
         (
             crate::ToolOutcome::Indeterminate,
             PublicTurnOutcome::Failed,
-            SlotReason::Indeterminate(IndeterminateCause::Reported),
+            ToolResultOutcome::Indeterminate,
+            Some(SlotReason::Indeterminate(IndeterminateCause::Reported)),
         ),
     ] {
         let llm = Arc::new(
@@ -1109,8 +1109,8 @@ async fn executor_cancelled_and_indeterminate_outcomes_stop_batch_and_record_ter
         let slots = &detail.steps[0].slots;
         assert_eq!(slots.len(), 2);
         assert!(matches!(slots[0].progress, SlotState::Terminal { .. }));
-        assert_eq!(slots[0].outcome, ToolResultOutcome::Indeterminate);
-        assert_eq!(slots[0].reason, Some(expected_reason));
+        assert_eq!(slots[0].outcome, expected_slot);
+        assert_eq!(slots[0].reason, expected_reason);
         assert_eq!(slots[1].progress, SlotState::Registered);
         assert_eq!(slots[1].outcome, ToolResultOutcome::NotExecuted);
         if expected_turn == PublicTurnOutcome::Cancelled {
@@ -1367,11 +1367,11 @@ mod fake_tools_tests {
             PublicTurnOutcome::Cancelled
         );
         assert_eq!(
-            cancelled_detail.steps[0].slots[0].reason,
-            Some(SlotReason::Indeterminate(IndeterminateCause::Cancelled))
+            cancelled_detail.steps[0].slots[0].outcome,
+            lattice_conversation::ToolResultOutcome::Cancelled
         );
 
-        // 2. 阻塞期间触发轮次 deadline -> 返回 Deadline，槽位保持 Started / NoResult。
+        // 2. 阻塞期间触发轮次 deadline -> 写入 Deadline 终态。
         let llm_deadline = Arc::new(
             FakeStreamingLlmClient::builder()
                 .push_events(tool_call_events(&[
@@ -1398,10 +1398,13 @@ mod fake_tools_tests {
                 cause: StopCause::Deadline
             }
         );
-        assert_eq!(dl_detail.steps[0].slots[0].progress, SlotState::Started);
+        assert!(matches!(
+            dl_detail.steps[0].slots[0].progress,
+            SlotState::Terminal { .. }
+        ));
         assert_eq!(
-            dl_detail.steps[0].slots[0].reason,
-            Some(SlotReason::Indeterminate(IndeterminateCause::NoResult))
+            dl_detail.steps[0].slots[0].outcome,
+            lattice_conversation::ToolResultOutcome::Deadline
         );
         assert_eq!(dl_detail.steps[0].slots[1].progress, SlotState::Registered);
     }

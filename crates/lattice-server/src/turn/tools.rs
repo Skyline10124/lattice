@@ -25,8 +25,7 @@ pub struct ToolSpec {
 
 /// 单次已开始调用的执行结果。
 ///
-/// [`ToolOutcome::Deadline`] 表示本次执行因轮次 `deadline` 中止，协调层不提交终态槽位，
-/// 直接关闭当前 Step，使该槽位保持持久 `Started` 并按 `Indeterminate(NoResult)` 读出。
+/// 协调层将五种结局都写入槽位终态，包括取消和超时。
 // 生产默认执行器仅返回 Indeterminate，其余变体由协议匹配与测试/假工具接缝构造。
 #[cfg_attr(
     not(any(test, feature = "test-utils", feature = "test-fake-tools")),

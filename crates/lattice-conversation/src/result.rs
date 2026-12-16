@@ -29,10 +29,8 @@ pub fn tool_content_digest(canonical_content: &str) -> [u8; 32] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndeterminateCause {
-    /// Step 停止或进程退出时尚未取得结果，由关闭事务补写。
+    /// Step 停止或进程退出时尚未取得结果，由阶段推导。
     NoResult,
-    /// 执行器返回取消。
-    Cancelled,
     /// 执行器报告结果不确定。
     Reported,
 }
@@ -55,6 +53,8 @@ pub enum ResultPayload {
     Succeeded(SuccessContent),
     /// 执行器返回 `ToolError`。
     Failed(ToolError),
+    Cancelled,
+    Deadline,
     /// 从未交给执行器。不带原因：为什么停记在 Step 的结束原因里。
     NotExecuted,
     /// 已越过 Started，效果未知。
@@ -65,6 +65,8 @@ impl ResultPayload {
         match self {
             Self::Succeeded(_) => ToolResultOutcome::Succeeded,
             Self::Failed(_) => ToolResultOutcome::Failed,
+            Self::Cancelled => ToolResultOutcome::Cancelled,
+            Self::Deadline => ToolResultOutcome::Deadline,
             Self::NotExecuted => ToolResultOutcome::NotExecuted,
             Self::Indeterminate(_) => ToolResultOutcome::Indeterminate,
         }
@@ -147,6 +149,7 @@ macro_rules! redacted_debug { ($($ty:ty),+ $(,)?) => {$ (
         }
     }
 )+}; }
+pub(crate) use redacted_debug;
 redacted_debug!(StoredToolResult, ResultPayload, SuccessContent, StepContent);
 
 #[cfg(test)]

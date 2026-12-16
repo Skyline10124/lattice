@@ -114,6 +114,7 @@ pub(super) fn setup_fixture(llm: Arc<dyn LlmClient>, enabled_tools: &[&str]) -> 
     let session_id = lattice_local::new_session_id();
     let turn_profile = crate::profile::TurnProfile::from_loaded(&loaded_profile);
     let settings = lattice_session::store::SessionSettings {
+        node_names: vec![],
         profile: turn_profile.effective,
         system_prompt: turn_profile.system_prompt,
         model: loaded_profile.profile.agent.model,

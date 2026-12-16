@@ -534,7 +534,7 @@ pub(crate) async fn run_coordinator_saga(
                         super::tools::ToolOutcome::Failed(error) => Ok(ToolReply::Failed(error)),
                         super::tools::ToolOutcome::Cancelled => Ok(ToolReply::Cancelled),
                         super::tools::ToolOutcome::Indeterminate => Ok(ToolReply::Indeterminate),
-                        super::tools::ToolOutcome::Deadline => Err(DispatchStop::Deadline),
+                        super::tools::ToolOutcome::Deadline => Ok(ToolReply::Deadline),
                     }
                 }
                 Err(cause) => Err(if cause == StopCause::Cancelled {

@@ -57,6 +57,11 @@ pub(super) const REGISTRY: &[VersionStep] = &[
         to: 15,
         transition: VersionTransition::Migrate(migrate_v14_to_v15),
     },
+    VersionStep {
+        from: 15,
+        to: 16,
+        transition: VersionTransition::Migrate(migrate_v15_to_v16),
+    },
 ];
 
 fn migrate_v11_to_v12(
@@ -174,6 +179,61 @@ fn migrate_v14_to_v15(
                     end.insert("partial_text".into(), serde_json::Value::Null);
                 }
                 _ => return Err("ended 尝试的 end 标签无效".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 旧槽位没有子调用，取消由不确定原因转为独立结局。
+fn migrate_v15_to_v16(
+    snapshot: &mut JsonStoreSnapshot,
+    _ctx: &upgrade::MigrationContext<'_>,
+) -> std::result::Result<(), String> {
+    use serde_json::{Value, json};
+    for settings in snapshot.session_settings.values_mut() {
+        let settings = settings.as_object_mut().ok_or("会话设置不是对象")?;
+        if settings.insert("node_names".into(), json!([])).is_some() {
+            return Err("旧会话设置含有 node_names 字段".into());
+        }
+    }
+    for node in snapshot.nodes.values_mut() {
+        match node.get("kind").and_then(Value::as_str) {
+            Some("root" | "input" | "context_op") => continue,
+            Some("step") => {}
+            _ => return Err("节点的 kind 标签无效".into()),
+        }
+        let slots = node
+            .get_mut("slots")
+            .and_then(Value::as_array_mut)
+            .ok_or("步骤缺少 slots 数组")?;
+        for slot in slots {
+            let slot = slot.as_object_mut().ok_or("调用槽位不是对象")?;
+            if slot.insert("subcalls".into(), json!([])).is_some() {
+                return Err("旧槽位含有 subcalls 字段".into());
+            }
+            let progress = slot
+                .get_mut("progress")
+                .and_then(Value::as_object_mut)
+                .ok_or("槽位缺少 progress 对象")?;
+            match progress.get("progress").and_then(Value::as_str) {
+                Some("registered" | "started") => continue,
+                Some("terminal") => {}
+                _ => return Err("槽位的 progress 标签无效".into()),
+            }
+            let payload = progress
+                .get_mut("result")
+                .and_then(|result| result.get_mut("payload"))
+                .ok_or("槽位终态缺少结果载荷")?;
+            match payload.get("outcome").and_then(Value::as_str) {
+                Some("succeeded" | "failed") => {}
+                Some("indeterminate")
+                    if *payload == json!({"outcome":"indeterminate","payload":"cancelled"}) =>
+                {
+                    *payload = json!({"outcome":"cancelled"});
+                }
+                Some("indeterminate") if payload["payload"] == "reported" => {}
+                _ => return Err("旧槽位终态的结局无效".into()),
             }
         }
     }

@@ -303,10 +303,8 @@ fn tool_reply_mapping_and_privacy() {
                 message: "private-error".into(),
             }),
         ),
-        (
-            ToolReply::Cancelled,
-            ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
-        ),
+        (ToolReply::Cancelled, ResultPayload::Cancelled),
+        (ToolReply::Deadline, ResultPayload::Deadline),
         (
             ToolReply::Indeterminate,
             ResultPayload::Indeterminate(IndeterminateCause::Reported),

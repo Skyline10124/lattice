@@ -384,6 +384,18 @@ impl StepEntry {
             result_payload,
         )
     }
+    pub(super) fn stopped_tool(self, n: u32, outcome: &str) -> Self {
+        let material = json!({"kind":"no_content"});
+        self.push_tool_slot(
+            n,
+            invocation(n),
+            json!({"state":"terminal","outcome":outcome,"reason":null,"material":material}),
+            outcome,
+            Value::Null,
+            material,
+            json!({"outcome":outcome}),
+        )
+    }
     /// 回复末尾加一个以 `ToolError` 终结的失败工具调用。
     pub(super) fn failed_tool(self, n: u32, code: &str, message: &str) -> Self {
         let id = invocation(n);
@@ -429,6 +441,7 @@ impl StepEntry {
         }}}}));
         self.slots.push(json!({
             "invocation_id": id,
+            "subcalls": [],
             "binding": {
                 "session_id": SESSION,
                 "turn_id": self.turn_id,

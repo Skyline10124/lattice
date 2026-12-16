@@ -1204,6 +1204,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     let inv_cancelled = inv("44444444-4444-4444-8444-444444444444");
     let inv_reported = inv("55555555-5555-4555-8555-555555555555");
     let inv_succeeded = inv("66666666-6666-4666-8666-666666666666");
+    let inv_deadline = inv("77777777-7777-4777-8777-777777777777");
 
     let call_failed = bound_call(inv_failed, "read_file", 0, json!({"path": "/secret"}));
     let call_not_exec = bound_call(inv_not_exec, "t_ne", 1, json!({}));
@@ -1236,6 +1237,9 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
             MessagePart::semantic_only(MessageSemantic::ToolCall {
                 call: call_succeeded.clone(),
             }),
+            MessagePart::semantic_only(MessageSemantic::ToolCall {
+                call: bound_call(inv_deadline, "t_dl", 6, json!({})),
+            }),
         ],
         vec![
             StoredToolResult {
@@ -1259,7 +1263,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
             StoredToolResult {
                 invocation_id: inv_cancelled,
                 name: "t_ca".to_owned(),
-                payload: ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+                payload: ResultPayload::Cancelled,
             },
             StoredToolResult {
                 invocation_id: inv_reported,
@@ -1267,6 +1271,11 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
                 payload: ResultPayload::Indeterminate(IndeterminateCause::Reported),
             },
             json_result(inv_succeeded, "t_ok", json!("ok")),
+            StoredToolResult {
+                invocation_id: inv_deadline,
+                name: "t_dl".into(),
+                payload: ResultPayload::Deadline,
+            },
         ],
     );
 
@@ -1277,11 +1286,12 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     .expect("基线 Step 应归约成功");
     let base_before = base.clone();
 
-    // NotExecuted 与三种 Indeterminate 在 validate_op() 与 resolve() 中均必须拒绝，且 validate_op 无副作用
+    // 没有可替换载荷的结局在 validate_op() 与 resolve() 中均必须拒绝，且 validate_op 无副作用
     for (target_inv, expected_outcome) in [
         (inv_not_exec, ToolResultOutcome::NotExecuted),
         (inv_no_result, ToolResultOutcome::Indeterminate),
-        (inv_cancelled, ToolResultOutcome::Indeterminate),
+        (inv_cancelled, ToolResultOutcome::Cancelled),
+        (inv_deadline, ToolResultOutcome::Deadline),
         (inv_reported, ToolResultOutcome::Indeterminate),
     ] {
         let bad_op = ContextOp::new(
@@ -1326,7 +1336,8 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     // 16 KiB 与贴近 65,536 上限的 Failed 替换消息均直接通过且零截断，inspect() 与 project() 精确一致
     let other_results_bytes = canonical_json(&json!({"outcome": "not_executed"})).len()
         + canonical_json(&json!({"outcome": "indeterminate", "cause": "no_result"})).len()
-        + canonical_json(&json!({"outcome": "indeterminate", "cause": "cancelled"})).len()
+        + r#"{"outcome":"cancelled"}"#.len()
+        + r#"{"outcome":"deadline"}"#.len()
         + canonical_json(&json!({"outcome": "indeterminate", "cause": "reported"})).len()
         + canonical_json(&json!("ok")).len();
 
@@ -1381,7 +1392,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
                 node: NodeId(1),
                 text_bytes: 0,
                 reasoning_bytes: 0,
-                tool_call_count: 6,
+                tool_call_count: 7,
                 tool_result_bytes: expected_failed_bytes + other_results_bytes,
             }],
             "{label} 在 inspect() 中的字节统计必须与零截断 Failed 投影完全一致"
@@ -1500,7 +1511,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     );
     assert_eq!(
         step_after_omit.results.len(),
-        5,
+        6,
         "OmitInvocation 应成对移出该 Failed 调用与结果"
     );
     assert!(
@@ -2039,7 +2050,7 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
 }
 
 // ============================================================================
-// 4. inspect() 客观统计（覆盖全部 5 种 ResultPayload 变体与重复图片）
+// 4. inspect() 客观统计（覆盖全部 ResultPayload 变体与重复图片）
 // ============================================================================
 
 #[test]
@@ -2070,13 +2081,15 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     let input_2 = ContextInput::new(ch("tui"), vec![image_sem(img_b)]).unwrap();
     let input_3 = ContextInput::new(ch("cli"), vec![text_sem("将被移出")]).unwrap();
 
-    // 构造覆盖全部 5 种 ResultPayload 变体的 Step（其中两条历史 Failed 分别覆盖超 64 KiB 多字节中文与高转义换行裁剪边界）
+    // 构造覆盖全部 ResultPayload 变体的 Step（其中两条历史 Failed 分别覆盖超 64 KiB 多字节中文与高转义换行裁剪边界）
     let inv_json = inv("11111111-1111-4111-8111-111111111111");
     let inv_large = inv("22222222-2222-4222-8222-222222222222");
     let inv_failed_cjk = inv("33333333-3333-4333-8333-333333333333");
     let inv_failed_escape = inv("66666666-6666-4666-8666-666666666666");
     let inv_not_exec = inv("44444444-4444-4444-8444-444444444444");
     let inv_indet = inv("55555555-5555-4555-8555-555555555555");
+    let inv_cancelled = inv("77777777-7777-4777-8777-777777777777");
+    let inv_deadline = inv("88888888-8888-4888-8888-888888888888");
 
     let long_utf8_err = "中".repeat(22_000); // 66,000 字节；经 bound_tool_error_message 裁剪为 21,844 个 '中'（规范 JSON 65,534 字节）
     let truncated_cjk_err = "中".repeat(21_844);
@@ -2117,7 +2130,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     let res_indet = StoredToolResult {
         invocation_id: inv_indet,
         name: "t5".to_owned(),
-        payload: ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+        payload: ResultPayload::Indeterminate(IndeterminateCause::Reported),
     };
 
     let expected_json_bytes = canonical_json(&json!({"k": "v"})).len();
@@ -2138,13 +2151,15 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     .len();
     let expected_not_exec_bytes = canonical_json(&json!({"outcome": "not_executed"})).len();
     let expected_indet_bytes =
-        canonical_json(&json!({"outcome": "indeterminate", "cause": "cancelled"})).len();
+        canonical_json(&json!({"outcome": "indeterminate", "cause": "reported"})).len();
     let expected_tool_result_bytes = expected_json_bytes
         + expected_large_bytes
         + expected_failed_cjk_bytes
         + expected_failed_escape_bytes
         + expected_not_exec_bytes
-        + expected_indet_bytes;
+        + expected_indet_bytes
+        + r#"{"outcome":"cancelled"}"#.len()
+        + r#"{"outcome":"deadline"}"#.len();
 
     let step = step_with_parts(
         None,
@@ -2169,6 +2184,12 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
             MessagePart::semantic_only(MessageSemantic::ToolCall {
                 call: bound_call(inv_indet, "t5", 7, json!({})),
             }),
+            MessagePart::semantic_only(MessageSemantic::ToolCall {
+                call: bound_call(inv_cancelled, "t7", 8, json!({})),
+            }),
+            MessagePart::semantic_only(MessageSemantic::ToolCall {
+                call: bound_call(inv_deadline, "t8", 9, json!({})),
+            }),
         ],
         vec![
             res_json,
@@ -2177,6 +2198,16 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
             res_failed_escape,
             res_not_exec,
             res_indet,
+            StoredToolResult {
+                invocation_id: inv_cancelled,
+                name: "t7".into(),
+                payload: ResultPayload::Cancelled,
+            },
+            StoredToolResult {
+                invocation_id: inv_deadline,
+                name: "t8".into(),
+                payload: ResultPayload::Deadline,
+            },
         ],
     );
 
@@ -2213,7 +2244,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
                     node: NodeId(2),
                     text_bytes: "正文".len(),
                     reasoning_bytes: "推理".len(),
-                    tool_call_count: 6,
+                    tool_call_count: 8,
                     tool_result_bytes: expected_tool_result_bytes,
                 },
                 EffectiveEntrySummary::Input {

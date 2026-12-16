@@ -68,6 +68,8 @@ async fn store_upgrade_real_ipc_absent_current_old_newer_and_legacy() {
     for version in [
         None,
         Some(current),
+        Some(15),
+        Some(14),
         Some(13),
         Some(12),
         Some(11),
@@ -80,7 +82,7 @@ async fn store_upgrade_real_ipc_absent_current_old_newer_and_legacy() {
         if let Some(version) = version {
             if version == 0 {
                 std::fs::create_dir_all(layout.lattice_root().join("sessions.git")).unwrap();
-            } else if matches!(version, 11..=13) && current > version {
+            } else if matches!(version, 11..=15) && current > version {
                 std::fs::create_dir_all(layout.lattice_root()).unwrap();
                 std::fs::copy(
                     fixtures_dir.join(format!("v{version}.redb")),
@@ -136,7 +138,7 @@ async fn store_upgrade_real_ipc_absent_current_old_newer_and_legacy() {
                     StoreUpgradeResult::AlreadyCurrent { version: current }
                 );
             }
-            Some(from_version @ 11..=13) => {
+            Some(from_version @ 11..=15) => {
                 let backup = layout
                     .lattice_root()
                     .join(format!("lattice.redb.v{from_version}.bak"));

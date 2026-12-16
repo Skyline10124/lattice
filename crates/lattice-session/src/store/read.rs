@@ -305,7 +305,9 @@ fn payload_summary(
             }),
             MaterialSummary::NoContent,
         ),
-        ResultPayload::NotExecuted => (None, MaterialSummary::NoContent),
+        ResultPayload::Cancelled | ResultPayload::Deadline | ResultPayload::NotExecuted => {
+            (None, MaterialSummary::NoContent)
+        }
         ResultPayload::Indeterminate(cause) => (
             Some(SlotReason::Indeterminate(*cause)),
             MaterialSummary::NoContent,
@@ -336,6 +338,7 @@ fn slot_detail(slot: &InvocationSlot) -> SlotDetail {
         invocation_id: slot.binding.invocation_id,
         binding: slot.binding.identity.clone(),
         progress: slot_state(slot),
+        subcalls: slot.subcalls.clone(),
         outcome,
         reason,
         material,

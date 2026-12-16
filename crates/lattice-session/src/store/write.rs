@@ -5,7 +5,8 @@ use super::local::Selection;
 use super::*;
 use lattice_conversation::{
     BoundToolCall, ImageRef, InvocationId, MessagePart, MessageSemantic, ModelAttemptKey,
-    ModelMessageAddress, NativeMessage, ToolCallAddress,
+    ModelMessageAddress, NativeMessage, SubcallDispatch, SubcallEffects, SubcallOutcome,
+    SubcallStage, ToolCallAddress,
 };
 use redb::ReadableTable;
 use std::collections::{BTreeMap, BTreeSet};
@@ -970,6 +971,7 @@ impl SessionStore {
                 .map(|b| InvocationSlot {
                     binding: b.clone(),
                     progress: SlotProgress::Registered,
+                    subcalls: vec![],
                 })
                 .collect();
             for slot in &new_slots {
@@ -1052,17 +1054,76 @@ impl SessionStore {
         })
     }
 
+    pub fn dispatch_subcall(
+        &self,
+        lock: &SessionExecutionLock,
+        invocation_id: InvocationId,
+        dispatch: SubcallDispatch,
+        now: Timestamp,
+    ) -> Result<u32> {
+        self.update_started(lock, invocation_id, now, |slot, _| {
+            let ordinal = slot.subcalls.len() as u32;
+            slot.subcalls.push(dispatch.into_record(ordinal));
+            Ok(ordinal)
+        })
+    }
+
+    pub fn settle_subcall(
+        &self,
+        lock: &SessionExecutionLock,
+        invocation_id: InvocationId,
+        ordinal: u32,
+        outcome: SubcallOutcome,
+        effects: SubcallEffects,
+        now: Timestamp,
+    ) -> Result<()> {
+        self.update_started(lock, invocation_id, now, |slot, turn| {
+            let record = slot
+                .subcalls
+                .last_mut()
+                .filter(|record| {
+                    record.ordinal == ordinal && matches!(record.stage, SubcallStage::Dispatched)
+                })
+                .ok_or_else(|| transition(turn, "只能结算最后一条待结算的子调用"))?;
+            record.stage = SubcallStage::Settled { outcome, effects };
+            Ok(())
+        })
+    }
+
     pub fn finish_invocation(
         &self,
         lock: &SessionExecutionLock,
         input: TerminalInput,
         now: Timestamp,
     ) -> Result<()> {
-        self.write(lock, Selection::Invocation(input.invocation_id), |r, _| {
+        self.update_started(lock, input.invocation_id, now, |slot, turn| {
+            if matches!(
+                input.terminal.result.payload,
+                ResultPayload::NotExecuted
+                    | ResultPayload::Indeterminate(IndeterminateCause::NoResult)
+            ) {
+                return Err(transition(turn, "不能将未返回的调用写为终态"));
+            }
+            validate::terminal(&slot.binding, &input.terminal.result)?;
+            slot.progress = SlotProgress::Terminal {
+                result: input.terminal.result,
+            };
+            Ok(())
+        })
+    }
+
+    fn update_started<T>(
+        &self,
+        lock: &SessionExecutionLock,
+        invocation_id: InvocationId,
+        now: Timestamp,
+        update: impl FnOnce(&mut InvocationSlot, TurnId) -> Result<T>,
+    ) -> Result<T> {
+        self.write(lock, Selection::Invocation(invocation_id), |r, _| {
             let address = r
                 .index
-                .get(&input.invocation_id)
-                .ok_or_else(|| missing("invocation", input.invocation_id))?
+                .get(&invocation_id)
+                .ok_or_else(|| missing("invocation", invocation_id))?
                 .address;
             let key = StepKey {
                 turn_id: address.message.turn_id,
@@ -1077,27 +1138,17 @@ impl SessionStore {
             };
             let slot = slots
                 .iter_mut()
-                .find(|s| s.binding.invocation_id == input.invocation_id)
-                .ok_or_else(|| transition(key.turn_id, "invocation not in step"))?;
-            if !matches!(slot.progress, SlotProgress::Started)
-                || matches!(
-                    input.terminal.result.payload,
-                    ResultPayload::NotExecuted
-                        | ResultPayload::Indeterminate(IndeterminateCause::NoResult)
-                )
-            {
-                return Err(transition(
-                    key.turn_id,
-                    "terminal requires a started invocation",
-                ));
+                .find(|s| s.binding.invocation_id == invocation_id)
+                .ok_or_else(|| transition(key.turn_id, "步骤中没有该调用"))?;
+            if !matches!(slot.progress, SlotProgress::Started) {
+                return Err(transition(key.turn_id, "只能更新已开始且尚未返回的调用"));
             }
-            validate::terminal(&slot.binding, &input.terminal.result)?;
-            slot.progress = SlotProgress::Terminal {
-                result: input.terminal.result,
-            };
+            let value = update(slot, key.turn_id)?;
+            validate::subcalls(slot).map_err(|detail| transition(key.turn_id, detail))?;
             *updated_at = now;
             r.nodes.insert((lock.session_id, node_id), step);
-            r.touch(lock.session_id, now)
+            r.touch(lock.session_id, now)?;
+            Ok(value)
         })
     }
 

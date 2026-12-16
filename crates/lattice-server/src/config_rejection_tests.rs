@@ -412,6 +412,7 @@ fn configure_resolve_settings_redacts_query_secrets_with_quotes_backslashes_and_
 
         // 1. 显式 --effort 不受支持时，首次脱敏即带 AuthStore，避免先按形状破坏引号/反斜杠密钥导致后缀泄露。
         let current = lattice_session::store::SessionSettings {
+            node_names: vec![],
             profile: base_profile.clone(),
             system_prompt: None,
             model: None,
@@ -429,6 +430,7 @@ fn configure_resolve_settings_redacts_query_secrets_with_quotes_backslashes_and_
 
         // 2. 同模型沿用会话设置档位失效。
         let same_model = lattice_session::store::SessionSettings {
+            node_names: vec![],
             profile: base_profile.clone(),
             system_prompt: None,
             model: Some(model.clone()),

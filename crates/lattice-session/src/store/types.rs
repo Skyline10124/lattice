@@ -301,6 +301,7 @@ pub enum StepEnd {
 pub struct InvocationSlot {
     pub binding: InvocationBinding,
     pub progress: SlotProgress,
+    pub subcalls: Vec<lattice_conversation::SubcallRecord>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
@@ -326,6 +327,7 @@ pub enum ToolReply {
     Succeeded(serde_json::Value),
     Failed(ToolError),
     Cancelled,
+    Deadline,
     Indeterminate,
 }
 pub use lattice_conversation::{
@@ -651,6 +653,7 @@ pub struct SlotDetail {
     pub invocation_id: InvocationId,
     pub binding: BindingIdentity,
     pub progress: SlotState,
+    pub subcalls: Vec<lattice_conversation::SubcallRecord>,
     pub outcome: ToolResultOutcome,
     pub reason: Option<SlotReason>,
     pub material: MaterialSummary,

@@ -106,9 +106,14 @@ _Avoid_: NodeId, provider call ID, InvocationId
 _Avoid_: provider call ID, tool name, PlanKey
 
 **调用槽位**:
-模型回复中一个 ToolCall 在 Step 节点里的持久记录。登记事务为回复中的每个 ToolCall 建立一个槽位、分配 InvocationId 并记录不透明工具身份 `tool_identity` 与规范参数摘要，顺序与回复中的片段顺序一致。它先为该调用将来的 ToolResult 占住位置，故称槽位；之后推进到 `Started`，执行器返回非 `Deadline` 结果时再推进到 `Terminal` 并写入结局与载荷（返回 `Deadline` 时保持 `Started` 并按 `Indeterminate(NoResult)` 读出）。每个阶段都有确定的结论，所以树上不会出现有调用而无结果的节点。槽位归 `lattice-session`，随 Step 节点在同一个会话库事务里写入。
+模型回复中一个 ToolCall 在 Step 节点里的持久记录。登记事务为回复中的每个 ToolCall 建立一个槽位、分配 InvocationId 并记录不透明工具身份 `tool_identity` 与规范参数摘要，顺序与回复中的片段顺序一致。它先为该调用将来的 ToolResult 占住位置，故称槽位；之后推进到 `Started`，执行期间可按序号保存子调用记录，执行器返回时推进到 `Terminal` 并写入结局与载荷。每个阶段都有确定的结论，所以树上不会出现有调用而无结果的节点。槽位归 `lattice-session`，随 Step 节点在同一个会话库事务里写入。
 见[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: invocation ledger, `invocations.git`, BindingPlan, provider Tool Call ID as slot identity
+
+**子调用**:
+一次工具调用执行期间发出的一次操作调用。记录按序号保存在所属调用槽位内，经过 `Dispatched` 与 `Settled` 两个阶段，没有自己的 InvocationId。
+见[子调用记录](../architecture/session/steps.md#子调用记录)。
+_Avoid_: 子槽位, 子 Step, 回执 steps
 
 **ToolExecutor**:
 协调层注入的工具执行接缝：接受事务前按会话与工作区打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。协调层不感知底层运行时或策略细节。
@@ -116,7 +121,7 @@ _Avoid_: invocation ledger, `invocations.git`, BindingPlan, provider Tool Call I
 _Avoid_: LancetRuntime, global mutable tool registry, ambient host executor
 
 **ToolOutcome**:
-`TurnTools::execute` 对单次已 `Started` 调用返回的执行结果：`Succeeded(Value)`、`Failed(ToolError)`、`Cancelled`、`Deadline` 或 `Indeterminate`。除 `Deadline` 直接关闭当前 Step 并令槽位保留 `Started`（读作 `Indeterminate(NoResult)`）外，其余变体由协调层映射为槽位的 `Terminal` 结局与载荷。
+`TurnTools::execute` 对单次已 `Started` 调用返回的执行结果：`Succeeded(Value)`、`Failed(ToolError)`、`Cancelled`、`Deadline` 或 `Indeterminate`。协调层把五种返回都写入槽位终态。
 见[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: raw Result string, CepError, untyped exit status
 

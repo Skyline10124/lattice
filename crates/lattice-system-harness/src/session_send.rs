@@ -145,6 +145,8 @@ pub fn merge_segments<'a>(parts: impl IntoIterator<Item = &'a Segment>) -> Vec<S
 pub enum SlotOutcome {
     Succeeded,
     Failed,
+    Cancelled,
+    Deadline,
     NotExecuted,
     Indeterminate,
 }
@@ -616,6 +618,7 @@ fn step_detail(value: &Value) -> Result<(Vec<AttemptState>, Vec<Slot>), String> 
     }
     let mut slots = Vec::new();
     for slot in array(value, "slots")? {
+        array(slot, "subcalls")?;
         let state = match string(&slot["progress"], "state")? {
             "registered" => SlotState::Registered,
             "started" => SlotState::Started,
@@ -625,6 +628,8 @@ fn step_detail(value: &Value) -> Result<(Vec<AttemptState>, Vec<Slot>), String> 
         let outcome = match string(slot, "outcome")? {
             "succeeded" => SlotOutcome::Succeeded,
             "failed" => SlotOutcome::Failed,
+            "cancelled" => SlotOutcome::Cancelled,
+            "deadline" => SlotOutcome::Deadline,
             "not_executed" => SlotOutcome::NotExecuted,
             "indeterminate" => SlotOutcome::Indeterminate,
             _ => return Err("未知的槽位结局".into()),

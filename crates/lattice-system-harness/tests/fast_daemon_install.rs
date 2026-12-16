@@ -587,7 +587,7 @@ impl CompatiblePeerFixture {
                             "epoch": "epoch-diff-build",
                             "build_id": "000000000000",
                             "protocol_version": frontend_version,
-                            "store_format_version": 14,
+                            "store_format_version": 15,
                             "stopping": false,
                             "owners": 0,
                             "unconfirmed_operations": 0,
@@ -2362,8 +2362,8 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
             let rig = InstallRig::setup(&world, &format!("store-upgrade-v{from_version}"), true)?;
             let (_, daemon_version) = read_build_versions(&rig, &world, &budget, &mut evidence)?;
             let supported = daemon_version.store_format.expect("后台已声明会话库格式");
-            if supported < 15 {
-                return Err(format!("预期后台支持格式版本 >= 15，实际为 {supported}"));
+            if supported < 16 {
+                return Err(format!("预期后台支持格式版本 >= 16，实际为 {supported}"));
             }
             let store_dir = world.session_store_dir();
             let store_path = store_dir.join("lattice.redb");
@@ -2563,8 +2563,12 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                 .as_array()
                 .ok_or("session log 缺少 nodes 数组")?
                 .len();
-            if node_count != 7 {
-                return Err(format!("预期保留 7 个会话树节点，实际 {node_count}"));
+            // v15 夹具增加了两轮含停止尝试的对话，每轮有一个输入和一个步骤。
+            let expected_nodes = if from_version >= 15 { 11 } else { 7 };
+            if node_count != expected_nodes {
+                return Err(format!(
+                    "预期保留 {expected_nodes} 个会话树节点，实际 {node_count}"
+                ));
             }
 
             let inspect = rig.run_lattice(
@@ -2715,6 +2719,11 @@ fn fast_daemon_store_upgrade_from_v13_fixture() {
 #[test]
 fn fast_daemon_store_upgrade_from_v14_fixture() {
     check_daemon_store_upgrade_fixture(14);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v15_fixture() {
+    check_daemon_store_upgrade_fixture(15);
 }
 
 #[test]

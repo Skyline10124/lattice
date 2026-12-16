@@ -511,3 +511,124 @@ fn non_hex_tool_identity_catalog_digest_and_binding_mismatch() {
         "重开会话库时绑定参数摘要失配必须报错"
     );
 }
+
+#[test]
+fn subcalls_persist_in_order_with_terminal_result() {
+    use lattice_conversation::{SubcallEffects, SubcallOutcome, SubcallStage};
+    for (reply, expected_outcome) in [
+        (ok_reply(), ToolResultOutcome::Succeeded),
+        (ToolReply::Cancelled, ToolResultOutcome::Cancelled),
+        (ToolReply::Deadline, ToolResultOutcome::Deadline),
+        (ToolReply::Indeterminate, ToolResultOutcome::Indeterminate),
+    ] {
+        let (_dir, _layout, db) = store();
+        let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+        let binding = &calls.bindings[0];
+        db.start_invocation(&lock, binding, now()).unwrap();
+        let mut expected = Vec::new();
+        for ordinal in 0..2 {
+            assert_eq!(
+                db.dispatch_subcall(&lock, iid(1), dispatch(), now())
+                    .unwrap(),
+                ordinal
+            );
+            let mut record = dispatch().into_record(ordinal);
+            if reply == ToolReply::Indeterminate {
+                expected.push(record);
+                break;
+            }
+            let outcome = SubcallOutcome::Succeeded {
+                content_bytes: Some(ordinal as u64 + 1),
+            };
+            let effects = SubcallEffects::Complete { entries: vec![] };
+            db.settle_subcall(
+                &lock,
+                iid(1),
+                ordinal,
+                outcome.clone(),
+                effects.clone(),
+                now(),
+            )
+            .unwrap();
+            record.stage = SubcallStage::Settled { outcome, effects };
+            expected.push(record);
+        }
+        let terminal = terminal(binding, reply);
+        db.finish_invocation(
+            &lock,
+            TerminalInput {
+                invocation_id: iid(1),
+                terminal,
+            },
+            now(),
+        )
+        .unwrap();
+        let slot = &detail(&db).steps[0].slots[0];
+        assert_eq!(slot.subcalls, expected);
+        assert!(matches!(slot.progress, SlotState::Terminal { .. }));
+        assert_eq!(slot.outcome, expected_outcome);
+    }
+}
+
+#[test]
+fn invalid_subcall_transitions_leave_records_unchanged() {
+    use lattice_conversation::{SubcallEffects, SubcallOutcome};
+    let (_dir, _layout, db) = store();
+    let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+    let binding = &calls.bindings[0];
+    let append = || {
+        db.dispatch_subcall(&lock, iid(1), dispatch(), now())
+            .map(|_| ())
+    };
+    let settle = |ordinal| {
+        db.settle_subcall(
+            &lock,
+            iid(1),
+            ordinal,
+            SubcallOutcome::Succeeded {
+                content_bytes: Some(1),
+            },
+            SubcallEffects::Unavailable,
+            now(),
+        )
+    };
+    let finish = |reply| {
+        db.finish_invocation(
+            &lock,
+            TerminalInput {
+                invocation_id: iid(1),
+                terminal: terminal(binding, reply),
+            },
+            now(),
+        )
+    };
+    let reject = |operation: &dyn Fn() -> Result<()>| {
+        let before = records(&db);
+        assert!(matches!(
+            operation(),
+            Err(StoreError::InvalidTransition { .. })
+        ));
+        assert!(before == records(&db));
+    };
+    reject(&append);
+    reject(&|| settle(0));
+    db.start_invocation(&lock, binding, now()).unwrap();
+    append().unwrap();
+    reject(&append);
+    reject(&|| settle(1));
+    for reply in [
+        ok_reply(),
+        failed_reply("io"),
+        ToolReply::Cancelled,
+        ToolReply::Deadline,
+    ] {
+        reject(&|| finish(reply.clone()));
+    }
+    settle(0).unwrap();
+    reject(&|| settle(0));
+    append().unwrap();
+    reject(&|| settle(0));
+    finish(ToolReply::Indeterminate).unwrap();
+    reject(&append);
+    reject(&|| settle(1));
+}

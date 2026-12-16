@@ -15,7 +15,7 @@ Step 节点保存这一步的全部内容：
 | `progress` | 这一步最后到达的阶段；`Closed` 带结束方式 `end` |
 | 尝试 | 按尝试序号排列的各次模型请求：来源（协议与 provider `id`）、用量、用量完整性判定、费用估算与 `progress`，`Ended` 带结束方式与诊断；安排了重试的尝试另有等待时长 |
 | 回复 | 完整模型回复；还没有完整回复时为空 |
-| 槽位 | 回复中每个工具调用一个，顺序与回复一致：调用的身份与 `progress`，`Terminal` 带结构化工具结果 |
+| 槽位 | 回复中每个工具调用一个，顺序与回复一致：调用的身份、`progress` 与子调用记录，`Terminal` 带结构化工具结果 |
 | 推进时间 | 最后一次推进这一步的时间 |
 
 ```text
@@ -31,6 +31,7 @@ StepEnd = Continue | Finish | Stop { cause }
 | 尝试停止 | 该尝试推进到 `Ended`，带实际停止原因、诊断与[部分正文](acceptance.md#模型请求与执行预算)；安排重试时同一事务写入等待时长，不再重试时同一事务关闭 Step | 重试或关闭 |
 | 登记调用 | 该尝试推进到 `Ended`，结束方式为 `Completed`；写入完整回复；每个调用一个槽位，`Registered`；写入 InvocationId 索引；Step 推进到 `Executing` | `Executing` |
 | 调用开始 | 一个槽位推进到 `Started` | 等待执行器返回 |
+| 子调用分发或结算 | 在所属槽位追加或补全一条[子调用记录](#子调用记录) | 槽位保持 `Started` |
 | 调用返回 | 一个槽位推进到 `Terminal`，带工具结局与载荷 | 下一调用或关闭 Step |
 | 关闭 Step | Step 推进到 `Closed`，带实际的结束方式；无工具调用的回复同时写入 `Completed` 与回复；`Continue` 时同一事务预留下一个 Step 并前移当前位置 | 下一 Step 或 Turn 结束 |
 
@@ -69,7 +70,7 @@ stateDiagram-v2
 
 1. 检查取消与本轮 deadline，把该槽位推进到 `Started` 并提交。从这时起，它停下时的结论是 `Indeterminate(NoResult)`。这是“可能已执行”的保守边界：它不证明执行器已开始或外部效果已发生，但越过它之后不能仅凭没有结果推定未执行。
 2. 把调用连同取消标志与本轮 deadline 交给工具执行器，取得它的返回。
-3. 执行器因调用期间到达 deadline 返回 `Deadline` 时，不把槽位推进到 `Terminal`，直接以 `Stop { Deadline }` 关闭 Step，槽位留在 `Started`（[ADR 0009](../../adr/0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor)）。其他返回把该槽位推进到 `Terminal` 并提交，写入结局与载荷。
+3. 执行器返回后，协调层把槽位推进到 `Terminal` 并提交。五种返回都写入结局及其对应的载荷。
 
 每个槽位任何时刻都有一种结局，以及按结局确定形状的载荷：`Terminal` 的槽位保存它们，其他阶段由阶段确定。结局与[模型尝试](acceptance.md#模型请求与执行预算)一样分两维：结局是结束形状，原因放在载荷的 `ToolError` 或 `IndeterminateCause` 里。判定只看槽位到达了哪个阶段，以及执行器返回了什么。
 
@@ -77,28 +78,46 @@ stateDiagram-v2
 | --- | --- | --- | --- | --- |
 | Succeeded | `Terminal` | 执行器返回成功与 JSON 值 | 完整 JSON 值；超过保存上限时只存摘要与长度 | 可能已发生 |
 | Failed | `Terminal` | 执行器返回 `ToolError` | 结构化 `ToolError { code, message }`，原样保存 | 可能已发生 |
+| Cancelled | `Terminal` | 执行器确认调用已取消 | 无 | 可能已发生 |
+| Deadline | `Terminal` | 执行器确认调用已超时 | 无 | 可能已发生 |
 | NotExecuted | `Registered` | 调用尚未交给执行器；Step 在它开始之前停止时，它一直停在这里 | 无 | 保证没有 |
 | Indeterminate | `Started` 或 `Terminal` | 越过 `Started` 后没有取得确定结果 | `IndeterminateCause`，见下文 | 未知 |
 
-`IndeterminateCause` 有三种：
+`IndeterminateCause` 有两种取值。
 
-- `NoResult`：槽位停在 `Started`，还没有取得结果。Step 停止、调用期间到达 deadline 或进程退出时仍在这个阶段的槽位，结果就是它。`Started` 已提交、交给执行器之前发现取消或 deadline，也属于这种情况。
-- `Cancelled`：执行器返回取消，即交出后被取消。
+- `NoResult` 表示槽位停在 `Started`。例如，提交开始后、交给执行器前发现取消或超时，或执行器返回前进程退出。
 - `Reported`：执行器报告结果不确定。
 
 NotExecuted 不带原因。停止原因沿 Turn → Step → 槽位的嵌套只从下往上传：为什么停只在 Step 的 `end.cause` 中记录一次，不抄到每个未执行的槽位，见[执行中 Step 的停止原因](#执行中-step-的停止原因)。
 
-Succeeded 与 Failed 是确定结果，允许继续下一调用；`Terminal` 中的 Indeterminate 停止后续分发，之后的槽位留在 `Registered`，结果为 NotExecuted。所以一个槽位越过 `Registered` 时，它之前的槽位都已返回 Succeeded 或 Failed。批次控制只由有序的槽位结果得出，执行者在哪个时刻消失不改变 Turn 结局。
+Succeeded 与 Failed 允许继续下一调用。Cancelled、Deadline 与 `Indeterminate(Reported)` 停止后续分发，之后的槽位留在 `Registered`，结果为 NotExecuted。所以一个槽位越过 `Registered` 时，它之前的槽位都已返回 Succeeded 或 Failed。批次控制只由有序的槽位结果得出，执行者在哪个时刻消失不改变 Turn 结局。
 
 载荷还遵循：
 
 - Succeeded 载荷的规范 JSON 超过[保存上限](concurrency.md#输入与传输限制)时，不保存正文、不截断，保留摘要与长度，ToolResult 标明内容不可用（`OutputTooLarge`）；结局仍为 Succeeded。需要大输出的 Tool 通过自身接口提供分页、游标或摘要。
-- 发给模型的结果文字不存储，由 provider 投影从载荷派生：Failed 投影为 `{"error":{"code":...,"message":...}}`，`message` 按字符边界裁剪到同一保存上限之内，模型可据此修正参数；NotExecuted 与 Indeterminate 使用固定的最小文案 `{"outcome":"not_executed"}` 与 `{"outcome":"indeterminate","cause":"no_result|cancelled|reported"}`。provider 的错误标记（Anthropic `is_error`、Gemini `error`）只用于 Failed。
+- 发给模型的结果文字不存储，由 provider 投影从载荷派生：Failed 投影为 `{"error":{"code":...,"message":...}}`，`message` 按字符边界裁剪到同一保存上限之内，模型可据此修正参数；Cancelled 和 Deadline 分别投影为 `{"outcome":"cancelled"}` 和 `{"outcome":"deadline"}`。NotExecuted 投影为 `{"outcome":"not_executed"}`，Indeterminate 投影为 `{"outcome":"indeterminate","cause":"no_result"}` 或 `{"outcome":"indeterminate","cause":"reported"}`。provider 的错误标记（Anthropic `is_error`、Gemini `error`）只用于 Failed。
 
 停止与收尾的写入：
 
 - 停止分发或关闭 Step 时不为槽位补写。没有返回的槽位，结果由所在阶段确定：`Registered` 为 NotExecuted，`Started` 为 `Indeterminate(NoResult)`。已返回的结果保持原值，不伪造成功输出，也不依据缺少结果推定文件未改变。
-- 执行器返回非 `Deadline` 结果后，写入这一结果属于必要收尾，不受 Turn deadline 约束。写入失败按[事务失败](concurrency.md#事务与一致性)处理，后续调用不分发。
+- 执行器返回后，写入这一结果属于必要收尾，不受 Turn deadline 约束。写入失败按[事务失败](concurrency.md#事务与一致性)处理，后续调用不分发。
+
+## 子调用记录
+
+一次工具调用期间发出的[子调用](../../reference/glossary.md)按序号保存在所属槽位中。它没有自己的 InvocationId，不进入 InvocationId 索引，ContextOp 不能指向它。
+
+| 阶段 | 写入内容 |
+| --- | --- |
+| `Dispatched` | 序号、节点名、句柄、方法、参数规范 JSON 的完整字节数，以及最多 1,024 字节的参数预览（在 UTF-8 字符边界截断） |
+| `Settled` | 在原记录上补入结局与外部效果摘要。成功时记返回内容字节数，失败时记 `ToolError`，回执过期时相应数据不可取。其余结局为取消、超时或不确定 |
+
+有子调用记录时，外部效果以记录为准。摘要完整时，记录列出全部效果，确定未执行时列表为空。摘要截断时只列出保留的条目，摘要不可取时没有条目。每个条目保存句柄、类型和变更列表，每项变更保存目标、动作和残留状态。
+
+会话库只允许在 `Started` 槽位追加记录或结算最后一条尚未结算的记录。提交违反以下条件时拒绝写入，读取时发现违反则按存储损坏处理。
+
+1. `Registered` 槽位没有子调用记录。
+2. 序号从 0 起连续，除最后一条外都已结算。
+3. 槽位达到 `Terminal` 且结局不是 Indeterminate 时，全部子调用都已结算。
 
 ## 关闭 Step 与 Turn
 
@@ -153,8 +172,8 @@ Step 没有到达 `Closed` 时，它的结束方式是所在阶段的结论：`S
 
 停在 `Executing` 的 Step，结束方式是 `Stop { cause }`，`cause` 由槽位结果和外部停止共同决定。外部停止是协调层在两次分发之间发现的取消或 deadline，只随关闭事务写入；Step 仍在 `Executing` 时没有外部停止，按 ProcessExit 计。推导顺序：
 
-1. 按片段顺序找第一个由槽位自身决定停止的结果：`Indeterminate(Cancelled)` 得到 `Cancelled`，`Indeterminate(Reported)` 得到 `InvocationIndeterminate { invocation_id }`。
+1. 按片段顺序找第一个停止批次的终态。Cancelled 得到 `Cancelled`，Deadline 得到 `Deadline`，`Indeterminate(Reported)` 得到 `InvocationIndeterminate { invocation_id }`。
 2. 找不到时，取外部停止：`Cancelled`、`Deadline` 或 `ProcessExit`。NotExecuted 与 `Indeterminate(NoResult)` 自身不带原因，由这一步说明它们为什么停下。
-3. 所有槽位都已返回确定结果时，`Stop` 的原因只能是 ProcessExit；正常情况下关闭事务以 `Continue` 关闭该 Step。这时发现的取消、Deadline 或步骤上限，先以 `Continue` 关闭该 Step，再把同一事务预留的下一个 Step 以 `Stop { cause }` 关闭。
+3. 所有槽位都返回 Succeeded 或 Failed 时，`Stop` 的原因只能是 ProcessExit；正常情况下关闭事务以 `Continue` 关闭该 Step。这时发现的取消、Deadline 或步骤上限，先以 `Continue` 关闭该 Step，再把同一事务预留的下一个 Step 以 `Stop { cause }` 关闭。
 
 这条规则用在两处：读取 `Executing` 的 Step 时，由它得出这一步的结论；关闭事务因槽位或外部停止而关闭 Step 时，由它得出写入的 `cause`。所以执行者何时消失不改变结局：进程在某个槽位推进到 `Started` 之前或之后退出，该槽位分别停在 NotExecuted 或 `Indeterminate(NoResult)`，Step 原因都是 ProcessExit。

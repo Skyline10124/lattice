@@ -31,7 +31,8 @@ pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolReply) -> Invoca
             })
         }
         ToolReply::Failed(error) => ResultPayload::Failed(error),
-        ToolReply::Cancelled => ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+        ToolReply::Cancelled => ResultPayload::Cancelled,
+        ToolReply::Deadline => ResultPayload::Deadline,
         ToolReply::Indeterminate => ResultPayload::Indeterminate(IndeterminateCause::Reported),
     };
     InvocationTerminal {
@@ -43,7 +44,7 @@ pub fn prepare_terminal(binding: &InvocationBinding, reply: ToolReply) -> Invoca
     }
 }
 
-/// 只有执行器给出确定结果时才继续下一调用；其余结局停止后续分发。
+/// 只有执行器返回成功或失败时才继续下一调用；其余结局停止后续分发。
 pub fn stops_batch(payload: &ResultPayload) -> bool {
     !matches!(
         payload,
@@ -54,7 +55,8 @@ pub fn stops_batch(payload: &ResultPayload) -> bool {
 /// 槽位自身决定的停止原因。NotExecuted 与 NoResult 不带原因，由 Step 的外部停止说明。
 fn own_stop(binding: &InvocationBinding, payload: &ResultPayload) -> Option<StopCause> {
     match payload {
-        ResultPayload::Indeterminate(IndeterminateCause::Cancelled) => Some(StopCause::Cancelled),
+        ResultPayload::Cancelled => Some(StopCause::Cancelled),
+        ResultPayload::Deadline => Some(StopCause::Deadline),
         ResultPayload::Indeterminate(IndeterminateCause::Reported) => {
             Some(StopCause::InvocationIndeterminate {
                 invocation_id: binding.invocation_id,
@@ -103,7 +105,7 @@ pub fn first_stopping_cause(slots: &[InvocationSlot]) -> Result<Option<StopCause
 }
 
 /// Step 的停止原因：槽位自身的停止优先；否则取关闭 Step 的外部停止。
-/// 所有槽位都已有确定结果时，只有进程退出能让 Step 停下；取消或 Deadline 应先以 Continue 关闭，
+/// 所有槽位都返回成功或失败时，只有进程退出能让 Step 停下；取消或 Deadline 应先以 Continue 关闭，
 /// 再在同一事务预留并停止下一步，此时返回 `None`。
 pub fn step_stop_cause(slots: &[InvocationSlot], stop: DispatchStop) -> Result<Option<StopCause>> {
     if let Some(cause) = first_stopping_cause(slots)? {

@@ -22,6 +22,7 @@ provider 中立的纯数据对话类型：身份、结构地址、规范 JSON �
 | `src/tool_call.rs` | 待登记与已绑定的工具调用及批次校验 |
 | `src/limits.rs` | 回复字节计量与上限常量 |
 | `src/outcome.rs` | 调用结局 |
+| `src/subcall.rs` | 调用槽位内的子调用记录与回执摘要 |
 | `src/tool_error.rs` | 工具执行失败载荷 |
 | `src/result.rs` | 结构化工具结果、Step 内容与 Step 内调用和结果的配对校验 |
 | `src/attempt.rs` | 模型尝试的中断与批次拒绝记录 |

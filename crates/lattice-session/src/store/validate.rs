@@ -96,7 +96,7 @@ pub(super) fn terminal(binding: &InvocationBinding, result: &StoredToolResult) -
     if result.invocation_id != binding.invocation_id || result.name != binding.identity.method {
         return Err(invalid("terminal", "result identity mismatch"));
     }
-    // 槽位只在执行器实际返回非 Deadline 结果后推进到 Terminal；未分发或无结果的槽位停在 Registered/Started。
+    // 槽位只在执行器实际返回后推进到 Terminal；未分发或无结果的槽位停在 Registered/Started。
     match &result.payload {
         ResultPayload::NotExecuted | ResultPayload::Indeterminate(IndeterminateCause::NoResult) => {
             return Err(invalid(
@@ -127,6 +127,28 @@ pub(super) fn terminal(binding: &InvocationBinding, result: &StoredToolResult) -
     Ok(())
 }
 
+pub(super) fn subcalls(slot: &InvocationSlot) -> std::result::Result<(), &'static str> {
+    if matches!(slot.progress, SlotProgress::Registered) && !slot.subcalls.is_empty() {
+        return Err("未开始的槽位含有子调用");
+    }
+    for (index, record) in slot.subcalls.iter().enumerate() {
+        if record.ordinal as usize != index {
+            return Err("子调用序号不连续");
+        }
+        if matches!(record.stage, lattice_conversation::SubcallStage::Dispatched) {
+            if index + 1 != slot.subcalls.len() {
+                return Err("仅最后一条子调用可以未结算");
+            }
+            if let SlotProgress::Terminal { result } = &slot.progress
+                && !matches!(result.payload, ResultPayload::Indeterminate(_))
+            {
+                return Err("槽位有未结算的子调用，只能写入不确定终态");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn bound_reply(
     session_id: SessionId,
     origin: &AttemptOrigin,
@@ -140,6 +162,7 @@ fn bound_reply(
         return Err(invalid("slots", "reply/slot count mismatch"));
     }
     for ((ordinal, call), slot) in message.tool_calls().zip(slots) {
+        subcalls(slot).map_err(|detail| invalid("slots", detail))?;
         if let SlotProgress::Terminal { result } = &slot.progress {
             terminal(&slot.binding, result)?;
         }

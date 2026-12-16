@@ -1795,6 +1795,7 @@ mod session_cli {
     fn turn_slot_output_uses_slot_state_reason_and_tool_identity_without_evidence() {
         let slot_json = serde_json::json!({
             "invocation_id": "10000000-0000-4000-8000-000000000001",
+            "subcalls": [],
             "binding": {
                 "session_id": "11111111111141118111111111111111",
                 "turn_id": "10000000-0000-4000-8000-000000000001",

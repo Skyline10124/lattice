@@ -84,6 +84,10 @@ fn read_validation_rejects_broken_relations_and_shapes() {
         "slot_turn",
         "slot_arguments_digest",
         "slot_tool_identity",
+        "registered_subcall",
+        "ordinal_gap",
+        "unsettled_middle",
+        "unsettled_terminal",
         "terminal_not_executed",
         "terminal_no_result",
         "duplicate_invocation",
@@ -218,6 +222,13 @@ fn read_validation_rejects_broken_relations_and_shapes() {
                     "reply_slot_count" => {
                         slots.pop();
                     }
+                    "registered_subcall" => slots[2].subcalls.push(dispatch().into_record(0)),
+                    "ordinal_gap" => slots[1].subcalls.push(dispatch().into_record(1)),
+                    "unsettled_middle" => {
+                        slots[1].subcalls =
+                            vec![dispatch().into_record(0), dispatch().into_record(1)]
+                    }
+                    "unsettled_terminal" => slots[0].subcalls.push(dispatch().into_record(0)),
                     "slot_turn" => slots[0].binding.identity.turn_id = tid(99),
                     "slot_arguments_digest" => slots[0].binding.identity.arguments_digest = [0; 32],
                     "slot_tool_identity" => {
