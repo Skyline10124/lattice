@@ -182,16 +182,21 @@ impl Receipt {
     /// 超出单帧时先裁剪差异，再裁剪条目。调用身份与结局本身过大时仍由编码器拒绝。
     pub fn truncate_to_frame(mut self) -> Self {
         let max_len = max_receipt_len();
-        if json_len_within(&self, max_len)
+        // 计长超过上限即停止并返回 `None`，大回执不必整份序列化。
+        let fits = json_len_within(&self, max_len)
             .expect("回执序列化不应失败")
-            .is_none()
-        {
-            let effects = std::mem::take(&mut self.effects);
-            self.truncated = false;
-            let budget = max_len.saturating_sub(exact_json_len(&self));
-            self.effects = trim_effects(&effects, budget);
-            self.truncated = true;
+            .is_some();
+        if fits {
+            return self;
         }
+
+        // 计算骨架长度时 `truncated` 取 `false`，比最终写出的 `true` 长一字节。预算因此少一字节：
+        // 条目必定有内容被裁掉，不会全部保留、只因标记变短就放进单帧，却又标成已截断。
+        let effects = std::mem::take(&mut self.effects);
+        self.truncated = false;
+        let budget = max_len.saturating_sub(exact_json_len(&self));
+        self.effects = trim_effects(&effects, budget);
+        self.truncated = true;
         self
     }
 }
