@@ -409,6 +409,8 @@ fn closure_content(payload: &ResultPayload) -> String {
         ResultPayload::Failed(error) => {
             json!({"error":{"code":&error.code, "message": bound_tool_error_message(&error.message)}})
         }
+        ResultPayload::Cancelled => json!({"outcome":"cancelled"}),
+        ResultPayload::Deadline => json!({"outcome":"deadline"}),
         ResultPayload::NotExecuted => json!({"outcome":"not_executed"}),
         ResultPayload::Indeterminate(cause) => json!({"outcome":"indeterminate","cause":cause}),
     };

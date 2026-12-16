@@ -3,7 +3,8 @@
 
 use super::*;
 use lattice_conversation::{
-    MessagePart, MessageRole, MessageSemantic, NativeMessage, Protocol, TurnId, UnboundToolCall,
+    MessagePart, MessageRole, MessageSemantic, NativeMessage, Protocol, ToolOutcome, TurnId,
+    UnboundToolCall,
 };
 use lattice_session::{ProjectPath, StateLayout};
 use serde_json::json;
@@ -109,7 +110,7 @@ type CallbackFn = dyn Fn(
         serde_json::Value,
         Arc<std::sync::atomic::AtomicBool>,
         tokio::time::Instant,
-    ) -> crate::ToolOutcome
+    ) -> ToolOutcome
     + Send
     + Sync;
 
@@ -127,7 +128,7 @@ impl CallbackTools {
             serde_json::Value,
             Arc<std::sync::atomic::AtomicBool>,
             tokio::time::Instant,
-        ) -> crate::ToolOutcome
+        ) -> ToolOutcome
         + Send
         + Sync
         + 'static,
@@ -157,7 +158,7 @@ impl crate::TurnTools for CallbackTools {
         arguments: serde_json::Value,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         deadline: tokio::time::Instant,
-    ) -> crate::ToolOutcome {
+    ) -> ToolOutcome {
         (self.run)(started, name, arguments, cancel, deadline)
     }
 }
@@ -195,7 +196,7 @@ impl crate::ToolExecutor for SharedExecutor {
                 arguments: serde_json::Value,
                 cancel: Arc<std::sync::atomic::AtomicBool>,
                 deadline: tokio::time::Instant,
-            ) -> crate::ToolOutcome {
+            ) -> ToolOutcome {
                 self.0
                     .execute(started, name, arguments, cancel, deadline)
                     .await
@@ -423,9 +424,9 @@ async fn live_multicall_closes_continue_then_finish_from_structured_history() {
     let key = ProjectPath::from_path(&root).unwrap();
     let tools = CallbackTools::single("observe__workspace", |_, _, args, _, _| {
         if args.get("path").and_then(|v| v.as_str()) == Some("visible.txt") {
-            crate::ToolOutcome::Succeeded(json!({"content": "实际文件"}))
+            ToolOutcome::Succeeded(json!({"content": "实际文件"}))
         } else {
-            crate::ToolOutcome::Failed(ToolError {
+            ToolOutcome::Failed(ToolError {
                 code: "permission_denied".into(),
                 message: "路径越界".into(),
             })
@@ -611,6 +612,7 @@ async fn first_acceptance_reopens_with_frozen_facts_and_used_turn_conflicts() {
     let session_id = sid();
     let turn_profile = crate::profile::TurnProfile::from_loaded(&loaded_profile);
     let settings = lattice_session::store::SessionSettings {
+        node_names: vec![],
         profile: turn_profile.effective,
         system_prompt: turn_profile.system_prompt,
         model: loaded_profile.profile.agent.model,
@@ -702,7 +704,7 @@ async fn stop_at_execution_boundary(boundary: StopBoundary, cancelled: bool) {
     let root = workspace.path().canonicalize().unwrap();
     let project = ProjectPath::from_path(&root).unwrap();
     let tools = CallbackTools::single("observe__workspace", |_, _, _, _, _| {
-        crate::ToolOutcome::Succeeded(json!({"ok": true}))
+        ToolOutcome::Succeeded(json!({"ok": true}))
     });
     let store = Arc::new(SessionStore::create(&layout).unwrap());
     let mut io = CoordinatorStoreIo::acquire(store.clone(), sid())
@@ -1012,124 +1014,85 @@ async fn unlisted_tool_name_closes_step_with_invalid_batch() {
 }
 
 #[tokio::test]
-async fn executor_deadline_after_started_leaves_slot_started_no_result_and_skips_rest() {
+async fn executor_stop_records_terminal_and_skips_rest() {
     use super::super::test_support::{happy_events, setup_fixture};
     use lattice_agent::testing::FakeStreamingLlmClient;
     use lattice_conversation::ToolResultOutcome;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let llm = Arc::new(
-        FakeStreamingLlmClient::builder()
-            .push_events(tool_call_events(&[
-                ("call-1", "work", json!({"seq": 1})),
-                ("call-2", "work", json!({"seq": 2})),
-            ]))
-            .push_events(happy_events())
-            .build(),
-    );
-    let fixture = setup_fixture(llm.clone(), &["work"]);
-    let executed = Arc::new(AtomicUsize::new(0));
-    let executed_clone = executed.clone();
-    let store_for_check = fixture.store.clone();
-    let tools = CallbackTools::single("work", move |started, _, _, _, _| {
-        executed_clone.fetch_add(1, Ordering::SeqCst);
-        let read = store_for_check.begin_read().unwrap();
-        let session_id = started.binding().identity.session_id;
-        let turn_id = started.binding().identity.turn_id;
-        let snapshot = read.turn_detail(session_id, turn_id).unwrap();
-        assert_eq!(snapshot.steps[0].slots[0].progress, SlotState::Started);
-        assert_eq!(snapshot.steps[0].slots[1].progress, SlotState::Registered);
-        crate::ToolOutcome::Deadline
-    });
-    let mut request = fixture.request.clone();
-    request.tools = Some(Arc::new(SharedExecutor(tools)));
-
-    let (detail, _) = fixture.run(request).await;
-    assert_eq!(executed.load(Ordering::SeqCst), 1, "后续槽位不得再分发执行");
-    assert_eq!(llm.call_count(), 1, "Deadline 关闭后不得发起下一步模型请求");
-    assert_eq!(detail.summary.outcome, PublicTurnOutcome::Failed);
-    assert_eq!(
-        detail.summary.notice.as_ref().unwrap().text,
-        "turn deadline exceeded"
-    );
-    assert_eq!(
-        detail.steps[0].end,
-        StepEnd::Stop {
-            cause: StopCause::Deadline
-        }
-    );
-    let slots = &detail.steps[0].slots;
-    assert_eq!(slots.len(), 2);
-    assert_eq!(slots[0].progress, SlotState::Started);
-    assert_eq!(slots[0].outcome, ToolResultOutcome::Indeterminate);
-    assert_eq!(
-        slots[0].reason,
-        Some(SlotReason::Indeterminate(IndeterminateCause::NoResult))
-    );
-    assert_eq!(slots[1].progress, SlotState::Registered);
-    assert_eq!(slots[1].outcome, ToolResultOutcome::NotExecuted);
-    assert_eq!(slots[1].reason, None);
-}
-
-#[tokio::test]
-async fn executor_cancelled_and_indeterminate_outcomes_stop_batch_and_record_terminal_slots() {
-    use super::super::test_support::{happy_events, setup_fixture};
-    use lattice_agent::testing::FakeStreamingLlmClient;
-    use lattice_conversation::ToolResultOutcome;
-
-    for (outcome, expected_turn, expected_reason) in [
+    for (outcome, expected_turn, expected_slot, expected_reason) in [
         (
-            crate::ToolOutcome::Cancelled,
+            ToolOutcome::Cancelled,
             PublicTurnOutcome::Cancelled,
-            SlotReason::Indeterminate(IndeterminateCause::Cancelled),
+            ToolResultOutcome::Cancelled,
+            None,
         ),
         (
-            crate::ToolOutcome::Indeterminate,
+            ToolOutcome::Deadline,
             PublicTurnOutcome::Failed,
-            SlotReason::Indeterminate(IndeterminateCause::Reported),
+            ToolResultOutcome::Deadline,
+            None,
+        ),
+        (
+            ToolOutcome::Indeterminate,
+            PublicTurnOutcome::Failed,
+            ToolResultOutcome::Indeterminate,
+            Some(SlotReason::Indeterminate(IndeterminateCause::Reported)),
         ),
     ] {
         let llm = Arc::new(
             FakeStreamingLlmClient::builder()
                 .push_events(tool_call_events(&[
-                    ("call-1", "work", json!({})),
-                    ("call-2", "work", json!({})),
+                    ("call-1", "work", json!({"seq": 1})),
+                    ("call-2", "work", json!({"seq": 2})),
                 ]))
                 .push_events(happy_events())
                 .build(),
         );
         let fixture = setup_fixture(llm.clone(), &["work"]);
-        let tools = CallbackTools::single("work", move |_, _, _, _, _| outcome.clone());
+        let executed = Arc::new(AtomicUsize::new(0));
+        let executed_clone = executed.clone();
+        let store_for_check = fixture.store.clone();
+        let tools = CallbackTools::single("work", move |started, _, _, _, _| {
+            executed_clone.fetch_add(1, Ordering::SeqCst);
+            let read = store_for_check.begin_read().unwrap();
+            let session_id = started.binding().identity.session_id;
+            let turn_id = started.binding().identity.turn_id;
+            let snapshot = read.turn_detail(session_id, turn_id).unwrap();
+            assert_eq!(snapshot.steps[0].slots[0].progress, SlotState::Started);
+            assert_eq!(snapshot.steps[0].slots[1].progress, SlotState::Registered);
+            outcome.clone()
+        });
         let mut request = fixture.request.clone();
         request.tools = Some(Arc::new(SharedExecutor(tools)));
 
         let (detail, _) = fixture.run(request).await;
-        assert_eq!(llm.call_count(), 1);
+        assert_eq!(executed.load(Ordering::SeqCst), 1, "后续槽位不得再分发执行");
+        assert_eq!(llm.call_count(), 1, "停止后不得发起下一步模型请求");
         assert_eq!(detail.summary.outcome, expected_turn);
         let slots = &detail.steps[0].slots;
         assert_eq!(slots.len(), 2);
         assert!(matches!(slots[0].progress, SlotState::Terminal { .. }));
-        assert_eq!(slots[0].outcome, ToolResultOutcome::Indeterminate);
-        assert_eq!(slots[0].reason, Some(expected_reason));
+        assert_eq!(slots[0].outcome, expected_slot);
+        assert_eq!(slots[0].reason, expected_reason);
         assert_eq!(slots[1].progress, SlotState::Registered);
         assert_eq!(slots[1].outcome, ToolResultOutcome::NotExecuted);
-        if expected_turn == PublicTurnOutcome::Cancelled {
-            assert_eq!(
-                detail.steps[0].end,
-                StepEnd::Stop {
-                    cause: StopCause::Cancelled
-                }
-            );
-        } else {
-            assert_eq!(
-                detail.steps[0].end,
-                StepEnd::Stop {
-                    cause: StopCause::InvocationIndeterminate {
-                        invocation_id: slots[0].invocation_id
-                    }
-                }
-            );
-        }
+        assert_eq!(slots[1].reason, None);
+        let cause = match expected_slot {
+            ToolResultOutcome::Cancelled => StopCause::Cancelled,
+            ToolResultOutcome::Deadline => {
+                assert_eq!(
+                    detail.summary.notice.as_ref().unwrap().text,
+                    "turn deadline exceeded"
+                );
+                StopCause::Deadline
+            }
+            ToolResultOutcome::Indeterminate => StopCause::InvocationIndeterminate {
+                invocation_id: slots[0].invocation_id,
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(detail.steps[0].end, StepEnd::Stop { cause });
     }
 }
 
@@ -1147,7 +1110,7 @@ async fn executor_oversized_output_stores_digest_only_and_continues_next_step() 
     );
     let fixture = setup_fixture(llm.clone(), &["big"]);
     let tools = CallbackTools::single("big", |_, _, _, _, _| {
-        crate::ToolOutcome::Succeeded(json!({
+        ToolOutcome::Succeeded(json!({
             "blob": "a".repeat(MAX_TOOL_CONTENT_BYTES + 128),
         }))
     });
@@ -1367,11 +1330,11 @@ mod fake_tools_tests {
             PublicTurnOutcome::Cancelled
         );
         assert_eq!(
-            cancelled_detail.steps[0].slots[0].reason,
-            Some(SlotReason::Indeterminate(IndeterminateCause::Cancelled))
+            cancelled_detail.steps[0].slots[0].outcome,
+            lattice_conversation::ToolResultOutcome::Cancelled
         );
 
-        // 2. 阻塞期间触发轮次 deadline -> 返回 Deadline，槽位保持 Started / NoResult。
+        // 2. 阻塞期间触发轮次 deadline -> 写入 Deadline 终态。
         let llm_deadline = Arc::new(
             FakeStreamingLlmClient::builder()
                 .push_events(tool_call_events(&[
@@ -1398,10 +1361,13 @@ mod fake_tools_tests {
                 cause: StopCause::Deadline
             }
         );
-        assert_eq!(dl_detail.steps[0].slots[0].progress, SlotState::Started);
+        assert!(matches!(
+            dl_detail.steps[0].slots[0].progress,
+            SlotState::Terminal { .. }
+        ));
         assert_eq!(
-            dl_detail.steps[0].slots[0].reason,
-            Some(SlotReason::Indeterminate(IndeterminateCause::NoResult))
+            dl_detail.steps[0].slots[0].outcome,
+            lattice_conversation::ToolResultOutcome::Deadline
         );
         assert_eq!(dl_detail.steps[0].slots[1].progress, SlotState::Registered);
     }

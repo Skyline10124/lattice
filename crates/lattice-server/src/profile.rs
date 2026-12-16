@@ -110,6 +110,7 @@ mod tests {
         let normalized = TurnProfile::from_loaded(&loaded);
         assert_eq!(normalized.effective.timeout_secs.as_secs(), 300);
         let settings = lattice_session::store::SessionSettings {
+            node_names: vec![],
             profile: normalized.effective.clone(),
             system_prompt: normalized.system_prompt.clone(),
             model: normalized.effective.default_model.clone(),

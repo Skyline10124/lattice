@@ -279,6 +279,8 @@ fn append_step(
                         outcome: "succeeded".into(),
                     }
                 }
+                ResultPayload::Cancelled => ToolState::Cancelled,
+                ResultPayload::Deadline => ToolState::Deadline,
                 ResultPayload::Failed(error) => ToolState::Failed {
                     output_len: 0,
                     error: Some(error.message.clone()),

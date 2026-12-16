@@ -158,6 +158,7 @@ fn each_json(snapshot: &mut JsonStoreSnapshot, mut edit: impl FnMut(&mut Value))
         .values_mut()
         .chain(snapshot.session_settings.values_mut())
         .chain(snapshot.nodes.values_mut())
+        .chain(snapshot.subcalls.values_mut())
         .chain(snapshot.configs.values_mut())
         .chain(snapshot.turn_index.values_mut())
         .chain(snapshot.invocation_index.values_mut())
@@ -183,7 +184,7 @@ fn last_step(
 ) -> std::result::Result<(), String> {
     each_json(snapshot, |value| *value = value["stage"].take());
     snapshot.blob_meta = ctx.scan_blobs_meta()?;
-    Ok(())
+    migrations::migrate_v16_to_v17(snapshot, ctx)
 }
 
 fn fail_step(
@@ -273,10 +274,24 @@ fn downgrade(layout: &StateLayout) {
             }
         }};
     }
+    // 合成旧库也用 v16 的内联形状，完整保留夹具中的子调用。
+    let records = load_write(&tx).unwrap();
+    {
+        let mut nodes = tx.open_table(NODES).unwrap();
+        for ((session, node), value) in records.nodes {
+            let legacy = json!({"legacy": upgrade_gate::project_node(&value), "obsolete": true});
+            nodes
+                .insert(
+                    node_key(session, node).as_slice(),
+                    old_record(OLD, &legacy).as_slice(),
+                )
+                .unwrap();
+        }
+    }
     for def in [SESSIONS, SESSION_SETTINGS, CONFIGS, TURN_INDEX, INDEX] {
         rewrite!(def, as_str, true);
     }
-    rewrite!(NODES, as_slice, true);
+    tx.delete_table(SUBCALLS).unwrap();
     rewrite!(BLOBS, as_str, false);
     if OLD < 13 {
         tx.delete_table(BLOB_META).unwrap();
@@ -328,18 +343,22 @@ pub(super) fn raw_records(path: &std::path::Path) -> BTreeMap<String, RawTable> 
             );
         }
     }
-    let table = tx.open_table(NODES).unwrap();
-    out.insert(
-        "nodes".into(),
-        table
-            .iter()
-            .unwrap()
-            .map(|entry| {
-                let (key, value) = entry.unwrap();
-                (key.value().to_vec(), value.value().to_vec())
-            })
-            .collect(),
-    );
+    for def in [NODES, SUBCALLS] {
+        let Ok(table) = tx.open_table(def) else {
+            continue;
+        };
+        out.insert(
+            redb::TableHandle::name(&def).to_owned(),
+            table
+                .iter()
+                .unwrap()
+                .map(|entry| {
+                    let (key, value) = entry.unwrap();
+                    (key.value().to_vec(), value.value().to_vec())
+                })
+                .collect(),
+        );
+    }
     out
 }
 
@@ -718,6 +737,7 @@ fn v11_migration_only_adds_legacy_completed_reason() {
         sessions: untouched.clone(),
         session_settings: untouched.clone(),
         nodes,
+        subcalls: BTreeMap::new(),
         configs: untouched.clone(),
         turn_index: untouched.clone(),
         invocation_index: untouched.clone(),
@@ -913,43 +933,63 @@ fn production_upgrade_builds_blob_meta_and_rejects_corrupt_old_blob() {
     }
 }
 
+fn old_step(tx: &redb::WriteTransaction, node: u64) -> Value {
+    let nodes = tx.open_table(NODES).unwrap();
+    let key = node_key(sid(1), NodeId(node));
+    let bytes = nodes.get(key.as_slice()).unwrap().unwrap();
+    serde_json::from_slice(&bytes.value()[4..]).unwrap()
+}
+
+fn old_record(version: u32, value: &Value) -> Vec<u8> {
+    let mut bytes = version.to_be_bytes().to_vec();
+    bytes.extend(canonical(value).unwrap());
+    bytes
+}
+
+fn upgrade_second_turn(
+    version: u32,
+    edit: impl FnOnce(&mut Value, &redb::WriteTransaction),
+) -> (tempfile::TempDir, SessionStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StateLayout::in_state_root(dir.path());
+    fs::create_dir_all(layout.lattice_root()).unwrap();
+    let path = layout.lattice_root().join("lattice.redb");
+    fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/store-format/v{version}.redb")),
+        &path,
+    )
+    .unwrap();
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let tx = db.begin_write().unwrap();
+        let mut node = old_step(&tx, 6);
+        edit(&mut node, &tx);
+        tx.open_table(NODES)
+            .unwrap()
+            .insert(
+                node_key(sid(1), NodeId(6)).as_slice(),
+                old_record(version, &node).as_slice(),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(
+        matches!(upgrade_store(&layout).unwrap(), UpgradeOutcome::Upgraded(report) if report.from_version == version && report.to_version == VERSION)
+    );
+    (dir, SessionStore::open(&layout).unwrap())
+}
+
 #[test]
 fn stopped_attempts_survive_real_v11_through_v14_upgrades() {
     for version in [11_u32, 12, 13, 14] {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = StateLayout::in_state_root(dir.path());
-        fs::create_dir_all(layout.lattice_root()).unwrap();
-        let path = layout.lattice_root().join("lattice.redb");
-        fs::copy(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("tests/fixtures/store-format/v{version}.redb")),
-            &path,
-        )
-        .unwrap();
-        {
-            let db = redb::Database::open(&path).unwrap();
-            let tx = db.begin_write().unwrap();
-            {
-                let mut nodes = tx.open_table(NODES).unwrap();
-                let key = node_key(sid(1), NodeId(6));
-                let mut node: Value = serde_json::from_slice(
-                    &nodes.get(key.as_slice()).unwrap().unwrap().value()[4..],
-                )
-                .unwrap();
-                node["reply"] = Value::Null;
-                node["progress"] = json!({"progress":"closed", "end":{"end":"stop", "cause":{"cause":"cancelled"}}});
-                node["attempts"][0]["progress"]["end"] =
-                    json!({"end":"stopped", "cause":{"cause":"cancelled"}});
-                let mut bytes = version.to_be_bytes().to_vec();
-                bytes.extend(canonical(&node).unwrap());
-                nodes.insert(key.as_slice(), bytes.as_slice()).unwrap();
-            }
-            tx.commit().unwrap();
-        }
-        assert!(
-            matches!(upgrade_store(&layout).unwrap(), UpgradeOutcome::Upgraded(report) if report.from_version == version && report.to_version == VERSION)
-        );
-        let db = SessionStore::open(&layout).unwrap();
+        let (_dir, db) = upgrade_second_turn(version, |node, _| {
+            node["reply"] = Value::Null;
+            node["progress"] =
+                json!({"progress":"closed", "end":{"end":"stop", "cause":{"cause":"cancelled"}}});
+            node["attempts"][0]["progress"]["end"] =
+                json!({"end":"stopped", "cause":{"cause":"cancelled"}});
+        });
         let turn = db
             .begin_read()
             .unwrap()
@@ -964,5 +1004,121 @@ fn stopped_attempts_survive_real_v11_through_v14_upgrades() {
                 partial_text: None
             }
         );
+    }
+}
+
+#[test]
+fn slots_survive_real_v11_through_v15_upgrades() {
+    let terminal = |payload: Value| {
+        json!({
+            "progress": "terminal",
+            "result": {"invocation_id": iid(2), "name": "observe__workspace", "payload": payload}
+        })
+    };
+    for version in 11..=15 {
+        for (progress, stop, outcome, reason, cause, turn_outcome) in [
+            (
+                terminal(json!({"outcome":"indeterminate","payload":"cancelled"})),
+                json!({"cause":"cancelled"}),
+                ToolResultOutcome::Cancelled,
+                None,
+                StopCause::Cancelled,
+                PublicTurnOutcome::Cancelled,
+            ),
+            (
+                terminal(json!({"outcome":"indeterminate","payload":"reported"})),
+                json!({"cause":"invocation_indeterminate","invocation_id":iid(2)}),
+                ToolResultOutcome::Indeterminate,
+                Some(SlotReason::Indeterminate(IndeterminateCause::Reported)),
+                StopCause::InvocationIndeterminate {
+                    invocation_id: iid(2),
+                },
+                PublicTurnOutcome::Failed,
+            ),
+            (
+                terminal(json!({"outcome":"succeeded","payload":{
+                    "kind":"json","value":{"secret-result":42},"byte_length":20,
+                    "digest":"dc7f0022752917a6ec08325e12f07e01547f7dd59b47a451f0873efbf69ae521"
+                }})),
+                json!({"cause":"process_exit"}),
+                ToolResultOutcome::Succeeded,
+                None,
+                StopCause::ProcessExit,
+                PublicTurnOutcome::Failed,
+            ),
+            (
+                terminal(json!({"outcome":"failed","payload":{"code":"io","message":"读取失败"}})),
+                json!({"cause":"process_exit"}),
+                ToolResultOutcome::Failed,
+                Some(SlotReason::Failed { code: "io".into() }),
+                StopCause::ProcessExit,
+                PublicTurnOutcome::Failed,
+            ),
+            (
+                json!({"progress":"started"}),
+                json!({"cause":"process_exit"}),
+                ToolResultOutcome::Indeterminate,
+                Some(SlotReason::Indeterminate(IndeterminateCause::NoResult)),
+                StopCause::ProcessExit,
+                PublicTurnOutcome::Failed,
+            ),
+            (
+                json!({"progress":"registered"}),
+                json!({"cause":"process_exit"}),
+                ToolResultOutcome::NotExecuted,
+                None,
+                StopCause::ProcessExit,
+                PublicTurnOutcome::Failed,
+            ),
+        ] {
+            // 只有旧取消载荷需要改写，逐版验证它。其余形状在 v15 验证原样保留。
+            if version < 15 && outcome != ToolResultOutcome::Cancelled {
+                continue;
+            }
+            let (_dir, db) = upgrade_second_turn(version, |node, tx| {
+                // 沿用旧库首轮的工具调用及绑定，在第二轮分配独立的调用标识和索引。
+                let mut first = old_step(tx, 2);
+                node["attempts"] = first["attempts"].take();
+                node["reply"] = first["reply"].take();
+                let call = &mut node["reply"]["parts"][1]["semantic"]["tool_call"]["call"];
+                call["invocation_id"] = json!(iid(2));
+                call["address"]["message"]["turn_id"] = json!(tid(2));
+                let index = json!({"address":call["address"]});
+                tx.open_table(INDEX)
+                    .unwrap()
+                    .insert(
+                        iid(2).to_string().as_str(),
+                        old_record(version, &index).as_slice(),
+                    )
+                    .unwrap();
+                let mut binding = first["slots"][0]["binding"].take();
+                binding["invocation_id"] = json!(iid(2));
+                binding["identity"]["turn_id"] = json!(tid(2));
+                node["slots"] = json!([{"binding":binding,"progress":progress}]);
+                node["progress"] = json!({"progress":"closed","end":{"end":"stop","cause":stop}});
+            });
+            let read = db.begin_read().unwrap();
+            let turn = read.turn_detail(sid(1), tid(2)).unwrap();
+            let step = &turn.steps[0];
+            assert_eq!(step.end, StepEnd::Stop { cause });
+            assert_eq!(turn.summary.outcome, turn_outcome);
+            let [slot] = step.slots.as_slice() else {
+                panic!("第二轮应有一个调用槽位")
+            };
+            assert_eq!(slot.outcome, outcome);
+            assert_eq!(slot.reason, reason);
+            let first = read.turn_detail(sid(1), tid(1)).unwrap();
+            for step in first.steps.iter().chain(&turn.steps) {
+                assert!(step.slots.iter().all(|slot| slot.subcalls.is_empty()));
+            }
+            for session in [sid(1), sid(2)] {
+                assert!(
+                    read.session_settings(session)
+                        .unwrap()
+                        .node_names
+                        .is_empty()
+                );
+            }
+        }
     }
 }

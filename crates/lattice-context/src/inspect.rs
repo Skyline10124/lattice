@@ -231,6 +231,8 @@ fn tool_result_payload_bytes(payload: &ResultPayload) -> usize {
             });
             canonical_json(&value).len()
         }
+        ResultPayload::Cancelled => canonical_json(&json!({"outcome": "cancelled"})).len(),
+        ResultPayload::Deadline => canonical_json(&json!({"outcome": "deadline"})).len(),
         ResultPayload::NotExecuted => canonical_json(&json!({"outcome": "not_executed"})).len(),
         ResultPayload::Indeterminate(cause) => {
             canonical_json(&json!({"outcome": "indeterminate", "cause": cause})).len()

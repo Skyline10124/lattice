@@ -957,7 +957,7 @@ impl Backend {
         let is_new = matches!(request.session, ConfigureSession::New(_));
 
         enum BaseSource {
-            Agent(AgentName),
+            Agent(AgentName, Vec<String>),
             Current(lattice_session::store::SessionSettings),
         }
 
@@ -982,7 +982,7 @@ impl Backend {
                     ),
                     None => None,
                 };
-                (io, BaseSource::Agent(agent_name))
+                (io, BaseSource::Agent(agent_name, vec![]))
             }
             ConfigureSession::Existing(_) => {
                 let api = api.as_ref().ok_or_else(not_found)?;
@@ -1012,7 +1012,7 @@ impl Backend {
                     .await
                     .map_err(ApiError::from)?;
                 let base_source = match request.agent {
-                    Some(agent_name) => BaseSource::Agent(agent_name),
+                    Some(agent_name) => BaseSource::Agent(agent_name, current.node_names),
                     None => BaseSource::Current(current),
                 };
                 (Some(io), base_source)
@@ -1026,13 +1026,16 @@ impl Backend {
         let (settings, adjustment) = blocking(move || {
             let auth = lattice_llm::auth::AuthStore::new(directory.clone());
             let base = match base_source {
-                BaseSource::Agent(name) => {
+                BaseSource::Agent(name, node_names) => {
                     let loaded =
                         crate::profile::load_for_turn(&name, &workspace_for_load, &directory)?;
-                    crate::configure::SettingsBase::Agent(crate::configure::LoadedAgent {
-                        profile: crate::profile::TurnProfile::from_loaded(&loaded),
-                        source_path: loaded.path,
-                    })
+                    crate::configure::SettingsBase::Agent(
+                        crate::configure::LoadedAgent {
+                            profile: crate::profile::TurnProfile::from_loaded(&loaded),
+                            source_path: loaded.path,
+                        },
+                        node_names,
+                    )
                 }
                 BaseSource::Current(ref current) => {
                     crate::configure::SettingsBase::Current(current)

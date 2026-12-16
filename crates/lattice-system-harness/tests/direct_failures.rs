@@ -888,7 +888,7 @@ fn direct_failure_session_lock_rejects_busy_then_accepts_explicit_retry() {
 
 #[cfg(feature = "fake-tools")]
 #[test]
-fn tool_call_deadline_leaves_slot_started_and_stops_turn() {
+fn tool_call_deadline_records_terminal_and_stops_turn() {
     use lattice_system_harness::{SlotOutcome, SlotState};
 
     let driver = driver();
@@ -994,8 +994,8 @@ fn tool_call_deadline_leaves_slot_started_and_stops_turn() {
         require(
             live_slots.len() == 2
                 && live_slots[0].method == "hold_call"
-                && live_slots[0].state == SlotState::Started
-                && live_slots[0].outcome == SlotOutcome::Indeterminate
+                && live_slots[0].state == SlotState::Terminal
+                && live_slots[0].outcome == SlotOutcome::Deadline
                 && live_slots[1].method == "write_marker"
                 && live_slots[1].state == SlotState::Registered
                 && live_slots[1].outcome == SlotOutcome::NotExecuted,
@@ -1023,11 +1023,12 @@ fn tool_call_deadline_leaves_slot_started_and_stops_turn() {
         require(
             slots[0]["binding"]["method"] == "hold_call"
                 && slots[0]["binding"]["tool_identity"] == "fake:hold_call@1"
-                && slots[0]["progress"] == json!({"state": "started"})
-                && slots[0]["outcome"] == "indeterminate"
-                && slots[0]["reason"] == json!({"kind": "indeterminate", "value": "no_result"})
+                && slots[0]["progress"]
+                    == json!({"state": "terminal", "outcome":"deadline", "reason":null, "material":{"kind":"no_content"}})
+                && slots[0]["outcome"] == "deadline"
+                && slots[0]["reason"].is_null()
                 && slots[0]["material"] == json!({"kind": "no_content"}),
-            format!("槽位 0 应停留在已启动状态并读出未决结果：{}", slots[0]),
+            format!("槽位 0 应保存超时终态：{}", slots[0]),
         )?;
         require(
             slots[1]["binding"]["method"] == "write_marker"
@@ -1079,7 +1080,7 @@ fn tool_call_deadline_leaves_slot_started_and_stops_turn() {
         ],
         captures,
         result,
-        "tool_call_deadline_leaves_slot_started_and_stops_turn",
+        "tool_call_deadline_records_terminal_and_stops_turn",
     );
 }
 

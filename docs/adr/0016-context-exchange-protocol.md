@@ -305,7 +305,7 @@ sequenceDiagram
 ```
 
 - 序号在一次 `act` 内从 0 起连续编号；`call_id` 为 `(act 槽位的 InvocationId, 序号)`。
-- 子调用记录存在 `act` 的槽位里，按序号排列，就像尝试存在 Step 里。它没有自己的 InvocationId，不进 InvocationId 索引，ContextOp 不能指向它。
+- 子调用记录归 `act` 的槽位所有，按序号排列。它没有自己的 InvocationId，不进 InvocationId 索引，ContextOp 不能指向它。
 - 子调用记录的阶段只前进：
 
 | 阶段 | 写入内容 | 停在这里时的结论 |
@@ -322,7 +322,7 @@ sequenceDiagram
   - 终态不是 `Indeterminate` 时，全部记录都是 `Settled`。
 
   提交不符时被拒绝；读取时发现不符，按存储损坏处理。
-- 写入量：会话库按 Step 整块保存，每次提交重写整个 Step（回复、各槽位与它们的记录），每个子调用提交两次。按上限估算（未实测）：参数预览至多 1 KiB，effect 条目至多 16 KiB（回执摘要的上限），单条记录约 17 KiB；失败的那条另带 `ToolError`，一次 `act` 至多一条失败。256 个子调用、每条取上限时，一次 `act` 累计重写约 1.1 GB；每条约 1 KiB 时约 67 MB；几十个子调用、每条几百字节的典型情形为 MB 级。第 13 节阶段 2 的验证加一个 256 次子调用的基线（每次提交的耗时与写入字节）；基线不可接受时，先收紧存储侧上限，例如让保存的 effect 条目与第 7 节投影的 64 KiB 对齐，记录存放在槽位内的结构不变。
+- 每个子调用分发和结算各提交一次。若记录随 Step 整块保存，后续提交会反复重写已结算的记录。按 256 次子调用、每条约 17 KiB 估算，仅 Step 编码就会累计约 1.1 GB。因此[子调用记录](../architecture/session/steps.md#子调用记录)独立存表，保留完整回执摘要。第 13 节阶段 2 测量 256 次子调用的提交耗时与写入字节数。
 - 每次 `execute`：`remaining_ms` 为本轮 deadline 的剩余时间；`output_limit` 为 `MAX_OUTPUT_LIMIT`；`catalog_digest` 为开轮时冻结的值。
 - 网关与 `act` 执行器都不重发子调用。
 

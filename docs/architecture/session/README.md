@@ -55,6 +55,8 @@ Step、尝试和调用槽位都会经历几个阶段。节点为它们各保存�
 | 调用槽位 | `Started` | Indeterminate，没有取得结果 |
 | 调用槽位 | `Terminal { result }` | `result`：工具执行器给出的结局与载荷 |
 
+调用槽位还可以按序号关联[子调用记录](steps.md#子调用记录)，每条记录的阶段只从 `Dispatched` 前进到 `Settled`。
+
 这张表是结论的唯一来源，所有读者经会话库的同一处取得。所以树上没有空缺：任何时刻，每个调用槽位都有结果，每次尝试和每个 Step 都有结束方式。执行者在任何时刻消失，树上已有的内容就是这一轮的结局，不需要事后补写。各阶段的事务和推导规则见 [Step 执行与结果保存](steps.md)。
 
 树只追加节点。已使用会话中只有一个节点可以改写：Session 中序号最大、尚未到达 `Closed` 的 Step，由执行这一轮的协调层在 `progress` 前进时改写。`Input`、`ContextOp`、已关闭的 Step、之后已写入新节点的 Step，以及 `turn_start`，都保持不变。
@@ -75,6 +77,7 @@ Turn 没有单独保存的结局，也没有单独的结束节点：最后一个
 | Session 记录 | `SessionId` | 身份、项目绑定、创建与更新时间、当前位置 | `configure(New)` 时写入；当前位置随节点写入和 `rewind` 移动，更新时间随 `configure` 与写入事务刷新 |
 | 会话设置 | `SessionId` | 有效 profile、内联系统提示、可选的模型与推理档位，见[会话设置](settings.md) | `configure` 写入；接受事务与 `rewind` 不修改 |
 | InvocationId 索引 | `InvocationId` | 调用所在的 Step 与片段位置 | 登记调用时写入 |
+| 子调用（`subcalls`） | `(InvocationId, ordinal)` | 所属槽位的一条[子调用记录](steps.md#子调用记录) | 分发时追加，结算时只补全最后一条待结算记录 |
 | 图片字节（`blobs`）与元数据（`blob_meta`） | 图片 SHA-256 | 原始图片字节，以及媒体类型与字节长度；由 `Input` 与 `ContextOp` 中的图片引用指向，相同摘要只存一份 | 写入含图节点或接受含图轮次时去重追加；删除草稿与 `rewind` 不回收 |
 
 一轮的结局、notice、用量汇总和结束时间都从它的 Step 节点得出。配置与图片以内容摘要为键，不会与引用它的节点不一致；两个索引是派生记录，与节点同事务更新。视图、对话分页与 `session log` 只读取图片引用，只在编码模型请求时才读取图片字节。

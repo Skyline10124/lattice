@@ -192,7 +192,8 @@
                         }
                       }
                     }
-                  }
+                  },
+                  "subcalls": []
                 }
               ],
               "step_ordinal": 0,
@@ -428,6 +429,7 @@
         "settings": {
           "effort": "low",
           "model": "openai/model-override",
+          "node_names": [],
           "profile": {
             "agent_name": "alpha",
             "default_effort": "medium",
@@ -539,6 +541,7 @@
         "settings": {
           "effort": "low",
           "model": "openai/model-beta",
+          "node_names": [],
           "profile": {
             "agent_name": "beta",
             "default_effort": "low",

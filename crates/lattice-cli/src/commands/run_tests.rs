@@ -419,6 +419,7 @@ fn human_tool_results_wait_for_terminal_slots_or_execution_end() {
         };
         serde_json::from_value(json!({
             "invocation_id": inv_id,
+            "subcalls": [],
             "binding": {
                 "session_id": ipc_tests::sid(),
                 "turn_id": id,
@@ -585,6 +586,7 @@ fn human_and_json_tool_failure_renders_tool_error_without_legacy_evidence() {
         step.slots.push(
             serde_json::from_value(json!({
                 "invocation_id": inv_id,
+                "subcalls": [],
                 "binding": {
                     "session_id": ipc_tests::sid(),
                     "turn_id": id,

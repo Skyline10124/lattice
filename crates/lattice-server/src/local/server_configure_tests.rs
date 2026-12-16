@@ -518,10 +518,13 @@ pub(super) async fn seed_draft(
     let loaded = crate::profile::load_for_turn(&agent_name, &root, &directory).unwrap();
     let auth = lattice_llm::auth::AuthStore::new(directory.clone());
     let (settings, _) = crate::configure::resolve_settings(
-        crate::configure::SettingsBase::Agent(crate::configure::LoadedAgent {
-            profile: crate::profile::TurnProfile::from_loaded(&loaded),
-            source_path: loaded.path,
-        }),
+        crate::configure::SettingsBase::Agent(
+            crate::configure::LoadedAgent {
+                profile: crate::profile::TurnProfile::from_loaded(&loaded),
+                source_path: loaded.path,
+            },
+            vec![],
+        ),
         None,
         None,
         Some(&auth),

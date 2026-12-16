@@ -6,7 +6,7 @@ use super::*;
 use lattice_conversation::{
     CostEstimate, InvocationId, MessagePart, MessageRole, MessageSemantic, ModelAttemptKey,
     ModelId, NativeMessage, OpaqueProviderState, Protocol, ProviderId, SessionId, TokenUsage,
-    ToolResultOutcome, TurnId, UnboundToolCall, UsageCompleteness,
+    ToolOutcome, ToolResultOutcome, TurnId, UnboundToolCall, UsageCompleteness,
 };
 use lattice_store::StateLayout;
 use redb::ReadableTable;
@@ -26,6 +26,7 @@ mod record_validation;
 mod reply_validation;
 mod session_settings;
 mod step_progress;
+mod subcall_measurement;
 mod transactions;
 mod turn_acceptance;
 mod upgrade;
@@ -250,18 +251,27 @@ fn running(
     (lock, calls)
 }
 
-fn ok_reply() -> ToolReply {
-    ToolReply::Succeeded(json!({"secret-result": 42}))
+fn dispatch() -> lattice_conversation::SubcallDispatch {
+    lattice_conversation::SubcallDispatch::new(
+        "本地".into(),
+        "fs".into(),
+        "read".into(),
+        &json!({"path":"a"}),
+    )
 }
 
-fn failed_reply(code: &str) -> ToolReply {
-    ToolReply::Failed(ToolError {
+fn ok_reply() -> ToolOutcome {
+    ToolOutcome::Succeeded(json!({"secret-result": 42}))
+}
+
+fn failed_reply(code: &str) -> ToolOutcome {
+    ToolOutcome::Failed(ToolError {
         code: code.into(),
         message: "private-error".into(),
     })
 }
 
-fn terminal(binding: &InvocationBinding, reply: ToolReply) -> InvocationTerminal {
+fn terminal(binding: &InvocationBinding, reply: ToolOutcome) -> InvocationTerminal {
     prepare_terminal(binding, reply)
 }
 
@@ -269,7 +279,7 @@ fn finish(
     db: &SessionStore,
     lock: &SessionExecutionLock,
     binding: &InvocationBinding,
-    reply: ToolReply,
+    reply: ToolOutcome,
 ) {
     let started = db.start_invocation(lock, binding, now()).unwrap();
     assert_eq!(started.binding(), binding);
@@ -349,9 +359,21 @@ fn overwrite_records(tx: &redb::WriteTransaction, r: &Records) {
     string_table!(TURN_INDEX, &r.turn_index);
     string_table!(INDEX, &r.index);
     {
+        let mut children = tx.open_table(SUBCALLS).unwrap();
+        children.retain(|_, _| false).unwrap();
         let mut t = tx.open_table(NODES).unwrap();
         t.retain(|_, _| false).unwrap();
         for ((s, n), v) in &r.nodes {
+            if let Node::Step { slots, .. } = v {
+                for slot in slots {
+                    for record in &slot.subcalls {
+                        let key = subcalls::key(slot.binding.invocation_id, record.ordinal);
+                        children
+                            .insert(key.as_slice(), bytes(record).as_slice())
+                            .unwrap();
+                    }
+                }
+            }
             t.insert(node_key(*s, *n).as_slice(), bytes(v).as_slice())
                 .unwrap();
         }

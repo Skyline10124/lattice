@@ -301,6 +301,9 @@ pub enum StepEnd {
 pub struct InvocationSlot {
     pub binding: InvocationBinding,
     pub progress: SlotProgress,
+    /// 明细从同一读事务的 subcalls 表装入，不随 Step 编码。
+    #[serde(skip)]
+    pub subcalls: Vec<lattice_conversation::SubcallRecord>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
@@ -319,14 +322,6 @@ impl InvocationTerminal {
     pub fn result(&self) -> &StoredToolResult {
         &self.result
     }
-}
-/// 工具执行器返回给协调层并可写入会话槽位终态的答复。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolReply {
-    Succeeded(serde_json::Value),
-    Failed(ToolError),
-    Cancelled,
-    Indeterminate,
 }
 pub use lattice_conversation::{
     IndeterminateCause, ResultPayload, StepContent, StoredToolResult, SuccessContent, ToolError,
@@ -651,6 +646,7 @@ pub struct SlotDetail {
     pub invocation_id: InvocationId,
     pub binding: BindingIdentity,
     pub progress: SlotState,
+    pub subcalls: Vec<lattice_conversation::SubcallRecord>,
     pub outcome: ToolResultOutcome,
     pub reason: Option<SlotReason>,
     pub material: MaterialSummary,

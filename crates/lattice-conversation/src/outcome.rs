@@ -9,12 +9,21 @@
 //!
 //! 与模型调用尝试一样分为两个维度：结果表示终态形态，[`crate::IndeterminateCause`] 或执行器返回的
 //! [`crate::ToolError`] 承载具体原因。只有 [`ToolResultOutcome::NotExecuted`] 表示调用从未交给执行器，
-//! 保证无外部效果；其余结果都在槽位越过 `Started` 之后记录。派发后的取消记为
-//! [`ToolResultOutcome::Indeterminate`]（`Cancelled`）。
+//! 保证无外部效果；其余结果都在槽位越过 `Started` 之后记录。
 
 use serde::{Deserialize, Serialize};
 
-/// 工具执行结果的封闭枚举。
+/// 执行器对已开始调用的答复，成功时带尚未计算摘要的原始值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Succeeded(serde_json::Value),
+    Failed(crate::ToolError),
+    Cancelled,
+    Deadline,
+    Indeterminate,
+}
+
+/// 槽位的结局，包含按阶段推导的未执行与结果不确定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolResultOutcome {
@@ -22,6 +31,8 @@ pub enum ToolResultOutcome {
     Succeeded,
     /// 执行器返回 `ToolError`。
     Failed,
+    Cancelled,
+    Deadline,
     /// 从未交给执行器；停止原因记在 Step 的结束原因中，是唯一保证无外部效果的结果。
     NotExecuted,
     /// 槽位越过 `Started` 但没有确定结果，外部效果未知。
@@ -34,6 +45,8 @@ impl ToolResultOutcome {
         match self {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Deadline => "deadline",
             Self::NotExecuted => "not_executed",
             Self::Indeterminate => "indeterminate",
         }
@@ -49,6 +62,8 @@ mod tests {
         let cases = [
             (ToolResultOutcome::Succeeded, "succeeded"),
             (ToolResultOutcome::Failed, "failed"),
+            (ToolResultOutcome::Cancelled, "cancelled"),
+            (ToolResultOutcome::Deadline, "deadline"),
             (ToolResultOutcome::NotExecuted, "not_executed"),
             (ToolResultOutcome::Indeterminate, "indeterminate"),
         ];

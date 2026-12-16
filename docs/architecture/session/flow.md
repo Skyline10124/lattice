@@ -13,8 +13,8 @@ status: active
 5. **同时观察进度。** 前端以 `watch` 观察这个会话（TUI 可在首次提交前已建立观察）：先得到会话头与最近几轮的对话条目，之后接收变化的条目与生成中的文字；前端按 NodeId 替换条目并渲染，后台同时继续执行。见[观察与重连](recovery.md#观察与重连)。
 6. **请求模型。** TurnCoordinator 把预留的 Step 推进到 `Requesting` 并记下第一次尝试，再把当前位置的对话、本次模型参数和本轮冻结的工具目录交给 ModelStepDriver（目录为空时不发送工具定义）。驱动器经请求网关请求模型；纯对话场景下模型直接给出完整回答并进入第 10 步，注入非空工具目录的场景下模型可返回工具调用并进入第 7～9 步。
 7. **登记并执行工具。** TurnCoordinator 核验完整回复（含检查工具名均在本轮冻结目录中），在一个事务中把回复写入这个 Step 节点、为每个调用建立槽位并分配 InvocationId，槽位停在 `Registered`，此时的结论是 NotExecuted。执行某个调用前先检查取消与本轮 deadline，再把该槽位推进到 `Started` 并提交，随后把调用连同取消标志与同一 deadline 交给工具执行器。详细顺序见[调用槽位](steps.md#调用槽位)。
-8. **保存调用结果。** 执行器返回后，TurnCoordinator 把该槽位推进到 `Terminal` 并写入结局与载荷；执行器因 deadline 返回时不把槽位推进到 `Terminal`，直接以 `Stop { Deadline }` 关闭 Step。
-9. **关闭 Step 并继续。** 全部槽位都已返回后，TurnCoordinator 在一个事务中以 `Continue` 关闭这个 Step、预留下一个 Step，并把当前位置前移到它，然后开始下一步骤。ModelStepDriver 接收带有 ToolResult 的对话，模型结合调用结果继续生成回答。
+8. **保存调用结果。** 执行器返回后，TurnCoordinator 把该槽位推进到 `Terminal` 并写入结局与载荷。批次是否继续按[调用槽位](steps.md#调用槽位)判定。
+9. **关闭 Step 并继续。** 全部槽位都返回 Succeeded 或 Failed 后，TurnCoordinator 在一个事务中以 `Continue` 关闭这个 Step、预留下一个 Step，并把当前位置前移到它，然后开始下一步骤。ModelStepDriver 接收带有 ToolResult 的对话，模型结合调用结果继续生成回答。
 10. **关闭 Turn。** 模型给出不含工具调用的完整回答后，协调层在一个事务中把回复写入 Step 节点并以 `Finish` 关闭它。这个 Step 为本轮终点，无需继续预留下一步，Turn 随之关闭。见[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)。
 11. **取得结果。** 最后一个 Step 关闭后，视图推送它的新值，条目带有这一轮的 `TurnSummary`，前端显示结局；此前离开的用户也可以重新打开会话，从同一批节点读到同一结局。
 
@@ -60,7 +60,7 @@ sequenceDiagram
 | --- | --- |
 | 会话树 | 用户消息、各次模型请求、完整模型回复及其调用结果，供重连读取及下一次模型请求使用；来自会话库中已写入的节点 |
 | 当前尝试的段列表 | 模型正在生成的正文与 reasoning，经视图作为生成中的文字推送，用于即时显示；只保存在后台内存，完整回复写入 Step 节点后交由节点承载，不进入历史 |
-| 调用 outcome | 一次工具调用是 Succeeded、Failed、NotExecuted 还是 Indeterminate，由调用槽位中的结果确定 |
+| 调用 outcome | 一次工具调用是 Succeeded、Failed、Cancelled、Deadline、NotExecuted 还是 Indeterminate，由调用槽位中的结果确定 |
 | 结果载荷 | 调用的返回内容（成功 JSON、结构化 `ToolError` 或不确定原因）；供模型使用的文字由 provider 投影从载荷派生，详见[调用槽位](steps.md#调用槽位) |
 | Turn 结局 | 整次请求是 Completed、Failed 还是 Cancelled，连同面向用户的说明 notice，由最后一个 Step 的结束方式得出；完成关闭不限定为业务成功 |
 

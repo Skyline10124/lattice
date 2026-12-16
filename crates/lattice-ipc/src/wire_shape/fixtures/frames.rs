@@ -20,10 +20,11 @@ use super::{
     non_utf8_workspace_path, provider_openai,
     session::{
         channel_cli, channel_tui, context_inspection_full, context_inspection_minimal,
-        sample_context_op_entry, scenario_cancelled, scenario_indeterminate_no_result,
-        scenario_orphan_executing, scenario_orphan_requesting, scenario_orphan_reserved,
-        scenario_retry_then_success, scenario_success_tool_then_finish, scenario_tool_failed,
-        session_record_at, store_session_list_row_full, store_session_list_row_minimal,
+        sample_context_op_entry, scenario_cancelled, scenario_deadline,
+        scenario_indeterminate_no_result, scenario_orphan_executing, scenario_orphan_requesting,
+        scenario_orphan_reserved, scenario_retry_then_success, scenario_success_tool_then_finish,
+        scenario_tool_failed, session_record_at, store_session_list_row_full,
+        store_session_list_row_minimal,
     },
     session_id_primary, session_id_secondary, settings_version_fixed, ts_created, ts_ended,
     turn_id_1, turn_id_2, utf8_store_path,
@@ -361,6 +362,7 @@ pub(super) fn register(book: &mut CaseBook) {
     let retried = scenario_retry_then_success();
     let tool_failed = scenario_tool_failed();
     let cancelled = scenario_cancelled();
+    let deadline = scenario_deadline();
     let orphan_reserved = scenario_orphan_reserved();
     let orphan_requesting = scenario_orphan_requesting();
     let orphan_executing = scenario_orphan_executing();
@@ -1221,6 +1223,7 @@ pub(super) fn register(book: &mut CaseBook) {
         ("retry_then_success", &retried),
         ("tool_failed", &tool_failed),
         ("cancelled", &cancelled),
+        ("deadline", &deadline),
         ("orphan_reserved", &orphan_reserved),
         ("orphan_requesting", &orphan_requesting),
         ("orphan_executing", &orphan_executing),
@@ -1281,6 +1284,12 @@ pub(super) fn register(book: &mut CaseBook) {
         "frame/response/view/entry_step_tool_failed",
         &Response::View(ViewUpdate::Entry {
             entry: Box::new(tool_failed.entries[1].clone()),
+        }),
+    );
+    book.insert(
+        "frame/response/view/entry_step_deadline",
+        &Response::View(ViewUpdate::Entry {
+            entry: Box::new(deadline.entries[1].clone()),
         }),
     );
     book.insert(

@@ -625,6 +625,8 @@ fn tool_lines(
     let dim = role_style(Role::DimMeta);
     let err = role_style(Role::ToolErr);
     let (marker, suffix) = match state {
+        ToolState::Cancelled => (None, " · 已取消".to_owned()),
+        ToolState::Deadline => (None, " · 已超时".to_owned()),
         ToolState::Running => (None, " · 运行中".to_owned()),
         ToolState::Unknown => (None, " · 观察结果未知".to_owned()),
         ToolState::Unavailable { outcome } => (None, format!(" · {outcome}；结果材料不可用")),

@@ -511,3 +511,168 @@ fn non_hex_tool_identity_catalog_digest_and_binding_mismatch() {
         "重开会话库时绑定参数摘要失配必须报错"
     );
 }
+
+#[test]
+fn subcalls_persist_in_order_with_terminal_result() {
+    use lattice_conversation::{SubcallEffects, SubcallOutcome, SubcallStage};
+    for (reply, expected_outcome) in [
+        (ok_reply(), ToolResultOutcome::Succeeded),
+        (ToolOutcome::Cancelled, ToolResultOutcome::Cancelled),
+        (ToolOutcome::Deadline, ToolResultOutcome::Deadline),
+        (ToolOutcome::Indeterminate, ToolResultOutcome::Indeterminate),
+    ] {
+        let (_dir, _layout, db) = store();
+        let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+        let binding = &calls.bindings[0];
+        db.start_invocation(&lock, binding, now()).unwrap();
+        let mut expected = Vec::new();
+        for ordinal in 0..2 {
+            assert_eq!(
+                db.dispatch_subcall(&lock, iid(1), dispatch(), now())
+                    .unwrap(),
+                ordinal
+            );
+            let mut record = dispatch().into_record(ordinal);
+            if reply == ToolOutcome::Indeterminate {
+                expected.push(record);
+                break;
+            }
+            let outcome = SubcallOutcome::Succeeded {
+                content_bytes: Some(ordinal as u64 + 1),
+            };
+            let effects = SubcallEffects::Complete { entries: vec![] };
+            db.settle_subcall(
+                &lock,
+                iid(1),
+                ordinal,
+                outcome.clone(),
+                effects.clone(),
+                now(),
+            )
+            .unwrap();
+            record.stage = SubcallStage::Settled { outcome, effects };
+            expected.push(record);
+        }
+        let terminal = terminal(binding, reply);
+        db.finish_invocation(
+            &lock,
+            TerminalInput {
+                invocation_id: iid(1),
+                terminal,
+            },
+            now(),
+        )
+        .unwrap();
+        let slot = &detail(&db).steps[0].slots[0];
+        assert_eq!(slot.subcalls, expected);
+        assert!(matches!(slot.progress, SlotState::Terminal { .. }));
+        assert_eq!(slot.outcome, expected_outcome);
+    }
+}
+
+#[test]
+fn invalid_subcall_transitions_leave_records_unchanged() {
+    use lattice_conversation::{SubcallEffects, SubcallOutcome};
+    let (_dir, _layout, db) = store();
+    let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+    let binding = &calls.bindings[0];
+    let append = || {
+        db.dispatch_subcall(&lock, iid(1), dispatch(), now())
+            .map(|_| ())
+    };
+    let settle = |ordinal| {
+        db.settle_subcall(
+            &lock,
+            iid(1),
+            ordinal,
+            SubcallOutcome::Succeeded {
+                content_bytes: Some(1),
+            },
+            SubcallEffects::Unavailable,
+            now(),
+        )
+    };
+    let finish = |reply| {
+        db.finish_invocation(
+            &lock,
+            TerminalInput {
+                invocation_id: iid(1),
+                terminal: terminal(binding, reply),
+            },
+            now(),
+        )
+    };
+    let reject = |operation: &dyn Fn() -> Result<()>| {
+        let before = records(&db);
+        assert!(matches!(
+            operation(),
+            Err(StoreError::InvalidTransition { .. })
+        ));
+        assert!(before == records(&db));
+    };
+    reject(&append);
+    reject(&|| settle(0));
+    db.start_invocation(&lock, binding, now()).unwrap();
+    append().unwrap();
+    reject(&append);
+    reject(&|| settle(1));
+    for reply in [
+        ok_reply(),
+        failed_reply("io"),
+        ToolOutcome::Cancelled,
+        ToolOutcome::Deadline,
+    ] {
+        reject(&|| finish(reply.clone()));
+    }
+    settle(0).unwrap();
+    reject(&|| settle(0));
+    append().unwrap();
+    reject(&|| settle(0));
+    finish(ToolOutcome::Indeterminate).unwrap();
+    reject(&append);
+    reject(&|| settle(1));
+}
+
+#[test]
+fn subcalls_commit_without_rewriting_an_unchanged_step() {
+    let (_dir, layout, db) = store();
+    let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+    db.start_invocation(&lock, &calls.bindings[0], now())
+        .unwrap();
+    let before = db.begin_read().unwrap();
+    let node = before.turn_node(tid(1)).unwrap().unwrap();
+    let raw_step = |read: &SessionRead| {
+        let nodes = read.tx.open_table(NODES).unwrap();
+        nodes
+            .get(node_key(node.session_id, node.node).as_slice())
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec()
+    };
+    db.dispatch_subcall(&lock, iid(1), dispatch(), now())
+        .unwrap();
+    let after = db.begin_read().unwrap();
+    assert!(
+        raw_step(&before) == raw_step(&after),
+        "时间戳相同时，分发不应改变步骤编码"
+    );
+    assert!(
+        before.turn_detail(sid(1), tid(1)).unwrap().steps[0].slots[0]
+            .subcalls
+            .is_empty()
+    );
+    let expected = vec![dispatch().into_record(0)];
+    let ConversationEntry::Step { step, .. } = after.entry(node).unwrap() else {
+        panic!("应读到步骤")
+    };
+    assert_eq!(step.slots[0].subcalls, expected);
+    let view = after.view(sid(1), 1).unwrap();
+    let Some(ConversationEntry::Step { step, .. }) = view.entries.last() else {
+        panic!("历史末条应为步骤")
+    };
+    assert_eq!(step.slots[0].subcalls, expected);
+    drop((before, after, lock, db));
+    let reopened = SessionStore::open(&layout).unwrap();
+    assert_eq!(detail(&reopened).steps[0].slots[0].subcalls, expected);
+}

@@ -70,7 +70,7 @@ impl UserMessage {
     }
 }
 
-/// 调用非空、配对完整且全部结果确定的工具步骤。
+/// 调用非空、配对完整且每个调用都返回成功或失败的工具步骤。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletedToolStep(StepContent);
 
@@ -85,7 +85,10 @@ impl CompletedToolStep {
         for result in &step.results {
             match &result.payload {
                 ResultPayload::Succeeded(_) | ResultPayload::Failed(_) => {}
-                ResultPayload::NotExecuted | ResultPayload::Indeterminate(_) => {
+                ResultPayload::Cancelled
+                | ResultPayload::Deadline
+                | ResultPayload::NotExecuted
+                | ResultPayload::Indeterminate(_) => {
                     return Err(RequestHistoryError::NonDeterministicToolResult {
                         invocation: result.invocation_id,
                         outcome: result.payload.outcome(),
@@ -421,6 +424,16 @@ mod tests {
             ),
         ];
         for (label, payload, outcome) in [
+            (
+                "已取消",
+                ResultPayload::Cancelled,
+                ToolResultOutcome::Cancelled,
+            ),
+            (
+                "已超时",
+                ResultPayload::Deadline,
+                ToolResultOutcome::Deadline,
+            ),
             (
                 "调用未执行",
                 ResultPayload::NotExecuted,

@@ -517,6 +517,7 @@ mod tests {
     #[test]
     fn admission_requires_model_and_attributes_unsupported_effort_to_session_settings() {
         let modeless = SessionSettings {
+            node_names: vec![],
             profile: EffectiveProfile {
                 agent_name: AgentName::parse("test").unwrap(),
                 description: None,

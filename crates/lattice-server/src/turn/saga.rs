@@ -527,25 +527,14 @@ pub(crate) async fn run_coordinator_saga(
                         id: binding.invocation_id,
                         name: call.name.clone(),
                     });
-                    match live.join(worker, cancellation).await? {
-                        super::tools::ToolOutcome::Succeeded(value) => {
-                            Ok(ToolReply::Succeeded(value))
-                        }
-                        super::tools::ToolOutcome::Failed(error) => Ok(ToolReply::Failed(error)),
-                        super::tools::ToolOutcome::Cancelled => Ok(ToolReply::Cancelled),
-                        super::tools::ToolOutcome::Indeterminate => Ok(ToolReply::Indeterminate),
-                        super::tools::ToolOutcome::Deadline => Err(DispatchStop::Deadline),
-                    }
+                    live.join(worker, cancellation).await?
                 }
-                Err(cause) => Err(if cause == StopCause::Cancelled {
-                    DispatchStop::Cancelled
-                } else {
-                    DispatchStop::Deadline
-                }),
-            };
-            let reply = match reply {
-                Ok(reply) => reply,
-                Err(stop) => {
+                Err(cause) => {
+                    let stop = if cause == StopCause::Cancelled {
+                        DispatchStop::Cancelled
+                    } else {
+                        DispatchStop::Deadline
+                    };
                     let closed = coordinator
                         .io
                         .close_step(CloseStep::StopExecuting {
@@ -562,7 +551,7 @@ pub(crate) async fn run_coordinator_saga(
                 ResultPayload::Failed(error) => Some(bound_provider_diagnostic(&error.message)),
                 _ => None,
             };
-            let stop = stops_batch(&terminal.result().payload);
+            let stop = terminal.stops_batch();
             coordinator
                 .io
                 .finish_invocation(TerminalInput {

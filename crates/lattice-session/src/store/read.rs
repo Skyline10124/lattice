@@ -305,7 +305,9 @@ fn payload_summary(
             }),
             MaterialSummary::NoContent,
         ),
-        ResultPayload::NotExecuted => (None, MaterialSummary::NoContent),
+        ResultPayload::Cancelled | ResultPayload::Deadline | ResultPayload::NotExecuted => {
+            (None, MaterialSummary::NoContent)
+        }
         ResultPayload::Indeterminate(cause) => (
             Some(SlotReason::Indeterminate(*cause)),
             MaterialSummary::NoContent,
@@ -336,6 +338,7 @@ fn slot_detail(slot: &InvocationSlot) -> SlotDetail {
         invocation_id: slot.binding.invocation_id,
         binding: slot.binding.identity.clone(),
         progress: slot_state(slot),
+        subcalls: slot.subcalls.clone(),
         outcome,
         reason,
         material,
@@ -983,10 +986,13 @@ impl SessionRead {
     }
 
     pub fn node(&self, node: NodeRef) -> Result<Node> {
-        self.local(node.session_id, Selection::Node(node.node))?
+        let mut content = self
+            .local(node.session_id, Selection::Node(node.node))?
             .nodes
             .remove(&(node.session_id, node.node))
-            .ok_or_else(|| missing("node", node.node.0))
+            .ok_or_else(|| missing("node", node.node.0))?;
+        self.load_subcalls(&mut content)?;
+        Ok(content)
     }
 
     /// 按身份键前缀做一次有序范围读取，最多返回 `limit` 个；只读键，不读记录值，也不扫描无关会话。
@@ -1263,8 +1269,15 @@ impl SessionRead {
     }
 
     pub fn turn_detail(&self, session: SessionId, turn: TurnId) -> Result<TurnDetail> {
-        self.local(session, Selection::Turn(turn))?
-            .turn_detail(session, turn)
+        let mut records = self.local(session, Selection::Turn(turn))?;
+        for node in records
+            .nodes
+            .values_mut()
+            .filter(|n| n.turn_id() == Some(turn))
+        {
+            self.load_subcalls(node)?;
+        }
+        records.turn_detail(session, turn)
     }
 
     /// 路径二：沿 `Root -> position` 归约有效模型上下文（全程不读取 `blobs` 表）。
@@ -1395,9 +1408,10 @@ impl SessionRead {
     pub fn entry(&self, node: NodeRef) -> Result<ConversationEntry> {
         self.find_session(node.session_id)?
             .ok_or_else(|| missing("session", node.session_id))?;
-        let content = self
+        let mut content = self
             .find_node(node.session_id, node.node)?
             .ok_or_else(|| missing("node", node.node.0))?;
+        self.load_subcalls(&mut content)?;
         match content {
             Node::Root => Err(invalid("node", "root has no conversation entry")),
             Node::Input {
@@ -1457,6 +1471,14 @@ impl SessionRead {
         }
     }
 
+    fn load_subcalls(&self, node: &mut Node) -> Result<()> {
+        if matches!(node, Node::Step { slots, .. } if !slots.is_empty()) {
+            let table = self.tx.open_table(SUBCALLS).map_err(table_error)?;
+            attach_path(&self.path, subcalls::load(&table, node))?;
+        }
+        Ok(())
+    }
+
     fn find_node(&self, session: SessionId, node: NodeId) -> Result<Option<Node>> {
         self.tx
             .open_table(NODES)
@@ -1468,13 +1490,15 @@ impl SessionRead {
 
     /// 只解码指定路径节点；缺失表示已有路径损坏，不装载整轮配置。
     pub fn path_node(&self, session: SessionId, node: NodeId) -> Result<Node> {
-        self.find_node(session, node)?.ok_or_else(|| {
+        let mut content = self.find_node(session, node)?.ok_or_else(|| {
             corrupt(
                 "nodes",
                 &format!("{}/{}", session, node.0),
                 "missing path node",
             )
-        })
+        })?;
+        self.load_subcalls(&mut content)?;
+        Ok(content)
     }
 
     /// 经 TurnId 索引定位本会话的 `Step 0`，索引缺失或归属不符时报损坏。

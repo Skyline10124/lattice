@@ -88,6 +88,7 @@ fn build_image_store(state_root: &Path, image_count: usize) -> u64 {
         .expect("取得测量会话执行锁失败");
     let project_path = ProjectPath::from_path(state_root).expect("构造规范测试项目路径");
     let settings = SessionSettings {
+        node_names: vec![],
         profile: EffectiveProfile {
             agent_name: AgentName::parse("rss-bench").expect("合法测试代理名"),
             description: None,

@@ -91,6 +91,8 @@ pub(crate) struct Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[rustfmt::skip]
 pub(crate) enum ToolState {
+    Cancelled,
+    Deadline,
     Running,
     Unknown,
     Unavailable { outcome: String },

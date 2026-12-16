@@ -1913,6 +1913,39 @@ fn tool_lines_show_arguments_and_static_running() {
     assert_eq!(line, r#"✓ observe__workspace {"… · 4 B"#, "{narrow:#?}");
 }
 
+#[test]
+fn stopped_tool_has_one_line_without_disclosure_marker() {
+    for (outcome, label) in [("cancelled", "已取消"), ("deadline", "已超时")] {
+        let mut app = test_app(true);
+        let t = turn(1);
+        open_view(
+            &mut app,
+            head(2, Some(t), true),
+            vec![
+                user(1, t, 1, "prompt"),
+                step(2, t, 0)
+                    .sent()
+                    .executing()
+                    .stopped_tool(1, outcome)
+                    .entry(),
+            ],
+        );
+        let shown = transcript(&app);
+        let rows = shown
+            .lines()
+            .filter(|line| line.contains("observe__workspace"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [format!(
+                r#"observe__workspace {{"path":"a.txt"}} · {label}"#
+            )]
+        );
+        assert!(!shown.contains('▾'));
+    }
+}
+
 fn store_hint_cases() -> Vec<(Option<lattice_local::StoreDiagnostic>, Option<&'static str>)> {
     use lattice_local::StoreDiagnostic;
     let version = |found| StoreDiagnostic::UnsupportedVersion {

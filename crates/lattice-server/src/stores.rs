@@ -1209,6 +1209,7 @@ pub(crate) mod upgrade_tests {
         let store = SessionStore::create(layout).unwrap();
         let sid = lattice_local::new_session_id();
         let settings = SessionSettings {
+            node_names: vec![],
             profile: EffectiveProfile {
                 agent_name: lattice_session::AgentName::parse("测试").unwrap(),
                 description: None,

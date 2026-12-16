@@ -46,6 +46,7 @@ async fn first_acceptance_reopen_preserves_identity_without_observers_or_configu
     let root = lattice_server::LocalWorkspaceRoot::from_path(project.path()).unwrap();
     let session_id = new_session_id();
     let settings = SessionSettings {
+        node_names: vec![],
         profile: EffectiveProfile {
             agent_name: loaded_profile.profile.agent.name,
             description: loaded_profile.profile.agent.description,

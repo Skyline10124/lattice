@@ -41,6 +41,8 @@ status: active
 | 运行中 | 一行，使用 `DimMeta`，状态写 `运行中` |
 | 成功 | 一行，以 ToolOk 的 `✓` 开头，状态为结果字节数 |
 | 失败 | 以 `▾` 指示展开，ToolErr 的 `✗` 之后显示错误摘要（`ToolError.message`） |
+| 已取消 | 一行，使用 `DimMeta`，状态写 `已取消` |
+| 已超时 | 一行，使用 `DimMeta`，状态写 `已超时` |
 | 观察未知 | 使用 `DimMeta`，明确尚未取得结果 |
 | 内容不可用 | 使用 `DimMeta`，保留执行 outcome 并提示返回内容不可用 |
 
@@ -110,7 +112,7 @@ status: active
 | --- | --- |
 | `Registered` 或 `Started`，这一轮仍在执行 | 运行中 |
 | `Registered` 或 `Started`，这一轮已结束 | 按会话库给出的结论显示：NotExecuted 或 `Indeterminate(NoResult)` |
-| `Terminal` | 按其中真实 outcome 与内容可用性显示成功、失败或内容不可用，包括 Succeeded 且内容不可用的组合 |
+| `Terminal` | 按其中真实 outcome 与内容可用性显示成功、失败、已取消、已超时或内容不可用，包括 Succeeded 且内容不可用的组合 |
 | 观察中断时仍在运行 | 观察未知，重新 `watch` 后按新的条目显示 |
 
 工具显示不改变消息顺序，也不建立执行事实存储。

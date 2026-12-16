@@ -35,6 +35,7 @@ pub mod model_selection;
 pub mod outcome;
 pub mod result;
 mod stop_cause;
+mod subcall;
 pub mod tool_call;
 pub mod tool_error;
 pub mod usage;
@@ -72,12 +73,16 @@ pub use model_selection::{
     MAX_MODEL_ID_BYTES, MAX_PROVIDER_ID_BYTES, ModelId, ModelIdError, ModelRef, ModelRefError,
     ProviderId, ProviderIdError,
 };
-pub use outcome::ToolResultOutcome;
+pub use outcome::{ToolOutcome, ToolResultOutcome};
 pub use result::{
     IndeterminateCause, MAX_TOOL_CONTENT_BYTES, ResultPayload, StepContent, StepPairingError,
     StoredToolResult, SuccessContent, tool_content_digest, validate_step_pairing,
 };
 pub use stop_cause::StopCause;
+pub use subcall::{
+    SubcallChange, SubcallDispatch, SubcallEffect, SubcallEffects, SubcallOutcome, SubcallRecord,
+    SubcallStage,
+};
 pub use tool_call::{
     ArgumentsDigestMismatch, BoundToolCall, RawToolCall, ToolCallValidation, UnboundToolCall,
     validate_tool_call_batch,

@@ -480,16 +480,13 @@ fn check_tables(tx: &redb::WriteTransaction, from_version: u32) -> Result<()> {
             return Err(corrupt("schema", name, "缺少必需表"));
         }
     }
-    if from_version >= 13 {
-        if !names.contains("blob_meta") {
-            return Err(corrupt("schema", "blob_meta", "缺少必需表"));
+    for (name, since) in [("blob_meta", 13), ("subcalls", 17)] {
+        if from_version >= since && !names.contains(name) {
+            return Err(corrupt("schema", name, "缺少必需表"));
         }
-    } else if names.contains("blob_meta") {
-        return Err(corrupt(
-            "schema",
-            "blob_meta",
-            "旧版会话库不应包含 blob_meta 表",
-        ));
+        if from_version < since && names.contains(name) {
+            return Err(corrupt("schema", name, "旧版会话库不应包含此表"));
+        }
     }
     Ok(())
 }
@@ -523,6 +520,11 @@ fn load_snapshot(tx: &redb::WriteTransaction, from_version: u32) -> Result<JsonS
         sessions: read!(codec::SESSIONS),
         session_settings: read!(codec::SESSION_SETTINGS),
         nodes: read!(codec::NODES),
+        subcalls: if from_version >= 17 {
+            read!(codec::SUBCALLS)
+        } else {
+            Default::default()
+        },
         configs: read!(codec::CONFIGS),
         turn_index: read!(codec::TURN_INDEX),
         invocation_index: read!(codec::INDEX),
@@ -549,6 +551,7 @@ fn write_snapshot(tx: &redb::WriteTransaction, snapshot: &JsonStoreSnapshot) -> 
     write!(codec::SESSIONS, &snapshot.sessions, as_str);
     write!(codec::SESSION_SETTINGS, &snapshot.session_settings, as_str);
     write!(codec::NODES, &snapshot.nodes, as_slice);
+    write!(codec::SUBCALLS, &snapshot.subcalls, as_slice);
     write!(codec::CONFIGS, &snapshot.configs, as_str);
     write!(codec::TURN_INDEX, &snapshot.turn_index, as_str);
     write!(codec::INDEX, &snapshot.invocation_index, as_str);

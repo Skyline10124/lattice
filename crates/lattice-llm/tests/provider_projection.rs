@@ -1435,13 +1435,15 @@ fn structured_result_outcomes_and_large_success() {
             message: "failed".into(),
         }),
         ResultPayload::Failed(rejected),
-        ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+        ResultPayload::Indeterminate(IndeterminateCause::Reported),
         ResultPayload::NotExecuted,
         ResultPayload::Indeterminate(IndeterminateCause::NoResult),
         ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
             digest: [0xab; 32],
             byte_length: 65537,
         }),
+        ResultPayload::Cancelled,
+        ResultPayload::Deadline,
     ];
     for origin in [
         Protocol::ChatCompletions,
@@ -1504,13 +1506,15 @@ fn structured_result_outcomes_and_large_success() {
                 ),
                 3 => assert_eq!(
                     json,
-                    serde_json::json!({"outcome":"indeterminate","cause":"cancelled"})
+                    serde_json::json!({"outcome":"indeterminate","cause":"reported"})
                 ),
                 4 => assert_eq!(json, serde_json::json!({"outcome":"not_executed"})),
                 5 => assert_eq!(
                     json,
                     serde_json::json!({"outcome":"indeterminate","cause":"no_result"})
                 ),
+                7 => assert_eq!(json, serde_json::json!({"outcome":"cancelled"})),
+                8 => assert_eq!(json, serde_json::json!({"outcome":"deadline"})),
                 _ => assert_eq!(json["outcome"], "succeeded"),
             }
             if index == 6 {

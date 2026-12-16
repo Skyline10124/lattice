@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use lattice_conversation::{SessionId, ToolError};
+use lattice_conversation::{SessionId, ToolOutcome};
 use lattice_session::store::StartedInvocation;
 use tokio::time::Instant;
 
@@ -21,24 +21,6 @@ pub struct ToolSpec {
     pub description: String,
     pub input_schema: serde_json::Value,
     pub tool_identity: String,
-}
-
-/// 单次已开始调用的执行结果。
-///
-/// [`ToolOutcome::Deadline`] 表示本次执行因轮次 `deadline` 中止，协调层不提交终态槽位，
-/// 直接关闭当前 Step，使该槽位保持持久 `Started` 并按 `Indeterminate(NoResult)` 读出。
-// 生产默认执行器仅返回 Indeterminate，其余变体由协议匹配与测试/假工具接缝构造。
-#[cfg_attr(
-    not(any(test, feature = "test-utils", feature = "test-fake-tools")),
-    allow(dead_code)
-)]
-#[derive(Clone, Debug, PartialEq)]
-pub enum ToolOutcome {
-    Succeeded(serde_json::Value),
-    Failed(ToolError),
-    Cancelled,
-    Deadline,
-    Indeterminate,
 }
 
 /// 按轮次打开工具目录与执行句柄的可注入接口。

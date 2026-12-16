@@ -4,6 +4,7 @@
 use super::{observer::ObserverSink, types::*};
 use lattice_agent::LlmClient;
 use lattice_agent::testing::FakeStreamingLlmClient;
+use lattice_conversation::ToolOutcome;
 use lattice_llm::TokenUsage;
 use lattice_llm::testing::ScriptEvent;
 use lattice_session::store::SessionStore;
@@ -84,8 +85,8 @@ impl crate::TurnTools for StaticTestTools {
         _arguments: serde_json::Value,
         _cancel: Arc<std::sync::atomic::AtomicBool>,
         _deadline: tokio::time::Instant,
-    ) -> crate::ToolOutcome {
-        crate::ToolOutcome::Succeeded(serde_json::json!({ "tool": name, "ok": true }))
+    ) -> ToolOutcome {
+        ToolOutcome::Succeeded(serde_json::json!({ "tool": name, "ok": true }))
     }
 }
 
@@ -114,6 +115,7 @@ pub(super) fn setup_fixture(llm: Arc<dyn LlmClient>, enabled_tools: &[&str]) -> 
     let session_id = lattice_local::new_session_id();
     let turn_profile = crate::profile::TurnProfile::from_loaded(&loaded_profile);
     let settings = lattice_session::store::SessionSettings {
+        node_names: vec![],
         profile: turn_profile.effective,
         system_prompt: turn_profile.system_prompt,
         model: loaded_profile.profile.agent.model,
