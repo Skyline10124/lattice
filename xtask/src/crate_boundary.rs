@@ -48,6 +48,10 @@ pub const RULES: &[DirectDependencyRule] = &[
         policy: WorkspaceDependencyPolicy::AllowOnly(&[]),
     },
     DirectDependencyRule {
+        package: "lattice-act",
+        policy: WorkspaceDependencyPolicy::AllowOnly(&["lattice-cxp"]),
+    },
+    DirectDependencyRule {
         package: "lattice-context",
         policy: WorkspaceDependencyPolicy::AllowOnly(&["lattice-conversation"]),
     },
@@ -145,6 +149,10 @@ pub const CLOSURE_RULES: &[NormalClosureRule] = &[
             "lattice-agent",
             "lattice-im",
         ],
+    },
+    NormalClosureRule {
+        package: "lattice-daemon",
+        forbidden_packages: &["starlark", "lattice-act"],
     },
 ];
 
@@ -586,6 +594,7 @@ mod tests {
         "lattice-store",
         "lattice-redact",
         "lattice-cxp",
+        "lattice-act",
         "lattice-llm",
         "lattice-profile",
         "lattice-agent",
@@ -613,6 +622,7 @@ mod tests {
 
     fn baseline_spec(name: &str) -> CrateSpec {
         match name {
+            "lattice-act" => CrateSpec::with_deps("lattice-cxp = { path = \"../lattice-cxp\" }\n"),
             "lattice-ipc" => CrateSpec::with_deps(concat!(
                 "lattice-session = { path = \"../lattice-session\" }\n",
                 "lattice-conversation = { path = \"../lattice-conversation\" }\n",
@@ -1216,6 +1226,46 @@ mod tests {
     }
 
     #[test]
+    fn direct_rule_lattice_act_rejects_other_members() {
+        let ws = TestWorkspace::new();
+        assert_direct_rule_rejects_all_forms(
+            &ws,
+            "lattice-act",
+            "lattice-store",
+            "允许的内部依赖：[lattice-cxp]",
+        );
+    }
+
+    #[test]
+    fn daemon_closure_rejects_interpreter_and_runtime() {
+        let metadata = build_graph_metadata(
+            &[
+                "lattice-cli",
+                "lattice-tui",
+                "lattice-local",
+                "lattice-daemon",
+                "lattice-server",
+                "lattice-act",
+            ],
+            &["starlark"],
+            &[
+                ("lattice-daemon", "lattice-server", &[None]),
+                ("lattice-server", "lattice-act", &[None]),
+                ("lattice-server", "starlark", &[None]),
+            ],
+            true,
+        );
+        let hits = check_metadata_normal_closure(&metadata, CLOSURE_RULES).unwrap();
+        assert_eq!(
+            hits,
+            [
+                "lattice-daemon: 普通依赖闭包中可达禁止的包 'lattice-act'，路径：lattice-daemon -> lattice-server -> lattice-act",
+                "lattice-daemon: 普通依赖闭包中可达禁止的包 'starlark'，路径：lattice-daemon -> lattice-server -> starlark",
+            ]
+        );
+    }
+
+    #[test]
     fn direct_rule_lattice_im_rejects_unlisted_workspace_dependencies() {
         let ws = TestWorkspace::new();
         assert_direct_rule_rejects_all_forms(
@@ -1580,7 +1630,13 @@ mod tests {
     #[test]
     fn closure_reports_transitive_path_through_external_intermediate_node() {
         let metadata = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local", "lattice-llm"],
+            &[
+                "lattice-daemon",
+                "lattice-cli",
+                "lattice-tui",
+                "lattice-local",
+                "lattice-llm",
+            ],
             &["external-bridge"],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
@@ -1620,6 +1676,7 @@ mod tests {
         // 环中含禁止包：local -> cycle-a -> lattice-profile -> cycle-a
         let in_cycle = build_graph_metadata(
             &[
+                "lattice-daemon",
                 "lattice-cli",
                 "lattice-tui",
                 "lattice-local",
@@ -1645,6 +1702,7 @@ mod tests {
         // 环后含禁止包：local -> cycle-a -> cycle-b -> cycle-a，且 cycle-b -> tail -> lattice-agent
         let after_cycle = build_graph_metadata(
             &[
+                "lattice-daemon",
                 "lattice-cli",
                 "lattice-tui",
                 "lattice-local",
@@ -1672,7 +1730,12 @@ mod tests {
 
         // 无禁止包的环必须正常终止且无命中
         let clean_cycle = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local"],
+            &[
+                "lattice-daemon",
+                "lattice-cli",
+                "lattice-tui",
+                "lattice-local",
+            ],
             &["cycle-a", "cycle-b"],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
@@ -1692,6 +1755,7 @@ mod tests {
         // 只含 dev 或只含 build 的边不进入普通依赖闭包；`lattice-session` 与 `redb` 允许出现在普通依赖闭包中。
         let clean = build_graph_metadata(
             &[
+                "lattice-daemon",
                 "lattice-cli",
                 "lattice-tui",
                 "lattice-local",
@@ -1722,6 +1786,7 @@ mod tests {
         // 同时含 normal 与 dev 的边进入普通依赖闭包。
         let mixed = build_graph_metadata(
             &[
+                "lattice-daemon",
                 "lattice-cli",
                 "lattice-tui",
                 "lattice-local",
@@ -1751,7 +1816,12 @@ mod tests {
     #[test]
     fn closure_errors_on_missing_resolve_missing_package_or_dangling_node() {
         let missing_resolve = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local"],
+            &[
+                "lattice-daemon",
+                "lattice-cli",
+                "lattice-tui",
+                "lattice-local",
+            ],
             &[],
             &[("lattice-tui", "lattice-local", &[None])],
             false,
@@ -1762,7 +1832,12 @@ mod tests {
             "报错应指出缺少 resolve：{err}"
         );
 
-        let missing_pkg = build_graph_metadata(&["lattice-cli", "lattice-tui"], &[], &[], true);
+        let missing_pkg = build_graph_metadata(
+            &["lattice-daemon", "lattice-cli", "lattice-tui"],
+            &[],
+            &[],
+            true,
+        );
         let err = check_metadata_normal_closure(&missing_pkg, CLOSURE_RULES).unwrap_err();
         assert!(
             err.to_string().contains("受检包 'lattice-local'"),
@@ -1770,7 +1845,12 @@ mod tests {
         );
 
         let dangling = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local"],
+            &[
+                "lattice-daemon",
+                "lattice-cli",
+                "lattice-tui",
+                "lattice-local",
+            ],
             &[],
             &[
                 ("lattice-tui", "lattice-local", &[None]),
