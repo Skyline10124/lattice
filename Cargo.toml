@@ -5,6 +5,7 @@ members = [
     "crates/lattice-redact",
     "crates/lattice-store",
     "crates/lattice-ipc",
+    "crates/lattice-cxp",
     "crates/lattice-local",
     "crates/lattice-llm",
     "crates/lattice-server",
@@ -34,6 +35,7 @@ net-guard       = { path = "crates/net-guard" }
 lattice-redact  = { path = "crates/lattice-redact" }
 lattice-store    = { path = "crates/lattice-store" }
 lattice-ipc      = { path = "crates/lattice-ipc" }
+lattice-cxp      = { path = "crates/lattice-cxp" }
 lattice-local    = { path = "crates/lattice-local" }
 lattice-llm      = { path = "crates/lattice-llm" }
 lattice-server   = { path = "crates/lattice-server" }

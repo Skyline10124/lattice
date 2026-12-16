@@ -15,6 +15,21 @@ LATTICE 是以会话为中心的 LLM 运行时，协调层经可注入的 `ToolE
 见[项目绑定](../architecture/storage.md#项目绑定)。
 _Avoid_: Lower, Turn Workspace, guest workspace, authoritative snapshot
 
+**CXP**:
+上下文交换协议（Context Exchange Protocol）。调用方用它读取操作目录、发起和取消调用、查询回执。
+见[上下文交换协议](../architecture/cxp/README.md)。
+_Avoid_: lancet-protocol, MCP, 节点协议
+
+**CXP 节点**:
+经 CXP 提供操作的外部进程。调用方通过节点名连接，以持久的实例身份核对重连目标。
+见[节点名与连接](../architecture/cxp/protocol.md#节点名与连接)。
+_Avoid_: 节点（单独使用时）, lancet-node（泛指时）, MCP server
+
+**操作**:
+CXP 节点在一种句柄上声明的方法，每次调用作用于该节点授予的一个具名句柄。
+见[目录与形状校验](../architecture/cxp/protocol.md#目录与形状校验)。
+_Avoid_: Tool, API 工具, 接收者
+
 **Tool**:
 工具执行器经 `ToolSpec` 为一轮提供的类型化能力，接受事务把本轮 `ToolSpec` 列表冻结为工具目录，模型的一次 Tool call 由注入的 `ToolExecutor` 执行；生产默认注入空目录的 `NoTools`。
 见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)及[调用槽位](../architecture/session/steps.md#调用槽位)。

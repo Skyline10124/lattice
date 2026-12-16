@@ -1,0 +1,13 @@
+[package]
+name = "lattice-cxp"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "LATTICE 上下文交换协议的消息、帧编解码与形状校验"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

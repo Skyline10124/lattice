@@ -44,6 +44,10 @@ pub const RULES: &[DirectDependencyRule] = &[
         policy: WorkspaceDependencyPolicy::AllowOnly(&[]),
     },
     DirectDependencyRule {
+        package: "lattice-cxp",
+        policy: WorkspaceDependencyPolicy::AllowOnly(&[]),
+    },
+    DirectDependencyRule {
         package: "lattice-context",
         policy: WorkspaceDependencyPolicy::AllowOnly(&["lattice-conversation"]),
     },
@@ -581,6 +585,7 @@ mod tests {
         "lattice-context",
         "lattice-store",
         "lattice-redact",
+        "lattice-cxp",
         "lattice-llm",
         "lattice-profile",
         "lattice-agent",
@@ -1196,6 +1201,18 @@ mod tests {
             "允许的内部依赖：[]",
         );
         assert_direct_normal_violation(&ws, "lattice-redact", "plain-helper");
+    }
+
+    #[test]
+    fn direct_rule_lattice_cxp_rejects_any_workspace_dependency() {
+        let ws = TestWorkspace::new();
+        assert_direct_rule_rejects_all_forms(
+            &ws,
+            "lattice-cxp",
+            "lattice-store",
+            "允许的内部依赖：[]",
+        );
+        assert_direct_normal_violation(&ws, "lattice-cxp", "plain-helper");
     }
 
     #[test]
