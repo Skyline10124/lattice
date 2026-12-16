@@ -51,6 +51,7 @@ pub(crate) async fn open_or_create(
                     agent: Some(agent),
                     model: None,
                     effort: None,
+                    node_names: None,
                 })
                 .await
                 .map_err(|mut err| {
@@ -94,6 +95,7 @@ pub(crate) async fn open_or_create(
             agent: Some(agent),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await?;
     Ok(SessionContext {

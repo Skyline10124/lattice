@@ -387,6 +387,7 @@ async fn configure_session_if_needed(
         agent,
         model,
         effort,
+        node_names: None,
     };
     let configure_result = configure_once_or_interrupt(api, configure_req, signal).await;
     render_update(

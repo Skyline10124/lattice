@@ -16,6 +16,7 @@ status: active
 | `system_prompt` | `Option<String>`（上限 2 MiB） | 有效系统提示正文，随会话设置内联保存；agent 未配置系统提示时为空 |
 | `model` | `Option<ModelRef>` | 当前选择的 provider `id` 与模型 `id`，可以为空 |
 | `effort` | `Option<Effort>` | 当前选择的推理档位，可以为空；为空时模型请求省略档位参数 |
+| `node_names` | `Vec<String>`，可为空，至多 16 个，按名字升序排列且不重复 | 会话选用的 CXP 节点名，写法见 [CXP 线格式](../cxp/protocol.md#节点名与连接) |
 
 会话设置不包含 provider 配置、模型元数据与凭据；这些数据由请求网关在查询能力或发送请求时从全局状态读取，见[模型接入合同](../llm/README.md#组成与归属)，价格的生效时机见[费用估算](../llm/usage.md#费用估算)。
 
@@ -32,6 +33,7 @@ status: active
 设置版本（`SettingsVersion`）是完整会话设置的内容摘要（带域前缀的 SHA-256，64 位小写十六进制）。客户端只比较它是否相等：
 
 - 内容相同则版本相同；把设置改回原值会恢复原来的 `SettingsVersion`。
+- 其他设置相同时，同一组 CXP 节点名无论在请求中以什么顺序给出，都对应同一个 `SettingsVersion`。
 - Session 记录的 `created_at` 与 `updated_at` 时间戳不参与计算。
 - 提交请求可携带 `expected_settings` 核对当前设置版本，见[请求身份与找回](recovery.md#请求身份与找回)。
 
@@ -44,6 +46,13 @@ status: active
 - **给出 `agent` 时**：按 `workspace` 查找并加载该 agent 的 profile（优先 `<workspace>/.lattice/agents/<agent>/agent.toml`，未找到时查全局 `agents/<agent>/agent.toml`），以新加载的 agent 快照与系统提示为基准，基准模型与基准档位取 agent 快照中的 `default_model` 与 `default_effort`。
 - **未给出 `agent` 时**（仅适用于 `Existing(S)`）：以当前会话设置为基准，沿用其中的 `profile`、`system_prompt`、`model` 与 `effort`。
 - **目标模型**：请求显式给出的 `model` 覆盖基准模型；未给出 `model` 时保留基准模型。
+
+`node_names` 独立于 agent 和工作区，按下表取值，从下一轮起生效。
+
+| 目标 | 未给出 `node_names`（`null`） | 给出 `node_names`（数组） |
+| --- | --- | --- |
+| `New(S)` | 空名单 | 使用请求中的名单 |
+| `Existing(S)` | 保持当前名单，换 agent 时也保持 | 用请求中的名单替换当前名单，空数组清空名单 |
 
 保存按目标会话分支执行：
 
@@ -68,6 +77,8 @@ status: active
 模型支持哪些档位由模型层根据 `providers.toml`、模型元数据与 provider `features` 给出，不读取凭据；配置或元数据错误如实返回，不当作没有候选。推理档位与协议请求参数的对应关系见[推理档位](../llm/reasoning.md#推理档位)。
 
 ## 校验与失败
+
+请求给出 `node_names` 时，`configure` 检查个数、名字写法与重复项。违反[名单约束](#会话设置的内容)时返回 BadRequest，保留原有设置。校验通过后按名字排序再保存。`configure` 不检查 CXP 节点是否存在或能否连接。
 
 `configure` 完成 profile 的加载与校验、档位规则，以及会话设置自身的校验；模型是否为空、provider 的凭据与可用性在提交时检查。因此会话设置可以先选用凭据尚未就绪的 provider，也可以暂时没有模型。两处拒绝的完整分类与诊断脱敏见[配置拒绝的原因](acceptance.md#配置拒绝的原因)。
 

@@ -11,7 +11,7 @@ LATTICE 是以会话为中心的 LLM 运行时，协调层经可注入的 `ToolE
 ## 术语
 
 **Local Workspace**:
-会话绑定的规范化项目根目录，其规范路径字节保存在 Session 记录中，并作为 `ToolExecutor::open_turn` 的工作区参数；LATTICE 自身不读写其中的业务文件。
+会话绑定的规范化项目根目录，其规范路径字节保存在 Session 记录中；LATTICE 自身不读写其中的业务文件。
 见[项目绑定](../architecture/storage.md#项目绑定)。
 _Avoid_: Lower, Turn Workspace, guest workspace, authoritative snapshot
 
@@ -131,7 +131,7 @@ _Avoid_: invocation ledger, `invocations.git`, BindingPlan, provider Tool Call I
 _Avoid_: 子槽位, 子 Step, 回执 steps
 
 **ToolExecutor**:
-协调层注入的工具执行接缝：接受事务前按会话与工作区打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。协调层不感知底层运行时或策略细节。
+协调层注入的工具执行接缝：接受事务前按会话与会话设置中的 `node_names` 打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。协调层不感知底层运行时或策略细节。
 见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)及[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: LancetRuntime, global mutable tool registry, ambient host executor
 
@@ -206,7 +206,7 @@ _Avoid_: thinking budget, reasoning mode, effort string
 _Avoid_: voice 模态, 布尔图片开关, 输出模态
 
 **会话设置**:
-英文名 Session settings。会话保存在会话库中的下一轮配置记录（`SessionSettings`），含有效 profile、内联系统提示、可选的模型与可选推理档位，内容摘要构成设置版本（`SettingsVersion`）；由 `configure` 写入或更新，接受一轮时从中冻结本轮配置。provider 配置与凭据不在会话设置中。
+英文名 Session settings。会话保存在会话库中的下一轮配置记录（`SessionSettings`），含有效 profile、内联系统提示、可选的模型与可选推理档位，以及选用的 CXP 节点名单 `node_names`，内容摘要构成设置版本（`SettingsVersion`）；由 `configure` 写入或更新，接受一轮时从中冻结本轮配置。provider 配置与凭据不在会话设置中。
 见[会话设置](../architecture/session/settings.md#会话设置)。
 _Avoid_: frozen configuration, current agent lookup, session config cache
 

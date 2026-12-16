@@ -148,6 +148,10 @@ fn local_error_store() -> LocalError {
     }
 }
 
+fn node_names() -> Vec<String> {
+    vec!["lancet".to_owned(), "notes".to_owned()]
+}
+
 fn session_head_full() -> SessionHead {
     SessionHead {
         session_id: session_id_primary(),
@@ -156,6 +160,7 @@ fn session_head_full() -> SessionHead {
         model: Some(model_gpt5()),
         provider: Some(provider_openai()),
         effort: Some(Effort::High),
+        node_names: node_names(),
         settings_version: settings_version_fixed(),
         turn_id: Some(turn_id_2()),
         owner: true,
@@ -173,6 +178,7 @@ fn session_head_minimal() -> SessionHead {
         model: None,
         provider: None,
         effort: None,
+        node_names: Vec::new(),
         settings_version: settings_version_fixed(),
         turn_id: None,
         owner: false,
@@ -189,16 +195,18 @@ fn configure_request_full() -> ConfigureRequest {
         agent: Some(agent_coder()),
         model: Some(model_ref_gpt5()),
         effort: Some(Effort::High),
+        node_names: Some(node_names()),
     }
 }
 
 fn configure_request_minimal() -> ConfigureRequest {
     ConfigureRequest {
-        session: ConfigureSession::New(session_id_primary()),
+        session: ConfigureSession::Existing(session_id_primary()),
         workspace: non_utf8_workspace_path(),
         agent: None,
         model: None,
         effort: None,
+        node_names: None,
     }
 }
 
@@ -1164,6 +1172,13 @@ pub(super) fn register(book: &mut CaseBook) {
         "configure_request",
         &configure_request_full(),
         &configure_request_minimal(),
+    );
+    book.insert(
+        "fragment/configure_request/empty_node_names",
+        &ConfigureRequest {
+            node_names: Some(Vec::new()),
+            ..configure_request_minimal()
+        },
     );
 
     // EffortAdjustment 仅在 `from != to` 时出现，不存在两者同为 None 的真实状态。

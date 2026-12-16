@@ -2117,6 +2117,7 @@ where
                             agent: None,
                             model: request.model,
                             effort: request.effort,
+                            node_names: None,
                         })
                         .await;
                     (request.generation, result)

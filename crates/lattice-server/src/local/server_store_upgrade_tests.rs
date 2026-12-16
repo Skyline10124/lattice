@@ -246,6 +246,7 @@ fn configure_new(workspace: &std::path::Path) -> ConfigureRequest {
         agent: Some(lattice_session::AgentName::parse("local-test").unwrap()),
         model: None,
         effort: None,
+        node_names: None,
     }
 }
 

@@ -37,7 +37,7 @@ struct StoredVersionOnly {
 }
 
 #[test]
-fn local_ipc_wire_shape_matches_v77_baseline() {
+fn local_ipc_wire_shape_matches_v78_baseline() {
     let mut book = CaseBook::default();
     fixtures::register_all(&mut book);
     gate::check_or_update_snapshot(book);

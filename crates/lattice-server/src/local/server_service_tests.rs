@@ -115,6 +115,7 @@ pub(super) fn configure_new_request(
         agent: Some(AgentName::parse("local-test").expect("合法 agent 名称")),
         model: None,
         effort: None,
+        node_names: None,
     }
 }
 
@@ -1139,6 +1140,7 @@ async fn in_process_configure_new_cleans_up_expired_drafts_on_success_and_reject
             agent: None,
             model: Some(ModelRef::parse("local/updated").unwrap()),
             effort: None,
+            node_names: None,
         })
         .await
         .expect("进程内 configure(Existing) 应成功");

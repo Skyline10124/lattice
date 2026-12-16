@@ -291,7 +291,8 @@ async fn execute_owned(
     if shutdown.load(Ordering::Acquire) {
         return Err(StoreError::WriteDisabled.into());
     }
-    let turn_tools: Arc<dyn TurnTools> = Arc::from(tools.open_turn(session_id, &workspace).await?);
+    let turn_tools: Arc<dyn TurnTools> =
+        Arc::from(tools.open_turn(session_id, &settings.node_names).await?);
     let config = super::live::freeze_config(&settings, &target, turn_tools.specs())?;
     let timeout = config.limits.timeout_secs;
     let accepted_at = chrono::Utc::now();
@@ -513,6 +514,36 @@ mod tests {
     use super::*;
     use lattice_conversation::{Effort::Off, ModelRef};
     use lattice_session::{AgentName, RetryPolicy, TurnTimeout};
+
+    #[tokio::test]
+    async fn open_turn_receives_session_node_names() {
+        use crate::turn::test_support::{happy_events, setup_with_events};
+
+        #[derive(Default)]
+        struct RecordingTools(std::sync::OnceLock<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl crate::ToolExecutor for RecordingTools {
+            async fn open_turn(
+                &self,
+                _session_id: SessionId,
+                node_names: &[String],
+            ) -> Result<Box<dyn TurnTools>> {
+                self.0.set(node_names.to_vec()).unwrap();
+                Ok(Box::new(crate::turn::NoTools))
+            }
+        }
+
+        let fixture = setup_with_events(happy_events(), &[]);
+        fixture.update_settings(|settings| {
+            settings.node_names = vec!["lancet".into(), "notes".into()];
+        });
+        let tools = Arc::new(RecordingTools::default());
+        let mut request = fixture.request.clone();
+        request.tools = Some(tools.clone());
+        fixture.run(request).await;
+        assert_eq!(tools.0.get().unwrap().as_slice(), ["lancet", "notes"]);
+    }
 
     #[test]
     fn admission_requires_model_and_attributes_unsupported_effort_to_session_settings() {

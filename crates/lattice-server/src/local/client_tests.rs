@@ -339,6 +339,7 @@ fn head(id: TurnId, owner: bool) -> SessionHead {
         model: Some(ModelId::parse("test").unwrap()),
         provider: Some(ProviderId::parse("openai-compatible").unwrap()),
         effort: None,
+        node_names: vec![],
         settings_version: serde_json::from_value(serde_json::json!("22".repeat(32))).unwrap(),
         session_id: sid(),
         position: NodeId(2),
