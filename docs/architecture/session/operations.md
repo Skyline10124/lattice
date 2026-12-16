@@ -32,7 +32,7 @@ status: active
 | 查看一个 Turn：`turn` | `LocalClient::turn`、`wait_for_turn` | TurnId | 返回这一轮的 `TurnSummary` 与全部 Step 节点；请求仍在准入时返回在途，没有这个请求时返回 NotFound；接受结果不明时用它找回 |
 | 投喂输入：`feed` | `LocalClient::feed` | 已有会话、工作区路径、来源渠道、保序的文本与图片片段，可选期望位置 | 写入一条 `Input` 节点并推进当前位置，观察者实时收到新条目；不触发模型请求 |
 | 上下文操作：`context_op` | `LocalClient::context_op` | 已有会话、工作区路径、`ContextOp`、供替换引用的图片，可选期望位置 | 写入一条 `ContextOp` 节点并推进当前位置，观察者实时收到新条目；编辑不合法返回 BadRequest |
-| 独立触发：`trigger` | `LocalClient::trigger`、`start_trigger`、`start_trigger_submission` | 已有会话、TurnId、工作区路径、触发渠道，可选期望设置与期望位置；不携带新输入 | 当前路径归约后的有效上下文为空时返回 BadRequest；否则与 `submit` 一样接受并执行一轮 |
+| 独立触发：`trigger` | `LocalClient::trigger`、`start_trigger`、`start_trigger_submission` | 已有会话、TurnId、工作区路径、触发渠道，可选期望设置与期望位置；不携带新输入 | 有效上下文不满足 [`trigger` 的准入要求](acceptance.md#请求接受)时返回 BadRequest；否则与 `submit` 一样接受并执行一轮 |
 | 提交：`submit` | `LocalClient::start_turn`、`start_submission`（返回 `LocalTurn`） | 已有会话、TurnId、工作区路径、触发渠道、一条或多条带渠道的输入，可选期望设置与期望位置 | 接受后由 `LocalTurn` 交付接受回执与观察更新，见[请求接受](acceptance.md#请求接受)与[请求身份与找回](recovery.md#请求身份与找回) |
 | 检查有效上下文：`inspect` | `LocalClient::inspect` | SessionId 与可选位置（缺省为当前位置） | 纯只读，不受活跃 Turn 影响；会话或节点不存在时返回 NotFound |
 | 查看用量：`usage` | `LocalClient::usage` | SessionId 或前缀 | 见[当前路径的用量查询](#当前路径的用量查询) |

@@ -61,8 +61,8 @@ _Avoid_: pending prompt, Turn input owner, message queue entry
 _Avoid_: destructive edit, history rewrite, rewind
 
 **有效模型上下文**:
-英文名 Effective model context（`EffectiveContext`）。从会话树根节点到指定位点的父链经 `lattice-context` 顺序归约全部 `Input`、有完整回复或非空停止正文的 `Step` 与 `ContextOp` 后得到的净上下文视图：`project()` 将其投影为发往请求网关的有序消息，`inspect()` 返回客观字节与结构统计快照 `ContextInspection`（不含 `32 MiB` 预算或模型图片模态判定）。
-见[表、读取范围与 rewind](../architecture/session/README.md#表读取范围与-rewind)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
+英文名 Effective model context（`EffectiveContext`）。从会话树根节点到指定位点的父链经 `lattice-context` 顺序归约全部 `Input`、有完整回复或非空停止正文的 `Step` 与 `ContextOp` 后得到的净上下文视图：一轮的首步与后续步骤分别经 `project_first_step()`、`project_continuation()` 将其投影为发往请求网关的对话，`inspect()` 返回客观字节与结构统计快照 `ContextInspection`（不含 `32 MiB` 预算或模型图片模态判定）。
+见[表、读取范围与 rewind](../architecture/session/README.md#表读取范围与-rewind)、[对话数据与模型投影](../architecture/session/conversation.md#回放与跨-provider-投影)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: raw transcript, view window, token budget cache
 
 **Turn**:

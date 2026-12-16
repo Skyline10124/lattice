@@ -45,7 +45,7 @@ status: active
 stateDiagram-v2
     [*] --> 草稿会话: configure(New)
     草稿会话 --> 草稿会话: configure(Existing)
-    草稿会话 --> 已使用会话: 写入首个非根节点（feed / context_op / submit / trigger）
+    草稿会话 --> 已使用会话: 写入首个非根节点（feed / submit）
     草稿会话 --> [*]: 逾期清理删除
     已使用会话 --> 已使用会话: configure(Existing) / feed / context_op / 接受新轮 / rewind
 ```
