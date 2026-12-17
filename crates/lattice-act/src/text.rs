@@ -64,28 +64,17 @@ fn text_view_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = 0)] after: usize,
     ) -> starlark::Result<TextView> {
         let re = crate::regex(pattern)?;
-        if this.0.is_empty() {
-            return Ok(TextView(Vec::new()));
-        }
-
-        let mut selected = vec![false; this.0.len()];
+        let mut out = Vec::new();
+        let mut next = 0;
         for (idx, line) in this.0.iter().enumerate() {
             if re.is_match(strip_line_ending(line)) {
-                let start = idx.saturating_sub(before);
-                let end = idx.saturating_add(after).min(this.0.len() - 1);
-                for flag in &mut selected[start..=end] {
-                    *flag = true;
-                }
+                // 命中区间的右端单调递增，只追加尚未输出的行。
+                let start = idx.saturating_sub(before).max(next);
+                let end = (idx + 1).saturating_add(after).min(this.0.len());
+                out.extend_from_slice(&this.0[start..end]);
+                next = end;
             }
         }
-
-        let out = this
-            .0
-            .iter()
-            .zip(selected)
-            .filter(|&(_, keep)| keep)
-            .map(|(line, _)| line.clone())
-            .collect();
         Ok(TextView(out))
     }
 

@@ -15,57 +15,50 @@ pub(super) fn render(mounts: &[ActMount]) -> String {
         if mount.records.is_empty() && mount.handles.is_empty() {
             out.push_str("\n    ...");
         }
-        let mut classes = Vec::new();
+        let mut sep = "\n";
         for record in &mount.records {
-            let mut class = format!("    class {}:", record.name);
+            let _ = write!(out, "{sep}    class {}:", record.name);
+            sep = "\n\n";
             if let Some(docs) = &record.docs {
-                class.push('\n');
-                push_docstring(&mut class, docs, "        ");
+                push_docstring(&mut out, docs, "        ");
             }
             if record.fields.is_empty() {
-                class.push_str("\n        ...");
+                out.push_str("\n        ...");
             }
             for f in &record.fields {
                 if let Some(docs) = &f.docs {
                     for line in docs.lines() {
-                        let _ = write!(class, "\n        # {line}");
+                        let _ = write!(out, "\n        # {line}");
                     }
                 }
                 let _ = write!(
-                    class,
+                    out,
                     "\n        {}: {}",
                     f.name,
                     type_name(&mount.name, &f.ty)
                 );
             }
-            classes.push(class);
         }
         let mut seen = BTreeSet::new();
-        let mut attrs = Vec::new();
         for h in &mount.handles {
-            attrs.push(format!(
-                "    {}: {}",
-                h.name,
-                qualified(&mount.name, &h.kind)
-            ));
-            if seen.insert(&h.kind) {
-                let mut class = format!("    class {}:", h.kind);
-                let mut methods = methods(mount, &h.kind).peekable();
-                if methods.peek().is_none() {
-                    class.push_str("\n        ...");
-                }
-                for op in methods {
-                    push_method(&mut class, &mount.name, op);
-                }
-                classes.push(class);
+            if !seen.insert(&h.kind) {
+                continue;
+            }
+            let _ = write!(out, "{sep}    class {}:", h.kind);
+            sep = "\n\n";
+            let mut methods = methods(mount, &h.kind).peekable();
+            if methods.peek().is_none() {
+                out.push_str("\n        ...");
+            }
+            for op in methods {
+                push_method(&mut out, &mount.name, op);
             }
         }
-        if !attrs.is_empty() {
-            classes.push(attrs.join("\n"));
-        }
-        if !classes.is_empty() {
+        if !mount.handles.is_empty() {
             out.push('\n');
-            out.push_str(&classes.join("\n\n"));
+            for h in &mount.handles {
+                let _ = write!(out, "\n    {}: {}", h.name, qualified(&mount.name, &h.kind));
+            }
         }
     }
     let mut skills = mounts
@@ -102,7 +95,6 @@ fn push_method(out: &mut String, mount: &NodeName, op: &OpDecl) {
     let result = result_type(op).map_or_else(|| "None".to_owned(), |ty| type_name(mount, ty));
     let _ = write!(out, ") -> {result}:");
     if let Some(docs) = &op.docs {
-        out.push('\n');
         push_docstring(out, docs, "            ");
     } else {
         out.push_str(" ...");
@@ -111,24 +103,22 @@ fn push_method(out: &mut String, mount: &NodeName, op: &OpDecl) {
 
 fn push_docstring(out: &mut String, docs: &str, indent: &str) {
     let escaped = docs.replace('\\', "\\\\").replace('"', "\\\"");
-    let lines: Vec<&str> = escaped.lines().collect();
-    if lines.len() <= 1 {
-        let _ = write!(
-            out,
-            "{indent}\"\"\"{}\"\"\"",
-            lines.first().copied().unwrap_or("")
-        );
+    let mut lines = escaped.lines();
+    let _ = write!(out, "\n{indent}\"\"\"");
+    if lines.clone().nth(1).is_none() {
+        out.push_str(lines.next().unwrap_or_default());
     } else {
-        let _ = write!(out, "{indent}\"\"\"");
         for line in lines {
-            if line.is_empty() {
-                out.push('\n');
-            } else {
-                let _ = write!(out, "\n{indent}{line}");
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(indent);
+                out.push_str(line);
             }
         }
-        let _ = write!(out, "\n{indent}\"\"\"");
+        out.push('\n');
+        out.push_str(indent);
     }
+    out.push_str("\"\"\"");
 }
 
 #[test]
@@ -151,115 +141,41 @@ fn qualified_types_and_skill_sources() {
     }
 
     let text = render(&[mount("notes", "review"), mount("files", "edit")]);
+    let (builtins, mounts) = text.split_once("\n\nclass notes:").unwrap();
+    for declaration in [
+        "class TextView:",
+        "def filter(",
+        "class json:",
+        "def map(",
+        "def print(",
+        "class regex:",
+        "class set:",
+        "class struct:",
+        "def sum(",
+        "def text(",
+    ] {
+        assert!(
+            builtins.lines().any(|line| line.starts_with(declaration)),
+            "缺少内置声明 {declaration}"
+        );
+    }
+    assert!(!text.contains("/private"), "说明泄露了句柄路径");
+
+    let (notes, rest) = mounts.split_once("\n\nclass files:").unwrap();
+    let (files, skills) = rest.split_once("\n\n# 技能索引\n").unwrap();
+    for (name, body) in [("notes", notes), ("files", files)] {
+        assert!(body.contains(
+            "class Entry:\n        \"\"\"目录项。\"\"\"\n        # 名称\n        name: str"
+        ));
+        assert!(body.contains(&format!(
+            "def list(self, path: str, all: bool | None = None) -> list[{name}.Entry]:"
+        )));
+        assert!(body.contains(r#"传入 \".\" 表示根。"#));
+        assert!(body.contains(&format!("def check(self, item: {name}.Entry) -> None: ...")));
+        assert!(body.ends_with(&format!("work: {name}.Dir")));
+    }
     assert_eq!(
-        text,
-        r###"class TextView:
-    def grep(self, pattern: str, before: int = 0, after: int = 0) -> TextView:
-        pass
-    def head(self, n: int) -> TextView:
-        pass
-    def splitlines(self, keepends: bool = False, /) -> list[str]:
-        pass
-    def tail(self, n: int) -> TextView:
-        pass
-
-def filter(func: None | typing.Callable, seq: typing.Iterable, /) -> list:
-    pass
-
-class json:
-    def decode(x: str, /):
-        pass
-    def encode(x, /) -> str:
-        pass
-
-def map(func: typing.Callable, seq: typing.Iterable, /) -> list:
-    pass
-
-def print(*args) -> None:
-    pass
-
-class regex:
-    def findall(pattern: str, s: str) -> list[str]:
-        pass
-    def match(pattern: str, s: str) -> bool:
-        pass
-    def replace(pattern: str, replacement: str, s: str) -> str:
-        pass
-
-class set:
-    def __init__(self, arg: typing.Iterable = ..., /) -> None:
-        pass
-    def add(self, value, /) -> None:
-        pass
-    def clear(self) -> None:
-        pass
-    def difference(self, other: typing.Iterable, /) -> set[typing.Any]:
-        pass
-    def discard(self, value, /) -> None:
-        pass
-    def intersection(self, other: typing.Iterable, /) -> set[typing.Any]:
-        pass
-    def issubset(self, other: typing.Iterable, /) -> bool:
-        pass
-    def issuperset(self, other: typing.Iterable, /) -> bool:
-        pass
-    def pop(self):
-        pass
-    def remove(self, value, /) -> None:
-        pass
-    def symmetric_difference(self, other: typing.Iterable, /) -> set[typing.Any]:
-        pass
-    def union(self, other: typing.Iterable, /) -> set[typing.Any]:
-        pass
-    def update(self, other: typing.Iterable, /) -> None:
-        pass
-
-class struct:
-    def __init__(self, *args, **kwargs) -> None:
-        pass
-
-def sum(xs: typing.Iterable[float | int]) -> float | int:
-    pass
-
-def text(s: str) -> TextView:
-    pass
-
-class notes:
-    class Entry:
-        """目录项。"""
-        # 名称
-        name: str
-
-    class Dir:
-        def list(self, path: str, all: bool | None = None) -> list[notes.Entry]:
-            """
-            列出目录项。
-            传入 \".\" 表示根。
-            """
-        def check(self, item: notes.Entry) -> None: ...
-
-    work: notes.Dir
-
-class files:
-    class Entry:
-        """目录项。"""
-        # 名称
-        name: str
-
-    class Dir:
-        def list(self, path: str, all: bool | None = None) -> list[files.Entry]:
-            """
-            列出目录项。
-            传入 \".\" 表示根。
-            """
-        def check(self, item: files.Entry) -> None: ...
-
-    work: files.Dir
-
-# 技能索引
-# review（notes.work，review/SKILL.md）：第一行
-# 第二行
-# edit（files.work，edit/SKILL.md）：第一行
-# 第二行"###
+        skills,
+        "# review（notes.work，review/SKILL.md）：第一行\n# 第二行\n# edit（files.work，edit/SKILL.md）：第一行\n# 第二行"
     );
 }

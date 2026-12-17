@@ -3,7 +3,7 @@
 
 //! 每个挂载独立构造名义类型。绑定方法只持有声明，管道由单次求值独占。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -93,8 +93,7 @@ type Records = BTreeMap<String, RecordDecl>;
 struct Types<'a> {
     mount: &'a NodeName,
     records: &'a Arc<Records>,
-    built: BTreeMap<String, StaticTy>,
-    building: BTreeSet<String>,
+    record_types: BTreeMap<String, StaticTy>,
 }
 
 impl Types<'_> {
@@ -115,13 +114,12 @@ impl Types<'_> {
     }
 
     fn record(&mut self, name: &str) -> StaticTy {
-        if let Some(ty) = self.built.get(name) {
+        if let Some(ty) = self.record_types.get(name) {
             return ty.clone();
         }
-        // 只放宽环上的回边，实际值仍逐字段核验。
-        if !self.building.insert(name.to_owned()) {
-            return StructRef::starlark_type_repr();
-        }
+        // 递归引用先读到 struct，字段解析完毕后再换成完整类型。
+        self.record_types
+            .insert(name.to_owned(), StructRef::starlark_type_repr());
         let record = &self.records[name];
         let ty = nominal(
             qualified(self.mount, name),
@@ -131,8 +129,7 @@ impl Types<'_> {
                 .iter()
                 .map(|f| (f.name.clone(), self.resolve(&f.ty, false))),
         );
-        self.building.remove(name);
-        self.built.insert(name.to_owned(), ty.clone());
+        self.record_types.insert(name.to_owned(), ty.clone());
         ty
     }
 
@@ -190,8 +187,7 @@ pub(super) fn register(builder: &mut GlobalsBuilder, mounts: &[ActMount]) {
         let mut types = Types {
             mount: &mount.name,
             records: &records,
-            built: BTreeMap::new(),
-            building: BTreeSet::new(),
+            record_types: BTreeMap::new(),
         };
         let mut kinds = BTreeMap::new();
         let mut handles = BTreeMap::new();
@@ -524,7 +520,7 @@ mod tests {
             ],
             "records":[
                 {"name":"Entry","fields":[{"name":"name","ty":"String"},{"name":"size","ty":{"Option":"Int"}}]},
-                {"name":"Other","fields":[]}
+                {"name":"Other","fields":[{"name":"parent","ty":{"Option":{"Record":"Other"}}}]}
             ],
             "ops":[
                 {"handle_kind":"ReadDir","method":"read","params":[{"name":"path","ty":"String"},{"name":"missing_ok","ty":{"Option":"Bool"}}],"returns":{"Direct":{"Record":"Entry"}},"effects":[]},
@@ -567,6 +563,7 @@ mod tests {
             "files.ro.read()",
             "files.ro.read(5)",
             "files.work.write(files.ro.other())",
+            "return files.ro.other().parnet",
             "return files.ro.read('d').naem",
         ] {
             let (result, calls) = execute(&format!("files.ro.read('探针')\n{line}"), &[entry()]);

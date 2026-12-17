@@ -390,6 +390,7 @@ mod tests {
             r#"t = text("a\r\nb\nc\rd\ne")
 return [
     t.grep("b|c", before = 1, after = 1),
+    t.grep("a|d|e", after = 1),
     t.head(2).splitlines(True), t.tail(2),
     regex.match("a", "ba"), regex.match("a", "ab"),
     regex.findall("[0-9]+", "a12b34"),
@@ -401,6 +402,7 @@ return [
             result.value,
             json!([
                 "a\r\nb\nc\rd\n",
+                "a\r\nb\nd\ne",
                 ["a\r\n", "b\n"],
                 "d\ne",
                 false,
