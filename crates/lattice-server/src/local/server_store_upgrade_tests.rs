@@ -30,7 +30,6 @@ async fn start(
                 Some(server_layout.lattice_root().parent().unwrap().to_path_buf()),
                 "升级测试".into(),
                 vec![],
-                Arc::new(crate::turn::NoTools),
             );
             Arc::get_mut(&mut backend).unwrap().metadata =
                 super::super::metadata::MetadataRefresh::without_network();

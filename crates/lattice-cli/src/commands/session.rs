@@ -63,6 +63,9 @@ pub struct SendArgs {
         value_parser = parse_agent_name
     )]
     pub agent: Option<lattice_local::AgentName>,
+    /// 设置 CXP 节点名单，用逗号分隔，空字符串表示清空
+    #[arg(long, value_name = "名单", value_parser = crate::parse_nodes)]
+    pub nodes: Option<std::vec::Vec<String>>,
     /// 模型引用 <provider>/<model>，省略时继承
     #[arg(long, value_name = "模型", value_parser = parse_model_ref)]
     pub model: Option<lattice_local::ModelRef>,

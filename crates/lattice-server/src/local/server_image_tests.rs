@@ -64,7 +64,7 @@ async fn submit_with_images_via_gateway(
             expected_settings: Some(settings_version),
             expected_position: None,
             cancel_flag: None,
-            tools: Some(env.backend.tools.clone()),
+            tools: env.backend.tools.clone(),
             #[cfg(any(test, feature = "test-utils"))]
             test_llm: None,
         },

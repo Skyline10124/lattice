@@ -1,7 +1,7 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 协调层的最小工具执行接缝与默认空实现。
+//! 协调层的最小工具执行接缝。
 //!
 //! 协调层只在轮次开始前按会话与选用的 CXP 节点名打开一次 [`TurnTools`] 冻结工具目录，
 //! 并在单个调用槽位持久提交为 `Started` 之后交接执行，不感知底层运行时或策略细节。
@@ -94,47 +94,16 @@ pub trait TurnTools: Send + Sync {
     ) -> ToolOutcome;
 }
 
-/// 不暴露任何工具的生产默认执行器。
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoTools;
-
-#[async_trait::async_trait]
-impl ToolExecutor for NoTools {
-    async fn open_turn(
-        &self,
-        _session_id: SessionId,
-        _node_names: &[String],
-    ) -> crate::session::Result<Box<dyn TurnTools>> {
-        Ok(Box::new(Self))
-    }
-}
-
-#[async_trait::async_trait]
-impl TurnTools for NoTools {
-    fn specs(&self) -> &[ToolSpec] {
-        &[]
-    }
-
-    async fn execute(
-        &self,
-        _started: StartedInvocation,
-        _name: &str,
-        _arguments: serde_json::Value,
-        _subcalls: Subcalls,
-        _cancel: Arc<AtomicBool>,
-        _deadline: Instant,
-    ) -> ToolOutcome {
-        // 空目录在注册阶段即按 InvalidBatch 拒绝任何工具调用；此处仅作防御性兜底。
-        ToolOutcome::Indeterminate
-    }
-}
-
-pub(crate) fn default_tool_executor() -> Arc<dyn ToolExecutor> {
+pub(crate) fn default_tool_executor(
+    gateway: Arc<lattice_cxp_gateway::CxpGateway>,
+    build_id: &str,
+    auth: Option<lattice_llm::auth::AuthStore>,
+) -> Arc<dyn ToolExecutor> {
     #[cfg(feature = "test-fake-tools")]
     if let Ok(raw) = std::env::var(fake::TEST_TOOLS_ENV) {
         return Arc::new(fake::FakeToolExecutor::from_env_value(&raw));
     }
-    Arc::new(NoTools)
+    Arc::new(super::act::ActExecutor::new(gateway, build_id, auth))
 }
 
 #[cfg(feature = "test-fake-tools")]
@@ -142,7 +111,7 @@ pub(crate) mod fake {
     //! 仅在显式开启 `test-fake-tools` 时编译的确定性假工具执行器。
     //!
     //! 进程启动环境设置 `LATTICE_TEST_TOOLS`（逗号分隔的工具名列表）时启用；
-    //! 未设置该环境变量时仍注入 [`super::NoTools`]。单个调用的行为由 JSON 参数中的
+    //! 未设置该环境变量时仍使用生产执行器。单个调用的行为由 JSON 参数中的
     //! `"action"` 与可选标记路径字段控制：
     //! - 省略 `"action"` 或 `"action": "read"`：返回 `"value"`（默认固定只读对象）；
     //! - `"action": "append_marker"`：向 `"path"` 指定的绝对路径追加 `"line"`（默认 `<name>:<invocation_id>\n`）；

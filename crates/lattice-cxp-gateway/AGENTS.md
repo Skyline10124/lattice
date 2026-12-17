@@ -15,7 +15,7 @@
 
 ## 先读
 
-- [CXP 网关](../../docs/architecture/cxp/gateway.md)与[线格式和调用规则](../../docs/architecture/cxp/protocol.md)
+- [`act` 执行器](../../docs/architecture/cxp/executor.md)、[CXP 网关](../../docs/architecture/cxp/gateway.md)与[线格式和调用规则](../../docs/architecture/cxp/protocol.md)
 - [子调用记录](../../docs/architecture/session/steps.md#子调用记录)、[私有存储与持久化](../../docs/architecture/storage.md)与[Crate 职责与依赖边界](../../docs/architecture/crates.md)
 
 ## 约束

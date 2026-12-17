@@ -27,6 +27,7 @@ pub(crate) struct TelegramGatewayConfig {
     pub(crate) allowed_senders: BTreeSet<SenderKey>,
     pub(crate) workspace: PathBuf,
     pub(crate) agent: AgentName,
+    pub(crate) nodes: Option<Vec<String>>,
     pub(crate) token: ImToken,
 }
 
@@ -94,6 +95,7 @@ pub fn prepare_im_gateway(
         allowed_senders: parsed_table.allowed_senders,
         workspace: parsed_table.workspace,
         agent: parsed_table.agent,
+        nodes: parsed_table.nodes,
         token,
     };
     ImBuildOutcome::Prepared(PreparedImGateway::new(config, layout, service))
@@ -103,6 +105,7 @@ struct ParsedTelegramTable {
     allowed_senders: BTreeSet<SenderKey>,
     workspace: PathBuf,
     agent: AgentName,
+    nodes: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,9 +217,12 @@ fn parse_config_toml(bytes: &[u8]) -> Result<Option<ParsedTelegramTable>, String
     };
 
     for key in tg.keys() {
-        if !matches!(key.as_str(), "allowed_senders" | "workspace" | "agent") {
+        if !matches!(
+            key.as_str(),
+            "allowed_senders" | "workspace" | "agent" | "nodes"
+        ) {
             return Err(
-                "im/config.toml：[telegram] 包含未知配置项（仅支持 allowed_senders、workspace、agent）"
+                "im/config.toml：[telegram] 包含未知配置项（仅支持 allowed_senders、workspace、agent、nodes）"
                     .into(),
             );
         }
@@ -275,7 +281,16 @@ fn parse_config_toml(bytes: &[u8]) -> Result<Option<ParsedTelegramTable>, String
             .to_owned()
     })?;
 
+    let nodes = tg
+        .remove("nodes")
+        .map(|value| {
+            value
+                .try_into::<Vec<String>>()
+                .map_err(|_| "im/config.toml：[telegram].nodes 必须是字符串数组")
+        })
+        .transpose()?;
     Ok(Some(ParsedTelegramTable {
+        nodes,
         allowed_senders,
         workspace: canonical_workspace,
         agent,
@@ -392,6 +407,17 @@ mod tests {
                     assert_eq!(prepared.config.agent.as_str(), "nonexistent-profile-ok");
                 }
                 other => panic!("配置与凭据齐全时应返回 Prepared，实际: {other:?}"),
+            }
+
+            for (line, expected) in [
+                ("", None),
+                ("nodes = []", Some(vec![])),
+                ("nodes = ['notes']", Some(vec!["notes".to_owned()])),
+            ] {
+                let parsed = parse_config_toml(format!("{valid_toml}{line}").as_bytes())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(parsed.nodes, expected);
             }
 
             // 5. 各类非法配置：未知字段、allowed_senders 类型错误、相对路径、不存在路径、文件而非目录、非法 agent

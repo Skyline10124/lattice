@@ -238,6 +238,7 @@ pub(super) struct Backend {
     fallback_tls_roots: Vec<Vec<u8>>,
     metadata: Arc<super::metadata::MetadataRefresh>,
     components: Arc<super::components::ComponentManager>,
+    cxp: Arc<lattice_cxp_gateway::CxpGateway>,
     tools: Arc<dyn ToolExecutor>,
     lifecycle: Arc<dyn HostLifecycle>,
     epoch: String,
@@ -501,19 +502,8 @@ impl Backend {
         }
     }
 
-    fn with_tools(
-        layout: StateLayout,
-        home: Option<std::path::PathBuf>,
-        build_id: String,
-        tools: Arc<dyn ToolExecutor>,
-    ) -> Arc<Self> {
-        Self::with_tls_roots(
-            layout,
-            home,
-            build_id,
-            lattice_llm::load_tls_roots_der(),
-            tools,
-        )
+    fn new(layout: StateLayout, home: Option<std::path::PathBuf>, build_id: String) -> Arc<Self> {
+        Self::with_tls_roots(layout, home, build_id, lattice_llm::load_tls_roots_der())
     }
 
     fn with_tls_roots(
@@ -521,21 +511,26 @@ impl Backend {
         home: Option<std::path::PathBuf>,
         build_id: String,
         roots: Vec<Vec<u8>>,
-        tools: Arc<dyn ToolExecutor>,
     ) -> Arc<Self> {
         let directory = super::auth::directory(home.as_deref())
             .map_err(|error| ConfigRejection::new(&error.message, None));
-        let (gateway, fallback_tls_roots) = match directory.clone() {
+        let (gateway, fallback_tls_roots, auth) = match directory.clone() {
             Ok(directory) => {
                 let auth = lattice_llm::auth::AuthStore::new(directory.clone());
                 // 没有可用根证书不是整个后台的配置错误：网关照常构造，只拒绝 https 端点。
                 let gateway = lattice_llm::RequestGateway::new(directory, roots)
                     .map(Arc::new)
                     .map_err(|error| ConfigRejection::new(&error.to_string(), Some(&auth)));
-                (gateway, Vec::new())
+                (gateway, Vec::new(), Some(auth))
             }
-            Err(error) => (Err(error), lattice_llm::usable_tls_roots_der(roots)),
+            Err(error) => (Err(error), lattice_llm::usable_tls_roots_der(roots), None),
         };
+        let cxp = Arc::new(lattice_cxp_gateway::CxpGateway::new(
+            home.clone(),
+            layout.clone(),
+            rustix::process::geteuid().as_raw(),
+        ));
+        let tools = crate::turn::default_tool_executor(cxp.clone(), &build_id, auth);
         let stores = crate::stores::StoreManager::new(layout.clone());
         Arc::new(Self {
             #[cfg(test)]
@@ -545,6 +540,7 @@ impl Backend {
             components: super::components::ComponentManager::new(Vec::new()),
             gateway,
             fallback_tls_roots,
+            cxp,
             tools,
             lifecycle: Arc::new(NoopLifecycle),
             stores,
@@ -1024,12 +1020,27 @@ impl Backend {
         let cmd_model = request.model;
         let cmd_effort = request.effort;
         let cmd_node_names = request.node_names;
+        let cxp = self.cxp.clone();
         let (settings, adjustment) = blocking(move || {
             let auth = lattice_llm::auth::AuthStore::new(directory.clone());
             let base = match base_source {
                 BaseSource::Agent(name, node_names) => {
                     let loaded =
                         crate::profile::load_for_turn(&name, &workspace_for_load, &directory)?;
+                    let node_names = if is_new && cmd_node_names.is_none() {
+                        cxp.default_node_names()
+                            .map_err(|error| {
+                                ApiError::Configuration(ConfigRejection::new(
+                                    &error.to_string(),
+                                    Some(&auth),
+                                ))
+                            })?
+                            .into_iter()
+                            .map(|name| name.as_str().to_owned())
+                            .collect()
+                    } else {
+                        node_names
+                    };
                     crate::configure::SettingsBase::Agent(
                         crate::configure::LoadedAgent {
                             profile: crate::profile::TurnProfile::from_loaded(&loaded),
@@ -1392,7 +1403,7 @@ impl Backend {
                 expected_settings,
                 expected_position,
                 cancel_flag: Some(owner.execution_cancel.clone()),
-                tools: Some(self.tools.clone()),
+                tools: self.tools.clone(),
                 #[cfg(any(test, feature = "test-utils"))]
                 test_llm: None,
             },
@@ -2313,11 +2324,10 @@ pub async fn serve(
     components: Vec<super::components::ComponentRegistration>,
 ) -> Result<ServeExit> {
     let backend_layout = layout.clone();
-    let tools = crate::turn::default_tool_executor();
     let lifecycle: Arc<dyn HostLifecycle> = Arc::new(lifecycle);
     let component_manager = super::components::ComponentManager::new(components);
     serve_with_backend(layout, drain_timeout, stop_requests, move || {
-        let mut backend = Backend::with_tools(backend_layout, home, build_id, tools);
+        let mut backend = Backend::new(backend_layout, home, build_id);
         let inner = Arc::get_mut(&mut backend).expect("独占构造的后台实例");
         inner.lifecycle = lifecycle;
         inner.components = component_manager;
@@ -2382,7 +2392,6 @@ async fn serve_test_backend(
     components: Vec<super::components::ComponentRegistration>,
 ) -> Result<ServeExit> {
     let backend_layout = layout.clone();
-    let tools = crate::turn::default_tool_executor();
     let component_manager = super::components::ComponentManager::new(components);
     serve_with_backend_and_service(
         layout,
@@ -2390,8 +2399,7 @@ async fn serve_test_backend(
         stop_requests,
         service_tx,
         move || {
-            let mut backend =
-                Backend::with_tools(backend_layout, home, TEST_BUILD_ID.to_owned(), tools);
+            let mut backend = Backend::new(backend_layout, home, TEST_BUILD_ID.to_owned());
             let inner = Arc::get_mut(&mut backend).expect("unshared test backend");
             inner.metadata = super::metadata::MetadataRefresh::without_network();
             inner.components = component_manager;

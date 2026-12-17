@@ -19,6 +19,7 @@
 | `src/local/auth.rs`、`src/local/auth/login.rs` | 凭据命令与 OAuth 登录交换 |
 | `src/local/metadata.rs` | 模型元数据的刷新调度 |
 | `src/turn/` | Turn 准入、执行、请求组装、重试、调用分发与 Step/Turn 关闭 |
+| `src/turn/act.rs` | 按会话选用的 CXP 节点冻结工具目录，运行脚本并分发子调用 |
 | `src/turn/tools.rs` | 工具执行接缝 `ToolExecutor` 与测试假执行器 |
 | `src/turn/observer.rs` | 观察者的条目与文字推送 |
 | `src/turn/crash_barrier.rs` | `test-crash-barriers` 下的提交后停点与调度插桩 |
@@ -33,7 +34,7 @@
 | Step 事务、调用槽位、锁与故障停写 | [Step 执行与结果保存](../../docs/architecture/session/steps.md)、[会话存储与并发](../../docs/architecture/session/concurrency.md)、[私有存储与持久化](../../docs/architecture/storage.md#锁与并发语义) |
 | 找回、视图观察、取消、草稿清理与后台 `stop` | [重开、取消与未完成状态](../../docs/architecture/session/recovery.md)、[会话状态与草稿清理](../../docs/architecture/session/concurrency.md#会话状态与草稿清理) |
 | 模型候选、展示转换、元数据调度与凭据交换 | [Crate 职责与依赖边界](../../docs/architecture/crates.md#类型归属与门面传递)、[模型接入](../../docs/architecture/llm/README.md)、[模型引用与元数据](../../docs/architecture/llm/models.md#元数据的来源与合并)、[凭据、Sign in with ChatGPT 与 Vertex AI OAuth](../../docs/architecture/llm/credentials.md) |
-| 工具执行接缝、目录冻结与测试假工具 | [Step 执行与结果保存](../../docs/architecture/session/steps.md#调用槽位)、[Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md#执行配置冻结)、[ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md)、[测试工程](../../docs/development/testing.md) |
+| 工具执行接缝、目录冻结与测试假工具 | [`act` 执行器](../../docs/architecture/cxp/executor.md)、[CXP 网关](../../docs/architecture/cxp/gateway.md)、[Step 执行与结果保存](../../docs/architecture/session/steps.md#调用槽位)、[Turn 的接受与模型步骤](../../docs/architecture/session/acceptance.md#执行配置冻结)、[ADR 0009](../../docs/adr/0009-remove-legacy-lancet-tool-executor.md)、[测试工程](../../docs/development/testing.md) |
 
 ## 约束
 
@@ -41,7 +42,7 @@
 - 依赖边界见 [Crate 职责与依赖边界](../../docs/architecture/crates.md)，由 `cargo xtask crate-boundary` 检查。系统调用经 `rustix` 完成；`libc` 只作为 `test-crash-barriers` 的可选依赖，用于只向调用线程发送 `SIGSTOP`。
 - `TurnCoordinator` 是唯一的持久 Turn 协调者；阻塞式会话库访问放入 `spawn_blocking`，写事务内不等待模型、工具执行器或网络。
 - 本地 IPC 与进程内调用共用 `local/service.rs` 的同一套操作实现；`serve` 是唯一的停机执行点。
-- `ToolExecutor` 经构造参数注入，生产默认注入空目录；接受事务前冻结本轮工具目录，模型请求与批次校验使用同一份目录。
+- `ToolExecutor` 经构造参数注入，生产使用 `act` 执行器；接受事务前冻结本轮工具目录，模型请求与批次校验使用同一份目录。
 - `im_auth.rs` 遇到权限或格式不符时返回类型化错误，不自动修复；凭据不出现在任何诊断里。
 - `local/presentation.rs` 用穷尽 `match` 与完整结构体解构做逐字段转换，不经 JSON 往返。
 - 本 crate 之外：客户端句柄与日志初始化由 `lattice-local` 负责；IPC 协议与线上类型由 `lattice-ipc` 负责；IM 协议与台账由 `lattice-im` 负责；文本脱敏由 `lattice-redact` 负责；profile 由 `lattice-profile` 负责；会话库表与事务原语由 `lattice-session` 负责；provider 协议与凭据生命周期由 `lattice-llm` 负责；终端与命令行呈现由 `lattice-tui` 与 `lattice-cli` 负责。

@@ -758,7 +758,7 @@ async fn first_acceptance_reopens_with_frozen_facts_and_used_turn_conflicts() {
         expected_settings: None,
         expected_position: None,
         cancel_flag: None,
-        tools: None,
+        tools: crate::turn::test_support::StaticTestTools::from_names(&[]),
         test_llm: Some((
             llm.clone(),
             lattice_session::store::AttemptProtocol::ChatCompletions,
@@ -1182,7 +1182,7 @@ async fn executor_stop_records_terminal_and_skips_rest() {
             outcome.clone()
         });
         let mut request = fixture.request.clone();
-        request.tools = Some(Arc::new(SharedExecutor(tools)));
+        request.tools = Arc::new(SharedExecutor(tools));
 
         let (detail, _) = fixture.run(request).await;
         assert_eq!(executed.load(Ordering::SeqCst), 1, "后续槽位不得再分发执行");
@@ -1233,7 +1233,7 @@ async fn executor_oversized_output_stores_digest_only_and_continues_next_step() 
         }))
     });
     let mut request = fixture.request.clone();
-    request.tools = Some(Arc::new(SharedExecutor(tools)));
+    request.tools = Arc::new(SharedExecutor(tools));
 
     let (detail, _) = fixture.run(request).await;
     assert_eq!(detail.summary.outcome, PublicTurnOutcome::Completed);
@@ -1250,70 +1250,70 @@ async fn executor_oversized_output_stores_digest_only_and_continues_next_step() 
     ));
 }
 
+#[tokio::test]
+async fn act_without_nodes_freezes_empty_catalog_and_omits_model_tools() {
+    use crate::turn::{act::ActExecutor, test_support::setup_fixture};
+    struct CaptureRequest(std::sync::Mutex<Vec<lattice_llm::ChatRequest>>);
+    #[async_trait::async_trait]
+    impl LlmClient for CaptureRequest {
+        async fn stream_chat(
+            &self,
+            request: lattice_llm::ChatRequest,
+            _images: Arc<dyn lattice_llm::ImageSource>,
+            control: lattice_llm::StreamControl,
+        ) -> std::result::Result<lattice_llm::LlmStream, Box<dyn std::error::Error + Send + Sync>>
+        {
+            let origin = lattice_conversation::ReplayOrigin {
+                protocol: Protocol::ChatCompletions,
+                provider_id: request.target.model.provider().clone(),
+            };
+            self.0.lock().unwrap().push(request);
+            Ok(lattice_llm::testing::script_stream(
+                origin,
+                happy_events(),
+                control,
+            ))
+        }
+    }
+
+    let captured = Arc::new(CaptureRequest(std::sync::Mutex::new(Vec::new())));
+    let fixture = setup_fixture(captured.clone(), &[]);
+    let mut request = fixture.request.clone();
+    let gateway = lattice_cxp_gateway::CxpGateway::new(
+        None,
+        fixture.layout.clone(),
+        rustix::process::geteuid().as_raw(),
+    );
+    request.tools = Arc::new(ActExecutor::new(Arc::new(gateway), "test", None));
+
+    let (detail, _) = fixture.run(request).await;
+    assert_eq!(detail.summary.outcome, PublicTurnOutcome::Completed);
+    let frozen = fixture
+        .store
+        .begin_read()
+        .unwrap()
+        .turn_config(detail.session_id, detail.turn_id)
+        .unwrap();
+    assert!(
+        frozen.catalog.entries.is_empty(),
+        "未选用节点时冻结目录应为空"
+    );
+    let seen = captured.0.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].tools.is_empty(),
+        "未选用节点时模型请求不得携带工具定义"
+    );
+}
+
 #[cfg(feature = "test-fake-tools")]
 mod fake_tools_tests {
     use super::*;
-    use crate::turn::test_support::{happy_events, setup_fixture};
-    use crate::turn::tools::fake::{FakeToolExecutor, TEST_TOOLS_ENV};
-    use lattice_agent::LlmClient;
+    use crate::turn::test_support::setup_fixture;
+    use crate::turn::tools::fake::FakeToolExecutor;
     use lattice_agent::testing::FakeStreamingLlmClient;
     use lattice_conversation::{ResultPayload, ToolError, ToolResultOutcome};
     use std::sync::atomic::Ordering;
-
-    #[tokio::test]
-    async fn unset_test_tools_env_defaults_to_no_tools_with_empty_catalog_and_model_request() {
-        assert!(
-            std::env::var_os(TEST_TOOLS_ENV).is_none(),
-            "默认单元测试环境不应预设 LATTICE_TEST_TOOLS"
-        );
-        struct CaptureRequest(std::sync::Mutex<Vec<lattice_llm::ChatRequest>>);
-        #[async_trait::async_trait]
-        impl LlmClient for CaptureRequest {
-            async fn stream_chat(
-                &self,
-                request: lattice_llm::ChatRequest,
-                _images: Arc<dyn lattice_llm::ImageSource>,
-                control: lattice_llm::StreamControl,
-            ) -> std::result::Result<lattice_llm::LlmStream, Box<dyn std::error::Error + Send + Sync>>
-            {
-                let origin = lattice_conversation::ReplayOrigin {
-                    protocol: Protocol::ChatCompletions,
-                    provider_id: request.target.model.provider().clone(),
-                };
-                self.0.lock().unwrap().push(request);
-                Ok(lattice_llm::testing::script_stream(
-                    origin,
-                    happy_events(),
-                    control,
-                ))
-            }
-        }
-
-        let captured = Arc::new(CaptureRequest(std::sync::Mutex::new(Vec::new())));
-        let fixture = setup_fixture(captured.clone(), &[]);
-        let mut request = fixture.request.clone();
-        // 不显式注入 tools，走 default_tool_executor() 选择路径。
-        request.tools = None;
-
-        let (detail, _) = fixture.run(request).await;
-        assert_eq!(detail.summary.outcome, PublicTurnOutcome::Completed);
-        let frozen = fixture
-            .store
-            .begin_read()
-            .unwrap()
-            .turn_config(detail.session_id, detail.turn_id)
-            .unwrap();
-        assert!(
-            frozen.catalog.entries.is_empty(),
-            "未设置环境变量时冻结目录应为空"
-        );
-        let seen = captured.0.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert!(
-            seen[0].tools.is_empty(),
-            "NoTools 下模型请求不得携带工具定义"
-        );
-    }
 
     #[tokio::test]
     async fn fake_tool_executor_supports_read_append_oversize_fail_and_indeterminate() {
@@ -1358,7 +1358,7 @@ mod fake_tools_tests {
         );
         let fixture = setup_fixture(llm, &[]);
         let mut request = fixture.request.clone();
-        request.tools = Some(executor);
+        request.tools = executor;
 
         let (detail, _) = fixture.run(request).await;
         assert_eq!(
@@ -1429,7 +1429,7 @@ mod fake_tools_tests {
         let fixture = setup_fixture(llm_cancel, &[]);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut req_cancel = fixture.request.clone();
-        req_cancel.tools = Some(executor.clone());
+        req_cancel.tools = executor.clone();
         req_cancel.cancel_flag = Some(cancel.clone());
         let (execution, _) = fixture.start(req_cancel);
         execution.acceptance.await.unwrap().unwrap();
@@ -1466,7 +1466,7 @@ mod fake_tools_tests {
             s.profile.timeout_secs = lattice_session::TurnTimeout::new(1).unwrap();
         });
         let mut req_dl = fixture_dl.request.clone();
-        req_dl.tools = Some(executor);
+        req_dl.tools = executor;
         let (dl_detail, _) = fixture_dl.run(req_dl).await;
         assert_eq!(dl_detail.summary.outcome, PublicTurnOutcome::Failed);
         assert_eq!(

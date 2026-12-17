@@ -49,7 +49,6 @@ impl TestEnv {
                         Some(home),
                         "test-build".to_owned(),
                         roots,
-                        Arc::new(crate::turn::NoTools),
                     );
                     Arc::get_mut(&mut backend)
                         .expect("测试后台构造期应独占引用")

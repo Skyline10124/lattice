@@ -4,7 +4,7 @@ status: active
 
 # LATTICE
 
-LATTICE 是以会话为中心的 LLM 运行时，协调层经可注入的 `ToolExecutor` 驱动工具调用槽位；当前版本生产环境默认注入空目录的 `NoTools`，以纯对话运行。
+LATTICE 是以会话为中心的 LLM 运行时，协调层经可注入的 `ToolExecutor` 驱动工具调用槽位。
 本文件是项目唯一的领域术语表，提供简短定义、关键区别与合同入口；完整规则由对应合同维护。
 术语表不批准新语义。
 
@@ -40,8 +40,16 @@ CXP 节点在一种句柄上声明的方法，每次调用作用于该节点授�
 见[目录与形状校验](../architecture/cxp/protocol.md#目录与形状校验)。
 _Avoid_: Tool, API 工具, 接收者
 
+**act**:
+选用 CXP 节点时模型可调用的工具。输入为一段 Starlark 脚本，脚本经挂载对象调用句柄方法，成功时交回返回值和打印内容。
+见[脚本进程](../architecture/cxp/act.md)。
+
+**act 执行器**:
+后台中实现 `ToolExecutor` 的组件，按会话名单准备本轮工具目录，管理脚本进程，记录和分发子调用并交回槽位结局。
+见[`act` 执行器](../architecture/cxp/executor.md)。
+
 **Tool**:
-工具执行器经 `ToolSpec` 为一轮提供的类型化能力，接受事务把本轮 `ToolSpec` 列表冻结为工具目录，模型的一次 Tool call 由注入的 `ToolExecutor` 执行；生产默认注入空目录的 `NoTools`。
+工具执行器经 `ToolSpec` 为一轮提供的类型化能力，接受事务把本轮 `ToolSpec` 列表冻结为工具目录，模型的一次 Tool call 由注入的 `ToolExecutor` 执行。
 见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)及[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: command, script, plugin, executable, untyped tool string
 
@@ -141,7 +149,7 @@ _Avoid_: invocation ledger, `invocations.git`, BindingPlan, provider Tool Call I
 _Avoid_: 子槽位, 子 Step, 回执 steps
 
 **ToolExecutor**:
-协调层注入的工具执行接缝：接受事务前按会话与会话设置中的 `node_names` 打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。`TurnTools::execute` 同时收到该槽位的[子调用提交接口](../architecture/session/steps.md#子调用记录) `Subcalls`。协调层不感知底层运行时或策略细节。
+协调层使用的工具执行接口，生产后台使用 `act` 执行器。接受事务前按会话与会话设置中的 `node_names` 打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。`TurnTools::execute` 同时收到该槽位的[子调用提交接口](../architecture/session/steps.md#子调用记录) `Subcalls`。协调层不感知底层运行时或策略细节。
 见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)及[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: LancetRuntime, global mutable tool registry, ambient host executor
 
@@ -155,13 +163,8 @@ _Avoid_: raw Result string, CepError, untyped exit status
 见[对话与投影边界](../architecture/session/conversation.md#对话与投影边界)及[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: CepError, unstructured error string, Cell evidence error
 
-**NoTools**:
-生产后台默认注入的 `ToolExecutor` 空实现：返回空的 `ToolSpec` 列表，使本轮冻结目录为空、发给模型的请求不带工具定义，所有会话按纯对话运行。
-见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)。
-_Avoid_: disabled tool flag, runtime plugin fallback
-
 **测试假执行器**:
-仅在显式开启 `test-fake-tools` Cargo feature 且后台启动环境设置 `LATTICE_TEST_TOOLS`（逗号分隔工具名）时启用的确定性 `FakeToolExecutor`；未开启 feature 或未设置该环境变量时仍使用 `NoTools`。它按调用参数中的动作控制成功、超限输出、结构化失败、阻塞取消/超时与不确定结局，专供测试验证协调层多步工具循环。
+仅在显式开启 `test-fake-tools` Cargo feature 且后台启动环境设置 `LATTICE_TEST_TOOLS`（逗号分隔工具名）时启用的确定性 `FakeToolExecutor`。它按调用参数中的动作控制成功、超限输出、结构化失败、阻塞取消/超时与不确定结局，专供测试验证协调层多步工具循环。
 见[验证集与显式 feature](../development/testing.md#验证集与显式-feature)。
 _Avoid_: production fallback tool, mock LLM server
 

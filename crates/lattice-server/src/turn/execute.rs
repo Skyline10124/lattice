@@ -4,7 +4,7 @@
 use super::{
     coordinator::{CoordinatorStoreIo, RandomIdSource, TurnCoordinator},
     observer::ObserverSink,
-    tools::{TurnTools, default_tool_executor},
+    tools::TurnTools,
     types::*,
 };
 use crate::{
@@ -194,14 +194,13 @@ async fn execute_owned(
         session,
         turn_id,
         workspace,
-        mut request,
+        request,
         prepared_model,
         prepared_settings,
         io,
         shutdown,
         observer,
     } = input;
-    let tools = request.tools.take().unwrap_or_else(default_tool_executor);
     let project = workspace.project_path();
     if session
         .read(move |read| read.turn_node(turn_id))
@@ -291,8 +290,12 @@ async fn execute_owned(
     if shutdown.load(Ordering::Acquire) {
         return Err(StoreError::WriteDisabled.into());
     }
-    let turn_tools: Arc<dyn TurnTools> =
-        Arc::from(tools.open_turn(session_id, &settings.node_names).await?);
+    let turn_tools: Arc<dyn TurnTools> = Arc::from(
+        request
+            .tools
+            .open_turn(session_id, &settings.node_names)
+            .await?,
+    );
     let config = super::live::freeze_config(&settings, &target, turn_tools.specs())?;
     let timeout = config.limits.timeout_secs;
     let accepted_at = chrono::Utc::now();
@@ -526,11 +529,13 @@ mod tests {
         impl crate::ToolExecutor for RecordingTools {
             async fn open_turn(
                 &self,
-                _session_id: SessionId,
+                session_id: SessionId,
                 node_names: &[String],
             ) -> Result<Box<dyn TurnTools>> {
                 self.0.set(node_names.to_vec()).unwrap();
-                Ok(Box::new(crate::turn::NoTools))
+                crate::turn::test_support::StaticTestTools::from_names(&[])
+                    .open_turn(session_id, node_names)
+                    .await
             }
         }
 
@@ -540,7 +545,7 @@ mod tests {
         });
         let tools = Arc::new(RecordingTools::default());
         let mut request = fixture.request.clone();
-        request.tools = Some(tools.clone());
+        request.tools = tools.clone();
         fixture.run(request).await;
         assert_eq!(tools.0.get().unwrap().as_slice(), ["lancet", "notes"]);
     }

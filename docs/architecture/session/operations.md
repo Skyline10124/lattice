@@ -24,7 +24,7 @@ status: active
 
 | 用途与 IPC 消息 | 客户端入口（`lattice-local`） | 输入及前提 | 输出与效果 |
 | --- | --- | --- | --- |
-| 配置会话：`configure` | `LocalClient::configure_once`、`configure` | `New(SessionId)` 或 `Existing(SessionId)`、工作区路径（必须是存在的规范绝对路径，后台规范化后与传入值核对，不符返回 BadRequest），以及可选的 `agent`、`model`、`effort`、`node_names`；`New` 必须给出 `agent` | 新建草稿会话并写入初始会话设置，或核对项目绑定后更新已有会话的设置；返回会话头与可选的档位调整，观察者收到新的会话头，见[会话设置](settings.md) |
+| 配置会话：`configure` | `LocalClient::configure_once`、`configure` | `New(SessionId)` 或 `Existing(SessionId)`、工作区路径（必须是存在的规范绝对路径，后台规范化后与传入值核对，不符返回 BadRequest），以及可选的 `agent`、`model`、`effort`、`node_names`；`New` 必须给出 `agent`，省略 `node_names` 时取 [`nodes.toml` 的 `default`](../cxp/gateway.md#默认名单) | 新建草稿会话并写入初始会话设置，或核对项目绑定后更新已有会话的设置；返回会话头与可选的档位调整，观察者收到新的会话头，见[会话设置](settings.md) |
 | 解析会话身份：`resolve_session` | `LocalClient::resolve_session` | 完整 `SessionId` 或至少 4 个字符的前缀 | 精确身份优先，否则按前缀匹配；不足 4 个字符返回 BadRequest，无匹配返回 NotFound，多条匹配列出候选并返回 BadRequest |
 | 查看会话：`list`、`log` | `LocalClient::list_sessions`、`log` | 无，或 SessionId | `list` 列出全部会话（含草稿会话）及其项目绑定、当前节点、节点数、更新时间与未关闭的最后一轮；`log` 给出项目绑定、当前位置、当前 agent 与未关闭的最后一轮，再以树形列出全部节点并标出当前位置 |
 | 观察会话：`watch` | `LocalTurn`（`LocalClient::observe`、`follow_turn`、`start_turn`） | SessionId | 推送会话头、当前路径上最近几轮的对话条目、之后变化的条目与生成中的文字，见[观察与重连](recovery.md#观察与重连)；会话不存在时返回 NotFound |
@@ -97,7 +97,7 @@ status: active
 
 1. 带 `--session` 时解析会话前缀，否则生成新的 SessionId；生成 TurnId 后**先输出写明身份的 `submit` 记录**，再读取当前目录。之后无论在哪一步中断，都能按这条记录中的 TurnId 找回；中断在提交发出之前时，查询返回 NotFound。
 2. 读取图片并在本地预检单轮上限与帧长；未通过时输出 `rejected` 回执并退出 `2`，不执行 `configure`，因此不会留下草稿会话。
-3. 决定是否先执行 `configure`：不带 `--session` 时执行 `configure(New)`；带 `--session` 且给出了 `--agent`、`--model` 或 `--effort` 之一时执行 `configure(Existing)`；三者都没给时跳过。
+3. 决定是否先执行 `configure`：不带 `--session` 时执行 `configure(New)`；带 `--session` 且给出了 `--agent`、`--nodes`、`--model` 或 `--effort` 之一时执行 `configure(Existing)`，都没给时跳过。
 4. 执行了 `configure` 时按结果继续（`configure` 只发一次，重跑命令是安全的，见[configure 的找回](recovery.md#configure-的找回)）：
 
    | 结果 | CLI 的输出与后续 |

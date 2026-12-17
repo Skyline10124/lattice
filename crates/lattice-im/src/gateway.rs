@@ -1724,7 +1724,7 @@ impl GatewayRuntime {
                 agent: Some(self.config.agent.clone()),
                 model: None,
                 effort: None,
-                node_names: None,
+                node_names: self.config.nodes.clone(),
             })
             .await;
         match configure_res {

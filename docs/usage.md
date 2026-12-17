@@ -16,7 +16,7 @@ lattice run "概括这个项目的用途。" --agent reader
 lattice --json session send "概括这个项目的用途。" --agent reader \
   --model anthropic/claude-sonnet-4-6 --effort high
 
-# 在已有会话中继续；--agent、--model、--effort 会先修改并保存会话设置
+# 在已有会话中继续；--agent、--nodes、--model、--effort 会先修改并保存会话设置
 lattice run "继续检查测试入口。" --session "$SESSION_ID"
 lattice run "换一个模型继续。" --session "$SESSION_ID" --model anthropic/claude-sonnet-4-6
 
@@ -31,6 +31,24 @@ lattice session trigger "$SESSION_ID" --expected-position 6
 
 - 没有模型的 agent 新建出的是草稿会话：首次提交被拒后，对同一会话加上 `--model` 继续提交。
 - `--expected-position` 要求会话当前位置仍是给定节点，位置已变化时提交被拒。
+
+### 选用 CXP 节点
+
+先启动要使用的 CXP 节点。每个节点在 `~/.lattice/nodes/<名字>.sock` 监听。会话选用节点后，模型可以通过 `act` 调用这些节点授予的操作。任一节点无法连接或核对失败时，后台拒绝本轮提交。
+
+在 `~/.lattice/nodes.toml` 中设置新会话的[默认名单](architecture/cxp/gateway.md#默认名单)。文件或 `default` 缺失时，默认不选用节点。
+
+```toml
+default = ["lancet", "notes"]
+```
+
+`tui`、`run` 和 `session send` 都接受 `--nodes <名单>`。用逗号分隔节点名，最多 16 个，不可重复。显式给出名单时，新会话跳过默认名单，已有会话替换并保存名单。空字符串清空名单。省略时，已有会话保持原名单。
+
+```sh
+lattice tui --agent reader --nodes lancet,notes
+lattice run "查看笔记。" --session "$SESSION_ID" --nodes notes
+lattice session send "继续对话。" --session "$SESSION_ID" --nodes ""
+```
 
 ## 找回、观察与用量
 
@@ -115,6 +133,8 @@ lattice-daemon --state-root /tmp/lattice-isolated-state
 ```
 
 ## Telegram 私聊
+
+在 `[telegram]` 中加上 `nodes = ["notes"]` 可为新话题指定 CXP 节点。省略时用 `nodes.toml` 的默认名单，写 `nodes = []` 则不用节点。已有会话的名单保持不变。
 
 ```sh
 # 1. 写入私有配置（目录 0700，文件 0600）
