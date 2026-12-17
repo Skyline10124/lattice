@@ -7,6 +7,7 @@ use super::{
     coordinator::{CoordinatorIoError, TurnCoordinator},
     observer::ObserverSink,
     request,
+    tools::Subcalls,
     types::{TurnEvent, TurnRef},
 };
 use lattice_agent::{
@@ -503,10 +504,12 @@ pub(crate) async fn run_coordinator_saga(
             )
             .await?;
             live.healthy()?;
-            let subcalls =
-                coordinator
-                    .io
-                    .subcalls(&started, registered.node, live.observer.clone());
+            let subcalls = Subcalls::new(
+                coordinator.io.clone(),
+                &started,
+                registered.node,
+                live.observer.clone(),
+            );
             let turn_tools = live.tools.clone();
             let method = call.name.clone();
             let params = call.arguments.clone();

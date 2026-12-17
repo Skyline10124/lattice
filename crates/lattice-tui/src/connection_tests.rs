@@ -1922,8 +1922,32 @@ fn tool_lines_show_arguments_and_static_running() {
 #[test]
 fn ended_step_lists_subcalls_changes_and_incomplete_reasons_in_order() {
     use lattice_local::{SubcallChange, SubcallEffect, SubcallEffects, SubcallOutcome, ToolError};
-    let mut app = test_app(true);
-    let t = turn(1);
+    let rows = |calls: &[(&str, SubcallStage)]| {
+        let mut app = test_app(true);
+        let t = turn(1);
+        open_view(
+            &mut app,
+            head(2, Some(t), false),
+            vec![
+                user(1, t, 1, "prompt"),
+                step(2, t, 0)
+                    .completed_attempt(1)
+                    .executing()
+                    .act(calls)
+                    .entry(),
+            ],
+        );
+        transcript(&app)
+            .lines()
+            .skip_while(|row| !row.contains("dev.fs."))
+            .take_while(|row| row.starts_with("  "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let success = |content_bytes, effects| SubcallStage::Settled {
+        outcome: SubcallOutcome::Succeeded { content_bytes },
+        effects,
+    };
     let change = |action: &str, target: &str| SubcallChange {
         action: action.into(),
         target: target.into(),
@@ -1934,83 +1958,45 @@ fn ended_step_lists_subcalls_changes_and_incomplete_reasons_in_order() {
         kind: "file".into(),
         changes: vec![change("write", "a"), change("delete", "b")],
     }];
-    let calls = [
-        (
-            "write",
-            SubcallStage::Settled {
-                outcome: SubcallOutcome::Succeeded {
-                    content_bytes: Some(12),
-                },
-                effects: SubcallEffects::Complete { entries },
-            },
-        ),
-        (
-            "open",
-            SubcallStage::Settled {
-                outcome: SubcallOutcome::Failed {
-                    error: Some(ToolError {
-                        code: "io".into(),
-                        message: "读取失败".into(),
-                    }),
-                },
-                effects: SubcallEffects::Complete { entries: vec![] },
-            },
-        ),
-        (
-            "move",
-            SubcallStage::Settled {
-                outcome: SubcallOutcome::Succeeded {
-                    content_bytes: Some(5),
-                },
-                effects: SubcallEffects::Truncated { entries: vec![] },
-            },
-        ),
-        (
-            "list",
-            SubcallStage::Settled {
-                outcome: SubcallOutcome::Succeeded {
-                    content_bytes: None,
-                },
-                effects: SubcallEffects::Unavailable,
-            },
-        ),
-        ("read", SubcallStage::Dispatched),
-    ];
-    open_view(
-        &mut app,
-        head(2, Some(t), false),
-        vec![
-            user(1, t, 1, "prompt"),
-            step(2, t, 0)
-                .completed_attempt(1)
-                .executing()
-                .act(&calls)
-                .entry(),
-        ],
-    );
-    let shown = transcript(&app);
-    let rows = shown
-        .lines()
-        .skip_while(|row| !row.contains("dev.fs.write"))
-        .take_while(|row| row.starts_with("  "))
-        .collect::<Vec<_>>();
+    let failed = SubcallStage::Settled {
+        outcome: SubcallOutcome::Failed {
+            error: Some(ToolError {
+                code: "io".into(),
+                message: "读取失败".into(),
+            }),
+        },
+        effects: SubcallEffects::Complete { entries: vec![] },
+    };
     assert_eq!(
-        rows,
+        rows(&[
+            (
+                "write",
+                success(Some(12), SubcallEffects::Complete { entries })
+            ),
+            (
+                "move",
+                success(Some(5), SubcallEffects::Truncated { entries: vec![] })
+            ),
+            ("open", failed),
+        ]),
         [
             "  ✓ dev.fs.write {} · 12 B",
             "    write a",
             "    delete b",
-            "  ▾ ✗ dev.fs.open {}",
-            "    读取失败",
             "  ✓ dev.fs.move {} · 5 B",
             "    外部效果已截断，未列出其余项",
-            "  dev.fs.list {} · succeeded；结果材料不可用",
-            "    外部效果不可用",
-            "  ▾ ✗ dev.fs.read {}",
-            "    indeterminate",
-            "    外部效果未确认",
-        ],
-        "{shown}"
+            "  ▾ ✗ dev.fs.open {}",
+            "    读取失败",
+        ]
+        .join("\n")
+    );
+    assert_eq!(
+        rows(&[("list", success(None, SubcallEffects::Unavailable))]),
+        "  dev.fs.list {} · succeeded；结果材料不可用\n    外部效果不可用"
+    );
+    assert_eq!(
+        rows(&[("read", SubcallStage::Dispatched)]),
+        "  ▾ ✗ dev.fs.read {}\n    indeterminate\n    外部效果未确认"
     );
 }
 

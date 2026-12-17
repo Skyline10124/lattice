@@ -11,7 +11,7 @@ use crate::{
     validate_image_placement,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use thiserror::Error;
 
 pub const MAX_TOOL_CONTENT_BYTES: usize = 65_536;
@@ -100,12 +100,19 @@ pub struct StepContent {
 
 /// 返回模型请求和有效上下文计量共用的规范工具结果。
 pub fn project_tool_result(result: &StoredToolResult) -> String {
-    let content = match &result.payload {
+    let content = project_payload(&result.payload);
+    if result.subcalls.is_empty() {
+        return content;
+    }
+    // 两段均已按规范编码，按键序拼接，避免再次解析或转义。
+    let effects = project_effects(&result.subcalls);
+    format!(r#"{{"content":{content},"effects":[{effects}]}}"#)
+}
+
+fn project_payload(payload: &ResultPayload) -> String {
+    let content = match payload {
         ResultPayload::Succeeded(SuccessContent::Json { value, .. }) => {
-            if result.subcalls.is_empty() {
-                return canonical_json(value);
-            }
-            value.clone()
+            return canonical_json(value);
         }
         ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
             digest,
@@ -123,15 +130,10 @@ pub fn project_tool_result(result: &StoredToolResult) -> String {
         ResultPayload::NotExecuted => json!({"outcome":"not_executed"}),
         ResultPayload::Indeterminate(cause) => json!({"outcome":"indeterminate","cause":cause}),
     };
-    if result.subcalls.is_empty() {
-        return canonical_json(&content);
-    }
-    let mut projection = json!({"effects": project_effects(&result.subcalls)});
-    projection["content"] = content;
-    canonical_json(&projection)
+    canonical_json(&content)
 }
 
-fn project_effects(records: &[SubcallRecord]) -> Vec<Value> {
+fn project_effects(records: &[SubcallRecord]) -> String {
     let mut items = Vec::new();
     let mut bytes = 2; // 数组的方括号
     let mut omitted = 0usize;
@@ -148,7 +150,8 @@ fn project_effects(records: &[SubcallRecord]) -> Vec<Value> {
         if let Some(reason) = reason {
             item["incomplete"] = json!(reason);
         }
-        let size = canonical_json(&item).len() + usize::from(!items.is_empty());
+        let item = canonical_json(&item);
+        let size = item.len() + usize::from(!items.is_empty());
         if bytes + size > MAX_TOOL_CONTENT_BYTES {
             omitted = 1;
         } else {
@@ -158,18 +161,16 @@ fn project_effects(records: &[SubcallRecord]) -> Vec<Value> {
     }
     // 仅在确实超限时为末条计数腾出空间，回退时计数的位数也可能增加。
     while omitted > 0 {
-        let marker = json!({"omitted": omitted});
-        if bytes + canonical_json(&marker).len() + usize::from(!items.is_empty())
-            <= MAX_TOOL_CONTENT_BYTES
-        {
+        let marker = canonical_json(&json!({"omitted": omitted}));
+        if bytes + marker.len() + usize::from(!items.is_empty()) <= MAX_TOOL_CONTENT_BYTES {
             items.push(marker);
             break;
         }
         let last = items.pop().expect("空数组能放下省略计数");
-        bytes -= canonical_json(&last).len() + usize::from(!items.is_empty());
+        bytes -= last.len() + usize::from(!items.is_empty());
         omitted += 1;
     }
-    items
+    items.join(",")
 }
 
 /// 步骤内部的助手消息或工具调用与结果配对不合法。
@@ -410,17 +411,21 @@ mod projection_tests {
         );
     }
 
-    #[test]
-    fn project_tool_result_lists_known_changes_and_first_incomplete_reason_in_order() {
-        let entries = vec![SubcallEffect {
+    fn writes(target: String) -> Vec<SubcallEffect> {
+        vec![SubcallEffect {
             handle: "fs".into(),
             kind: "file".into(),
             changes: vec![SubcallChange {
                 action: "write".into(),
-                target: "x".into(),
+                target,
                 residue: "none".into(),
             }],
-        }];
+        }]
+    }
+
+    #[test]
+    fn project_tool_result_lists_known_changes_and_first_incomplete_reason_in_order() {
+        let entries = writes("x".into());
         let mut result = result();
         result.payload = ResultPayload::Indeterminate(IndeterminateCause::Reported);
         result.subcalls = vec![
@@ -469,30 +474,35 @@ mod projection_tests {
     #[test]
     fn project_tool_result_retains_longest_prefix_including_omission_count() {
         let mut result = result();
-        let entry = r#"{"call":"dev.fs.a","effects":[],"incomplete":"unavailable"}"#;
+        // 前 127 项各占 512 字节（含逗号），末项少一字节，连同方括号恰好 64 KiB。
+        let template = r#"{"call":"dev.fs.write","effects":[{"changes":[{"action":"write","residue":"none","target":"@"}],"handle":"fs","kind":"file"}]}"#;
+        let mut items = Vec::new();
+        for i in 0..128 {
+            let path = format!("{i:03}/{}", "dir/".repeat(64));
+            let padding = 512 - template.len() - path.len() - usize::from(i == 127);
+            let target = path + &"x".repeat(padding);
+            items.push(template.replace('@', &target));
+            result.subcalls.push(record(
+                i,
+                "write",
+                settled(SubcallEffects::Complete {
+                    entries: writes(target),
+                }),
+            ));
+        }
         let prefix = r#"{"content":{"outcome":"deadline"},"effects":"#;
-        let count = (65_536 - 1) / (entry.len() + 1);
-        let padding = 65_536 - 1 - count * (entry.len() + 1);
-        let last = "a".repeat(1 + padding);
-        result.subcalls = (0..count as u32)
-            .map(|i| record(i, "a", settled(SubcallEffects::Unavailable)))
-            .collect();
-        result.subcalls.last_mut().unwrap().method = last.clone();
-        let head = format!("{entry},").repeat(count - 1);
-        let tail = format!(r#"{{"call":"dev.fs.{last}","effects":[],"incomplete":"unavailable"}}"#);
+        let full = format!("[{}]", items.join(","));
+        assert_eq!(full.len(), 65_536);
+        assert_eq!(project_tool_result(&result), format!("{prefix}{full}}}"));
+
+        // 增加一项后还要退回原末项，给省略计数腾出空间。
+        result
+            .subcalls
+            .push(record(128, "read", settled(SubcallEffects::Unavailable)));
+        let head = items[..127].join(",");
         assert_eq!(
             project_tool_result(&result),
-            format!("{prefix}[{head}{tail}]}}")
-        );
-        // 原前缀已经占满数组，加入下一条后还需移出原末条，给省略计数留出空间。
-        result.subcalls.push(record(
-            count as u32,
-            "b",
-            settled(SubcallEffects::Unavailable),
-        ));
-        assert_eq!(
-            project_tool_result(&result),
-            format!(r#"{prefix}[{head}{{"omitted":2}}]}}"#)
+            format!(r#"{prefix}[{head},{{"omitted":2}}]}}"#)
         );
     }
 }

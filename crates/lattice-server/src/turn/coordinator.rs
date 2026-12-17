@@ -5,7 +5,6 @@
 
 use std::{future::Future, sync::Arc};
 
-use super::{observer::ObserverSink, tools::Subcalls};
 use lattice_conversation::{
     InvocationId, ModelAttemptKey, SessionId, SubcallDispatch, SubcallEffects, SubcallOutcome,
 };
@@ -207,14 +206,6 @@ impl CoordinatorStoreIo {
     ) -> Result<StartedInvocation> {
         self.write(move |store, lock| store.start_invocation(lock, &binding, chrono::Utc::now()))
             .await
-    }
-    pub(super) fn subcalls(
-        &self,
-        started: &StartedInvocation,
-        node: NodeId,
-        observer: Arc<ObserverSink>,
-    ) -> Subcalls {
-        Subcalls::new(self.clone(), started, node, observer)
     }
 
     pub(super) async fn dispatch_subcall(

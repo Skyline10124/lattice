@@ -5,14 +5,15 @@ use crate::TuiOptions;
 use crate::app::{Block, Subcall, ToolState};
 use crate::blocks::BlockList;
 use crate::connection::closing_status;
+use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use lattice_local::{
     AttemptEndDetail, AttemptProgressDetail, ConfigureRequest, ConfigureSession, ConflictReason,
-    ConversationEntry, EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageRole,
-    MessageSemantic, ResultPayload, SessionHead, SessionId, SlotDetail, SlotState, StepContent,
-    SubcallOutcome, SubcallRecord, SubcallStage, SuccessContent, ToolResultOutcome,
+    ConversationEntry, EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageSemantic,
+    ResultPayload, SessionHead, SessionId, SlotDetail, SlotState, StepContent, SubcallOutcome,
+    SubcallRecord, SubcallStage, SuccessContent, ToolResultOutcome,
 };
 
 pub(crate) struct SessionContext {
@@ -260,12 +261,29 @@ fn append_context_input(blocks: &mut BlockList, input: &lattice_local::ContextIn
 }
 
 fn append_step(blocks: &mut BlockList, content: StepContent, slots: &[SlotDetail], ended: bool) {
-    append_messages(blocks, vec![content.assistant]);
+    let mut tools = HashMap::new();
+    for part in content.assistant.parts {
+        match part.semantic {
+            MessageSemantic::Text { text } => append_assistant_text(blocks, text),
+            MessageSemantic::ToolCall { call } => {
+                tools.insert(call.invocation_id, blocks.len());
+                blocks.push(Block::Tool {
+                    id: call.invocation_id.to_string(),
+                    name: call.name,
+                    arguments: call.arguments.to_string(),
+                    state: ToolState::Unknown,
+                    subcalls: vec![],
+                });
+            }
+            MessageSemantic::Reasoning { .. } | MessageSemantic::Image { .. } => {}
+        }
+    }
+    let slots: HashMap<_, _> = slots
+        .iter()
+        .map(|slot| (slot.invocation_id, slot))
+        .collect();
     for result in content.results {
-        let id = result.invocation_id.to_string();
-        let slot = slots
-            .iter()
-            .find(|slot| slot.invocation_id == result.invocation_id);
+        let slot = slots.get(&result.invocation_id);
         let subcalls = slot
             .into_iter()
             .flat_map(|slot| &slot.subcalls)
@@ -297,15 +315,15 @@ fn append_step(blocks: &mut BlockList, content: StepContent, slots: &[SlotDetail
             state: previous,
             subcalls: previous_subcalls,
             ..
-        }) = blocks
-            .iter_mut()
-            .find(|block| matches!(block, Block::Tool { id: known, .. } if *known == id))
+        }) = tools
+            .get(&result.invocation_id)
+            .map(|&index| &mut blocks.entries[index].block)
         {
             *previous = state;
             *previous_subcalls = subcalls;
         } else {
             blocks.push(Block::Tool {
-                id,
+                id: result.invocation_id.to_string(),
                 name: result.name,
                 arguments: String::new(),
                 state,
@@ -361,34 +379,6 @@ fn subcall(record: &SubcallRecord, ended: bool) -> Subcall {
         state,
         changes,
         incomplete,
-    }
-}
-
-fn append_messages(
-    blocks: &mut BlockList,
-    messages: Vec<lattice_local::NativeMessage<lattice_local::BoundToolCall>>,
-) {
-    for message in messages {
-        if message.role == MessageRole::User {
-            append_user_message(blocks, message);
-            continue;
-        }
-        for part in message.parts {
-            match part.semantic {
-                MessageSemantic::Text { text } => match message.role {
-                    MessageRole::Assistant => append_assistant_text(blocks, text),
-                    MessageRole::User | MessageRole::System | MessageRole::Tool => {}
-                },
-                MessageSemantic::ToolCall { call } => blocks.push(Block::Tool {
-                    id: call.invocation_id.to_string(),
-                    name: call.name,
-                    arguments: call.arguments.to_string(),
-                    state: ToolState::Unknown,
-                    subcalls: vec![],
-                }),
-                MessageSemantic::Reasoning { .. } | MessageSemantic::Image { .. } => {}
-            }
-        }
     }
 }
 

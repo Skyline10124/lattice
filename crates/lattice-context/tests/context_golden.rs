@@ -923,6 +923,15 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
     );
 
     // Step 3 测试 OmitInvocation（成对删除）与 ReplaceToolResult（canonical_json + digest），并随清除 provider_origin 一并剥离无来源 Reasoning
+    use lattice_conversation::{SubcallDispatch, SubcallEffects, SubcallOutcome, SubcallStage};
+    let mut record =
+        SubcallDispatch::new("dev".into(), "fs".into(), "list".into(), &json!({})).into_record(0);
+    record.stage = SubcallStage::Settled {
+        outcome: SubcallOutcome::Succeeded {
+            content_bytes: Some(90_000),
+        },
+        effects: SubcallEffects::Unavailable,
+    };
     let tool_step = step_with_parts(
         Some(sample_origin()),
         vec![
@@ -946,7 +955,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
         vec![
             json_result(inv(INV_1), "read_file", json!("big")),
             StoredToolResult {
-                subcalls: vec![],
+                subcalls: vec![record.clone()],
                 invocation_id: inv(INV_2),
                 name: "list_dir".to_owned(),
                 payload: ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
@@ -1059,7 +1068,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
                 })],
             ),
             results: vec![StoredToolResult {
-                subcalls: vec![],
+                subcalls: vec![record],
                 invocation_id: inv(INV_2),
                 name: "list_dir".to_owned(),
                 payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1092,7 +1101,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
                 text_bytes: 0,
                 reasoning_bytes: 0,
                 tool_call_count: 1,
-                tool_result_bytes: expected_canonical.len(),
+                tool_result_bytes: r#"{"content":"精简列表","effects":[{"call":"dev.fs.list","effects":[],"incomplete":"unavailable"}]}"#.len(),
             },
         ],
         "未编辑 Step 1 保留 reasoning_bytes，经局部编辑的 Step 3 同步剥离无来源 Reasoning 后 reasoning_bytes 必须为 0"
@@ -1196,58 +1205,6 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
             ),
             results: vec![],
         })
-    );
-}
-
-#[test]
-fn replace_tool_result_preserves_subcalls_and_counts_projected_effects() {
-    use lattice_conversation::{
-        SubcallDispatch, SubcallEffects, SubcallOutcome, SubcallStage, project_tool_result,
-    };
-    let id = inv(INV_1);
-    let mut result = json_result(id, "act", json!("原文"));
-    let mut record =
-        SubcallDispatch::new("dev".into(), "fs".into(), "read".into(), &json!({})).into_record(0);
-    record.stage = SubcallStage::Settled {
-        outcome: SubcallOutcome::Succeeded {
-            content_bytes: Some(2),
-        },
-        effects: SubcallEffects::Unavailable,
-    };
-    result.subcalls.push(record.clone());
-    let call = bound_call(id, "act", 0, json!({}));
-    let content = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call,
-        })],
-        vec![result],
-    );
-    let op = ContextOp::new(
-        ch("cli"),
-        vec![ContextEdit::replace_tool_result(id, "摘要").unwrap()],
-    )
-    .unwrap();
-    let ctx = resolve(&[
-        PathRecord::Step {
-            id: NodeId(1),
-            content,
-        },
-        PathRecord::Op {
-            id: NodeId(2),
-            op: &op,
-        },
-    ])
-    .unwrap();
-    let projected = ctx.project();
-    let [ConversationItem::Step(step)] = projected.as_slice() else {
-        panic!("应保留工具步骤")
-    };
-    assert_eq!(step.results[0].subcalls, [record]);
-    let expected = r#"{"content":"摘要","effects":[{"call":"dev.fs.read","effects":[],"incomplete":"unavailable"}]}"#;
-    assert_eq!(project_tool_result(&step.results[0]), expected);
-    assert!(
-        matches!(ctx.inspect().entries.as_slice(), [EffectiveEntrySummary::Step { tool_result_bytes, .. }] if *tool_result_bytes == expected.len())
     );
 }
 

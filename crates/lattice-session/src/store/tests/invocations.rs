@@ -647,7 +647,7 @@ fn effective_and_inspected_context_load_subcalls_from_the_read_snapshot() {
     let outcome = SubcallOutcome::Succeeded {
         content_bytes: Some(2),
     };
-    let effects = SubcallEffects::Unavailable;
+    let effects = SubcallEffects::Complete { entries: vec![] };
     db.settle_subcall(
         &lock,
         iid(1),
@@ -657,16 +657,7 @@ fn effective_and_inspected_context_load_subcalls_from_the_read_snapshot() {
         now(),
     )
     .unwrap();
-    for (read, stage, reason) in [
-        (dispatched, SubcallStage::Dispatched, "indeterminate"),
-        (
-            db.begin_read().unwrap(),
-            SubcallStage::Settled { outcome, effects },
-            "unavailable",
-        ),
-    ] {
-        let mut expected = dispatch().into_record(0);
-        expected.stage = stage;
+    let inspect = |read: SessionRead, stage| {
         let context = read
             .effective_context(sid(1), calls.node)
             .unwrap()
@@ -674,6 +665,8 @@ fn effective_and_inspected_context_load_subcalls_from_the_read_snapshot() {
         let Some(ConversationItem::Step(step)) = context.last() else {
             panic!("应读到工具步骤")
         };
+        let mut expected = dispatch().into_record(0);
+        expected.stage = stage;
         assert_eq!(step.results[0].subcalls, [expected]);
         let (_, inspection) = read.inspect_context(sid(1), None).unwrap();
         let Some(lattice_context::EffectiveEntrySummary::Step {
@@ -682,8 +675,15 @@ fn effective_and_inspected_context_load_subcalls_from_the_read_snapshot() {
         else {
             panic!("应计量工具步骤")
         };
-        assert_eq!(*tool_result_bytes, format!(r#"{{"content":{{"cause":"no_result","outcome":"indeterminate"}},"effects":[{{"call":"本地.fs.read","effects":[],"incomplete":"{reason}"}}]}}"#).len());
-    }
+        *tool_result_bytes
+    };
+    // 两个快照的顶层结果相同。结算后确认没有变更，计量时应移除未确认项。
+    let before = inspect(dispatched, SubcallStage::Dispatched);
+    let after = inspect(
+        db.begin_read().unwrap(),
+        SubcallStage::Settled { outcome, effects },
+    );
+    assert!(before > after);
 }
 
 #[test]

@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use lattice_conversation::{ImageRef, MessageSemantic, NodeId, StepContent, project_tool_result};
+use lattice_conversation::{
+    ImageRef, MessageSemantic, NodeId, ResultPayload, StepContent, SuccessContent,
+    project_tool_result,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::channel::Channel;
@@ -187,7 +190,15 @@ fn summarize_step(node: NodeId, content: &StepContent) -> EffectiveEntrySummary 
     let tool_result_bytes = content
         .results
         .iter()
-        .map(|result| project_tool_result(result).len())
+        .map(|result| match &result.payload {
+            // 没有子调用时，保存的规范 JSON 长度就是投影长度。
+            ResultPayload::Succeeded(SuccessContent::Json { byte_length, .. })
+                if result.subcalls.is_empty() =>
+            {
+                usize::try_from(*byte_length).unwrap_or(usize::MAX)
+            }
+            _ => project_tool_result(result).len(),
+        })
         .fold(0usize, usize::saturating_add);
 
     EffectiveEntrySummary::Step {
