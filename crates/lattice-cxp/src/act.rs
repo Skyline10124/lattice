@@ -70,7 +70,7 @@ pub struct ActContent {
 }
 
 pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, FrameError> {
-    frame::read_payload(reader)
+    frame::read_payload(reader, frame::decode_payload)
 }
 
 pub fn write_message<W: Write, T: Serialize>(

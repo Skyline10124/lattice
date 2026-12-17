@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    io::{self, Read},
-    os::unix::fs::MetadataExt,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -11,6 +10,10 @@ use lattice_conversation::{ModelRef, ModelRefError};
 use lattice_session::{
     AgentName, AgentNameError, MAX_AGENT_NAME_BYTES, MAX_MODEL_ATTEMPTS, MAX_RETRY_DELAY_MS,
     MAX_TURN_TIMEOUT_SECS, RetryPolicy, RetryPolicyError, TurnTimeout, TurnTimeoutError,
+};
+use lattice_store::{
+    ProtectedKind, ProtectionError, ReadRegularFileError, byte_offset_line, check_protected,
+    read_regular_file,
 };
 
 use crate::discovery::{DiscoveryPaths, discover_profile_path};
@@ -22,9 +25,6 @@ use crate::schema::{
 const MAX_SYSTEM_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 // 2 MiB 提示全部写成 \uXXXX 时最多占 12 MiB；16 MiB 为 TOML 转义与其余字段留出空间，并给读取设界。
 const MAX_PROFILE_FILE_BYTES: usize = 16 * 1024 * 1024;
-
-/// group 与 other 的写位。读与执行位不拒绝。
-const FOREIGN_WRITE_BITS: u32 = 0o022;
 
 /// A loaded and validated agent profile with resolved system prompt.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,15 +70,18 @@ pub fn load_agent_profile(
     let package_dir = discovered.package_dir;
 
     if discovered.is_global {
-        check_protected(&paths.global_agents_dir, true, expected_uid)?;
-        check_protected(&package_dir, true, expected_uid)?;
-        check_protected(&path, false, expected_uid)?;
+        for dir in [&paths.global_agents_dir, &package_dir] {
+            check_protected(dir, ProtectedKind::Directory, expected_uid)
+                .map_err(|e| protection_error(dir, "global agents directory", e))?;
+        }
+        check_protected(&path, ProtectedKind::RegularFile, expected_uid)
+            .map_err(|e| protection_error(&path, "profile file", e))?;
     }
 
     let content =
         read_regular_file(&path, MAX_PROFILE_FILE_BYTES).map_err(|source| ProfileError::Io {
             path: path.clone(),
-            source,
+            source: read_error(source),
         })?;
 
     // Pre-scan for forbidden top-level sections before strict deserialization.
@@ -136,74 +139,47 @@ pub fn load_agent_profile(
     })
 }
 
-/// 全局 agents 目录与其中的 profile 文件只能由当前用户改写。
-/// profile 不是秘密，group/other 可读（默认 umask 022 的 0755/0644）照常接受；
-/// 风险是被他人改写，所以只拒绝 group/other 写位。auth.json 的 0600/0700 规则另行维护。
-fn check_protected(path: &Path, directory: bool, owner: u32) -> Result<(), ProfileError> {
-    let label = if directory {
-        "global agents directory"
-    } else {
-        "profile file"
+fn protection_error(path: &Path, label: &str, error: ProtectionError) -> ProfileError {
+    let reason = match error {
+        ProtectionError::Inspect(error) => format!("cannot inspect {label} ({})", error.kind()),
+        ProtectionError::Symlink => {
+            format!("{label} must not be a symbolic link; permissions were not changed")
+        }
+        ProtectionError::WrongOwner { .. } => format!("{label} must belong to the current user"),
+        ProtectionError::WrongType { expected } => {
+            let kind = match expected {
+                ProtectedKind::Directory => "directory",
+                ProtectedKind::RegularFile => "regular file",
+                ProtectedKind::Socket => "socket",
+            };
+            format!("{label} must be a {kind}")
+        }
+        ProtectionError::GroupOrOtherWritable { .. } => {
+            format!("{label} must not be writable by group or other; permissions were not changed")
+        }
     };
-    let reject = |reason: String| ProfileError::Protection {
+    ProfileError::Protection {
         path: path.to_path_buf(),
         reason,
-    };
-    // symlink_metadata 不跟随最后一级符号链接，避免把链接目标当成配置本身。
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|error| reject(format!("cannot inspect {label} ({})", error.kind())))?;
-    if meta.file_type().is_symlink() {
-        return Err(reject(format!(
-            "{label} must not be a symbolic link; permissions were not changed"
-        )));
     }
-    if meta.uid() != owner {
-        return Err(reject(format!("{label} must belong to the current user")));
-    }
-    if directory && !meta.is_dir() {
-        return Err(reject(format!("{label} must be a directory")));
-    }
-    if !directory && !meta.is_file() {
-        return Err(reject(format!("{label} must be a regular file")));
-    }
-    if meta.mode() & FOREIGN_WRITE_BITS != 0 {
-        return Err(reject(format!(
-            "{label} must not be writable by group or other; permissions were not changed"
-        )));
-    }
-    Ok(())
 }
 
-/// 读取普通 UTF-8 文件，最多读入 limit 加一字节，超限时返回 InvalidData。
-pub fn read_regular_file(path: &Path, limit: usize) -> io::Result<String> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::new(
+fn read_error(error: ReadRegularFileError) -> io::Error {
+    match error {
+        ReadRegularFileError::NotRegularFile => {
+            io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
+        }
+        ReadRegularFileError::TooLarge { max_bytes } => io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("file exceeds {limit} bytes"),
-        ));
+            format!("file exceeds {max_bytes} bytes"),
+        ),
+        ReadRegularFileError::InvalidUtf8(e) => io::Error::new(io::ErrorKind::InvalidData, e),
+        ReadRegularFileError::Io(e) => e,
     }
-    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn toml_error_line(error: &toml::de::Error, content: &str) -> Option<std::num::NonZeroU32> {
-    let start = error.span()?.start;
-    let newlines = content
-        .as_bytes()
-        .get(..start)?
-        .iter()
-        .filter(|byte| **byte == b'\n')
-        .count();
-    std::num::NonZeroU32::new(u32::try_from(newlines).ok()?.checked_add(1)?)
+    Some(byte_offset_line(content, error.span()?.start))
 }
 
 fn parse_declared_agent_name(
@@ -436,21 +412,16 @@ fn load_prompt_file(
     if let Some((global_agents_dir, expected_uid)) = global_protection
         && resolved.starts_with(global_agents_dir)
     {
-        match std::fs::symlink_metadata(&resolved) {
-            Ok(_) => check_protected(&resolved, false, expected_uid)?,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+        match check_protected(&resolved, ProtectedKind::RegularFile, expected_uid) {
+            Ok(()) => (),
+            Err(ProtectionError::Inspect(source)) if source.kind() == io::ErrorKind::NotFound => {
                 return Err(ProfileError::SystemPathNotFound {
                     profile_path: profile_path.to_path_buf(),
                     given: rel_path.to_string(),
                     source,
                 });
             }
-            Err(error) => {
-                return Err(ProfileError::Protection {
-                    path: resolved,
-                    reason: format!("cannot inspect profile file ({})", error.kind()),
-                });
-            }
+            Err(error) => return Err(protection_error(&resolved, "profile file", error)),
         }
     }
 
@@ -480,7 +451,8 @@ fn load_prompt_file(
         });
     }
 
-    read_regular_file(&canonical_resolved, MAX_SYSTEM_PROMPT_BYTES).map_err(|source| {
+    read_regular_file(&canonical_resolved, MAX_SYSTEM_PROMPT_BYTES).map_err(|error| {
+        let source = read_error(error);
         ProfileError::Io {
             path: profile_path.to_path_buf(),
             source: io::Error::new(
@@ -494,7 +466,7 @@ fn load_prompt_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     struct ProjectProfileFixture {
         _dir: tempfile::TempDir,
@@ -531,37 +503,6 @@ mod tests {
         fn load(&self) -> Result<LoadedAgentProfile, ProfileError> {
             load_agent_profile(&self.name, &self.paths, self.uid)
         }
-    }
-
-    #[test]
-    fn regular_file_read_accepts_limit_and_rejects_one_extra_byte() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bounded.txt");
-        std::fs::write(&path, "12345678").unwrap();
-        assert_eq!(read_regular_file(&path, 8).unwrap(), "12345678");
-        std::fs::write(&path, "123456789").unwrap();
-        let error = read_regular_file(&path, 8).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "file exceeds 8 bytes");
-    }
-
-    #[test]
-    fn fifo_is_rejected_before_opening() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fifo");
-        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RWXU).unwrap();
-        let (send, recv) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = send.send(read_regular_file(&path, 8));
-        });
-        // 超时即失败；不 join 阻塞的线程，测试进程不会等待它退出。
-        let result = recv
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("FIFO 必须在 open 前被拒绝");
-        worker.join().unwrap();
-        let error = result.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "not a regular file");
     }
 
     #[test]

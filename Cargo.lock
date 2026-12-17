@@ -2348,6 +2348,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-cxp-gateway"
+version = "0.1.0"
+dependencies = [
+ "lattice-conversation",
+ "lattice-cxp",
+ "lattice-store",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "lattice-daemon"
 version = "0.1.0"
 dependencies = [
@@ -2473,7 +2488,7 @@ version = "0.1.0"
 dependencies = [
  "lattice-conversation",
  "lattice-session",
- "rustix",
+ "lattice-store",
  "serde",
  "tempfile",
  "thiserror 2.0.18",

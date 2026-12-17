@@ -7,7 +7,7 @@
 | 模块 | 负责 |
 | --- | --- |
 | `src/lib.rs` | 公开类型、默认模板与加载入口的重导出 |
-| `src/load.rs` | 唯一生产加载入口 `load_agent_profile` 与全局目录检查 |
+| `src/load.rs` | 唯一生产加载入口 `load_agent_profile`，调用 `lattice-store` 核对路径、读取文件并转换诊断 |
 | `src/discovery.rs` | 项目与全局 `agents` 目录的定位 |
 | `src/schema.rs` | 严格反序列化结构与公开的 `AgentProfile` |
 | `src/defaults.rs` | 默认 `agent.toml` 模板 |
@@ -27,7 +27,7 @@
 
 - 生产代码只经 `load_agent_profile` 加载，所有入口共享同一套安全边界。
 - 解析拒绝未知字段与无效取值；字段在解析边界构造为领域类型，错误保留文件路径、节名、字段名与原始值或行号。
-- 内部依赖只有 `lattice-conversation` 与 `lattice-session`。
+- 内部依赖只有 `lattice-conversation`、`lattice-session` 与 `lattice-store`。
 - 本 crate 之外：会话配置与执行协调由 `lattice-server` 负责；会话设置持久化由 `lattice-session` 负责；命令行入口由 `lattice-cli` 负责。
 
 ## 验证
@@ -35,4 +35,5 @@
 | 改动 | 运行 |
 | --- | --- |
 | 任何改动 | `cargo test -p lattice-profile` |
+| 路径核对或文件读取 | `cargo test -p lattice-store` |
 | 修改公开 profile 类型或错误诊断 | `cargo test -p lattice-server` |

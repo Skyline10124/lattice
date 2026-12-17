@@ -20,8 +20,13 @@ pub mod layout;
 pub mod lock;
 mod private_file;
 pub mod probe;
+mod protected;
 
 pub use error::StoreError;
 pub use layout::{LATTICE_STATE_DIR, StateLayout, xdg_state_root};
 pub use lock::{Blocking, FlockGuard, LockMode, acquire_flock};
 pub use private_file::{PrivateDirectory, PrivateFileError, PrivateFileOperation};
+pub use protected::{
+    ProtectedKind, ProtectionError, ReadRegularFileError, byte_offset_line, check_protected,
+    read_regular_file,
+};

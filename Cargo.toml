@@ -6,6 +6,7 @@ members = [
     "crates/lattice-store",
     "crates/lattice-ipc",
     "crates/lattice-cxp",
+    "crates/lattice-cxp-gateway",
     "crates/lattice-local",
     "crates/lattice-llm",
     "crates/lattice-server",

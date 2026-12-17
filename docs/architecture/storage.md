@@ -10,7 +10,7 @@ status: active
 
 ## 目的与范围
 
-本合同规定私有状态寻址、会话库的使用条件、创建与打开、锁和持久性验证边界。`lattice-store` 提供状态布局、私有目录与单分量私有文件的严格打开/限量读取/同目录临时文件原子替换、Linux 文件锁、`fsync` 与位置能力探测，不依赖其他项目 crate，会话库表与事务由 `lattice-session` 维护。
+本合同规定私有状态寻址、会话库的使用条件、创建与打开、锁和持久性验证边界。`lattice-store` 提供状态布局、受保护路径的属主与权限核对、普通文本文件限量读取、私有目录与单分量私有文件的严格打开/限量读取/同目录临时文件原子替换、Linux 文件锁、`fsync` 与位置能力探测，不依赖其他项目 crate，会话库表与事务由 `lattice-session` 维护。
 
 私有状态目录下的存储包括全局会话库 `lattice.redb`（保存 Session、会话树、会话设置、配置表、图片字节表 `blobs`、图片元数据派生表 `blob_meta` 与各索引，由 `lattice-session` 维护）以及 IM 台账 `im/ledger`（保存会话绑定、私聊时区偏好与入站事件相位，由 `lattice-im` 维护，见[IM 网关](im.md)）。
 
@@ -207,4 +207,4 @@ SIGKILL 后重开证明相应进程崩溃场景。文件系统探测、进程崩
 
 ### 承接
 
-承接来源为 ADR 0005 的项目寻址、通用内核、操作锁和位置能力部分，[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md) 的存储布局与会话库使用条件，[ADR 0009](../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)、[ADR 0012](../adr/0012-backend-owns-session-settings.md) 的会话库升版与存储收敛，以及 [ADR 0011](../adr/0011-im-gateway-inside-backend.md) 的私有目录与文件原语。机制接口与实现核对位置为 [`layout.rs`](../../crates/lattice-store/src/layout.rs)、[`private_file.rs`](../../crates/lattice-store/src/private_file.rs)、[`durability.rs`](../../crates/lattice-store/src/durability.rs)、[`lock.rs`](../../crates/lattice-store/src/lock.rs)及 [`probe.rs`](../../crates/lattice-store/src/probe.rs)。
+承接来源为 ADR 0005 的项目寻址、通用内核、操作锁和位置能力部分，[ADR 0006](../adr/0006-tree-session-and-global-redb-store.md) 的存储布局与会话库使用条件，[ADR 0009](../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛)、[ADR 0012](../adr/0012-backend-owns-session-settings.md) 的会话库升版与存储收敛，以及 [ADR 0011](../adr/0011-im-gateway-inside-backend.md) 的私有目录与文件原语。机制接口与实现核对位置为 [`layout.rs`](../../crates/lattice-store/src/layout.rs)、[`private_file.rs`](../../crates/lattice-store/src/private_file.rs)、[`protected.rs`](../../crates/lattice-store/src/protected.rs)、[`durability.rs`](../../crates/lattice-store/src/durability.rs)、[`lock.rs`](../../crates/lattice-store/src/lock.rs)及 [`probe.rs`](../../crates/lattice-store/src/probe.rs)。

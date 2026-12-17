@@ -140,11 +140,12 @@ pub(crate) fn json_len_within<T: Serialize>(
 pub fn read_frame<R: Read, T: DeserializeOwned>(
     reader: &mut R,
 ) -> Result<Option<Frame<T>>, FrameError> {
-    read_payload(reader)
+    read_payload(reader, decode_frame_body)
 }
 
-pub(super) fn read_payload<R: Read, T: DeserializeOwned>(
+pub(super) fn read_payload<R: Read, T>(
     reader: &mut R,
+    decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
 ) -> Result<Option<T>, FrameError> {
     let mut prefix = [0u8; 4];
     let mut prefix_read = 0;
@@ -164,18 +165,7 @@ pub(super) fn read_payload<R: Read, T: DeserializeOwned>(
         }
     }
 
-    let length = u32::from_be_bytes(prefix) as usize;
-    // 必须先判断单帧上限，再分配和读取正文，防止恶意前缀耗尽内存。
-    if length > MAX_FRAME_BYTES {
-        return Err(FrameError::FrameTooLarge {
-            length: Some(length),
-            max: MAX_FRAME_BYTES,
-        });
-    }
-    if length == 0 {
-        return Err(FrameError::EmptyFrame);
-    }
-
+    let length = decode_frame_len(prefix)?;
     let mut payload = vec![0u8; length];
     let mut offset = 0;
     while offset < length {
@@ -192,9 +182,35 @@ pub(super) fn read_payload<R: Read, T: DeserializeOwned>(
         }
     }
 
-    let text = std::str::from_utf8(&payload).map_err(FrameError::InvalidUtf8)?;
-    let frame = serde_json::from_str::<T>(text).map_err(FrameError::Decode)?;
-    Ok(Some(frame))
+    decode(&payload).map(Some)
+}
+
+/// 在分配正文之前检查长度前缀。
+pub fn decode_frame_len(prefix: [u8; 4]) -> Result<usize, FrameError> {
+    let length = u32::from_be_bytes(prefix) as usize;
+    // 必须先判断单帧上限，再分配和读取正文，防止恶意前缀耗尽内存。
+    if length > MAX_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge {
+            length: Some(length),
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    if length == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+
+    Ok(length)
+}
+
+/// 解码已经按长度前缀收齐的正文。
+pub fn decode_frame_body<T: DeserializeOwned>(payload: &[u8]) -> Result<Frame<T>, FrameError> {
+    decode_payload(payload)
+}
+
+// 脚本管道与 CXP 帧共用 JSON 解码，管道消息没有请求编号。
+pub(super) fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    let text = std::str::from_utf8(payload).map_err(FrameError::InvalidUtf8)?;
+    serde_json::from_str(text).map_err(FrameError::Decode)
 }
 
 /// 将一帧编码并写入字节流，负载超过单帧上限时拒绝且不写出任何字节。
@@ -224,6 +240,25 @@ pub(super) fn write_payload<W: Write, T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_separate_prefix_and_body() {
+        assert!(matches!(
+            decode_frame_len([0; 4]),
+            Err(FrameError::EmptyFrame)
+        ));
+        assert!(matches!(
+            decode_frame_len(8_388_609_u32.to_be_bytes()),
+            Err(FrameError::FrameTooLarge { .. })
+        ));
+        let frame = Frame {
+            request_id: 1,
+            message: 42,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &frame).unwrap();
+        assert_eq!(decode_frame_body::<i32>(&bytes[4..]).unwrap(), frame);
+    }
 
     #[test]
     fn big_endian_prefix_and_clean_eof_at_frame_boundary() {
