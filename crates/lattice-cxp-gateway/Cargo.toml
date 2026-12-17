@@ -1,0 +1,21 @@
+[package]
+name = "lattice-cxp-gateway"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "CXP 节点名单、开轮核对、操作调用与回执对账"
+
+[dependencies]
+lattice-cxp = { workspace = true }
+lattice-conversation = { workspace = true }
+lattice-store = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

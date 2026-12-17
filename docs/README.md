@@ -18,11 +18,11 @@
 ## 架构
 
 - [宿主平台](architecture/platform.md)：Linux 宿主支持范围。
-- [Crate 职责与依赖边界](architecture/crates.md)：`lattice-cxp`、`lattice-act`、`lattice-ipc`、`lattice-local`、`lattice-server`、`lattice-im`、`lattice-redact` 与 `lattice-daemon` 的职责切分、展示类型转换、直接依赖、独占消费与普通闭包依赖门禁及线上形状快照门禁。
+- [Crate 职责与依赖边界](architecture/crates.md)：`lattice-cxp`、`lattice-cxp-gateway`、`lattice-act`、`lattice-ipc`、`lattice-local`、`lattice-server`、`lattice-im`、`lattice-redact` 与 `lattice-daemon` 的职责切分、展示类型转换、直接依赖、独占消费与普通闭包依赖门禁及线上形状快照门禁。
 - [文本脱敏与诊断规整](architecture/sanitization.md)：统一文本脱敏引擎 `lattice-redact` 的已知凭据单遍重叠区间并集替换、7 条确定性 JSON 安全形状规则、单行截断规整与各消费侧策略。
 - [私有存储与持久化](architecture/storage.md)：全局 redb 会话库、IM 台账、后台单例、锁序与持久性边界。
 - [会话与 Turn](architecture/session/README.md)：会话树、Step/Turn 与调用槽位、显式配置、会话设置与草稿会话、提交、会话视图与按轮分页、退回分叉及执行者消失后的结局。
-- [上下文交换协议](architecture/cxp/README.md)：CXP 节点与调用方的线格式、目录校验、操作调用、回执与对账，以及 `lattice-act` 的说明渲染、脚本执行和进程约束。
+- [上下文交换协议](architecture/cxp/README.md)：CXP 节点与调用方的线格式、目录校验、操作调用、回执与对账，[CXP 网关](architecture/cxp/gateway.md)的默认名单与开轮核对，以及 `lattice-act` 的说明渲染、脚本执行和进程约束。
 - [模型接入](architecture/llm/README.md)：协议适配器、provider 配置与 features、模型引用与元数据、推理档位、用量与费用估算、凭据、Sign in with ChatGPT 与 Vertex AI OAuth。
 - [TUI 交互与视觉](architecture/tui/README.md)：持久对话与临时文字、输入和后台接线、模型与推理档位的选择、重连与取消、工具显示、键位、布局与配色。
 - [IM 网关](architecture/im.md)：守护进程内置组件托管与两阶段重新挂载、`inotify` 配置重载、`lattice im` 凭据与重载/台账升级命令、Telegram 私聊文本、单图与相册接入、台账相位、版本迁移与并行恢复、思考块与流式草稿、富消息回复与切分。

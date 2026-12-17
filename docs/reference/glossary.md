@@ -25,6 +25,16 @@ _Avoid_: lancet-protocol, MCP, 节点协议
 见[节点名与连接](../architecture/cxp/protocol.md#节点名与连接)。
 _Avoid_: 节点（单独使用时）, lancet-node（泛指时）, MCP server
 
+**CXP 网关**:
+LATTICE 中与 CXP 节点交互的组件，读取默认名单，按轮连接与核对节点，发起操作、取消和回执查询。
+见[CXP 网关](../architecture/cxp/gateway.md)。
+_Avoid_: 网关（单独使用时）
+
+**CXP 挂载**:
+一轮中按名字连接并核对过的一个 CXP 节点，持有该轮冻结的实例身份、结算宽限、目录与当前连接。
+见[开轮](../architecture/cxp/gateway.md#开轮)。
+_Avoid_: 挂载（单独使用时）
+
 **操作**:
 CXP 节点在一种句柄上声明的方法，每次调用作用于该节点授予的一个具名句柄。
 见[目录与形状校验](../architecture/cxp/protocol.md#目录与形状校验)。

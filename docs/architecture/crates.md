@@ -8,7 +8,7 @@ status: active
 > 上位依据：[项目宪章](../governance/charter.md)、[工程规范](../development/engineering.md)
 > 决策记录：[ADR 0011](../adr/0011-im-gateway-inside-backend.md)、[ADR 0014](../adr/0014-model-context-domain.md)、[ADR 0016](../adr/0016-context-exchange-protocol.md)
 
-本合同规定上下文交换协议（`lattice-cxp`）、脚本进程（`lattice-act`）、本地 IPC 协议（`lattice-ipc`）、本地前端客户端门面（`lattice-local`）、后台协调服务（`lattice-server`）、进程内 IM 网关库（`lattice-im`）、独立后台宿主（`lattice-daemon`）与前端（`lattice-cli`、`lattice-tui`）的职责切分、类型归属、依赖边界门禁与线上形状快照门禁。
+本合同规定上下文交换协议（`lattice-cxp`）、CXP 网关（`lattice-cxp-gateway`）、脚本进程（`lattice-act`）、本地 IPC 协议（`lattice-ipc`）、本地前端客户端门面（`lattice-local`）、后台协调服务（`lattice-server`）、进程内 IM 网关库（`lattice-im`）、独立后台宿主（`lattice-daemon`）与前端（`lattice-cli`、`lattice-tui`）的职责切分、类型归属、依赖边界门禁与线上形状快照门禁。
 
 ## 组件与依赖关系
 
@@ -16,7 +16,10 @@ status: active
 
 ```mermaid
 flowchart LR
-    ACT["lattice-act"] --> CXP["lattice-cxp"]
+    GATEWAY["lattice-cxp-gateway"] --> CXP["lattice-cxp"]
+    GATEWAY --> CONV
+    GATEWAY --> STORE
+    ACT["lattice-act"] --> CXP
     CLI["lattice-cli"] --> TUI["lattice-tui"]
     CLI --> LOCAL["lattice-local"]
     DAEMON["lattice-daemon"] --> SERVER["lattice-server"]
@@ -39,6 +42,7 @@ flowchart LR
     SERVER --> REDACT
     SERVER --> LLM["lattice-llm"]
     SERVER --> PROFILE["lattice-profile"]
+    PROFILE --> STORE
     SERVER --> AGENT["lattice-agent"]
     SERVER --> SESSION["lattice-session"]
     SERVER --> CTX
@@ -56,6 +60,7 @@ flowchart LR
 | Crate | 持有的状态与类型 | 执行的规则 | 对外接口 |
 | --- | --- | --- | --- |
 | [`lattice-cxp`](../../crates/lattice-cxp/src/lib.rs) | [上下文交换协议](cxp/README.md)的消息、目录声明、结局、回执、版本与线上形状基线 | 帧编解码、形状校验、目录摘要计算、回执裁剪、节点名解析与套接字路径计算 | 根模块显式重导出协议类型与操作入口，公开子模块 `act` 提供管道消息和读写入口 |
+| [`lattice-cxp-gateway`](../../crates/lattice-cxp-gateway/src/lib.rs) | 每轮的 CXP 挂载、连接、实例身份和冻结目录 | [CXP 网关](cxp/gateway.md)的默认名单、连接与路径核对、调用、取消和回执对账 | `CxpGateway`、`CxpMount`、`SubcallSettlement` 与 `GatewayError` |
 | [`lattice-act`](../../crates/lattice-act/src/main.rs) | 单次命令的 CXP 挂载、Starlark 全局环境与打印缓冲 | 生成说明、静态检查、求值、管道子调用、内存与系统调用限制 | 纯二进制，使用 `lattice-cxp` 的[脚本管道](cxp/act.md#进程接口) |
 | [`lattice-ipc`](../../crates/lattice-ipc/src/lib.rs) | 本地 IPC 的请求、响应、登录帧、视图、状态与错误类型，模型与凭据展示类型，版本无关的控制停机帧，`PROTOCOL_VERSION` 与线上形状基线 | 单帧上限与魔数校验，版本不兼容时报出双方协议号与对端进程号，本机身份、对端与目录权限核验，提交前的帧长计算 | 根模块显式重导出的协议与展示类型，以及线上消息引用的领域只读值类型；唯一公开子模块 `ipc` 提供帧读写与核验入口 |
 | [`lattice-local`](../../crates/lattice-local/src/lib.rs) | 客户端句柄（`LocalClient`、`LocalTurn`）、登录客户端与授权链接包装 | 连接已经运行的后台，提交、取消与回执交接，观察流与空闲判定，跨版本停止更旧后台，请求身份生成，提交前本地预检，日志初始化 | 扁平的显式重导出门面；前端经 `LocalTurn` 观察会话，不接触 IPC 帧 |
@@ -105,6 +110,7 @@ flowchart LR
 | 受检包 | 内部直接依赖规则 |
 | --- | --- |
 | `lattice-cxp` | 不依赖任何内部 workspace 成员 |
+| `lattice-cxp-gateway` | 只允许依赖 `lattice-cxp`、`lattice-conversation`、`lattice-store` |
 | `lattice-act` | 读取独立工作区的元数据，与主工作区成员同名的依赖只允许 `lattice-cxp` |
 | `lattice-redact` | 不依赖任何内部 workspace 成员 |
 | `lattice-context` | 只允许依赖 `lattice-conversation` |
@@ -131,10 +137,10 @@ flowchart LR
 
 | 闭包根包 | 禁止出现在普通依赖闭包中的包 |
 | --- | --- |
-| `lattice-tui` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im` |
-| `lattice-local` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im` |
+| `lattice-tui` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im`、`lattice-cxp-gateway` |
+| `lattice-local` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im`、`lattice-cxp-gateway` |
 | `lattice-daemon` | `starlark`、`lattice-act` |
-| `lattice-cli` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im` |
+| `lattice-cli` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im`、`lattice-cxp-gateway` |
 
 `lattice-session` 与 `redb` 允许出现在前端的普通依赖闭包中：`lattice-ipc` 的线上类型复用 `lattice-session` 的会话视图类型，而 `lattice-session` 同时持有 `redb` 会话库实现。
 

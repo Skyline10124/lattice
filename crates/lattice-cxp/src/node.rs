@@ -100,6 +100,34 @@ impl<'de> Deserialize<'de> for NodeName {
     }
 }
 
+pub const MAX_NODE_NAMES: usize = 16;
+
+/// 校验整份名单，按名字升序返回。
+pub fn parse_node_names<S: AsRef<str>>(names: &[S]) -> Result<Vec<NodeName>, ValidationError> {
+    if names.len() > MAX_NODE_NAMES {
+        return Err(ValidationError(format!(
+            "CXP 节点名最多 {MAX_NODE_NAMES} 个，收到 {} 个",
+            names.len()
+        )));
+    }
+    let mut parsed = Vec::with_capacity(names.len());
+    for name in names {
+        let name = name.as_ref();
+        parsed.push(
+            NodeName::parse(name)
+                .map_err(|e| ValidationError(format!("CXP 节点名 {name:?} 不合规则：{e}")))?,
+        );
+    }
+    parsed.sort_unstable();
+    if let Some(pair) = parsed.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(ValidationError(format!(
+            "CXP 节点名 {:?} 重复",
+            pair[0].as_str()
+        )));
+    }
+    Ok(parsed)
+}
+
 pub fn node_socket_path(home: &Path, name: &NodeName) -> PathBuf {
     home.join(".lattice/nodes")
         .join(format!("{}.sock", name.as_str()))
@@ -108,6 +136,33 @@ pub fn node_socket_path(home: &Path, name: &NodeName) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_are_sorted_and_validated_in_order() {
+        let mut names: Vec<_> = (0..16).map(|i| format!("n{i:02}")).collect();
+        let expected = names.clone();
+        names.reverse();
+        assert_eq!(
+            parse_node_names(&names)
+                .unwrap()
+                .iter()
+                .map(NodeName::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for (names, reason) in [
+            (vec!["a", "a", "Bad"], r#""Bad" 不合规则"#),
+            (vec!["a", "b", "a"], r#""a" 重复"#),
+            (vec!["Bad"; 17], "最多 16 个，收到 17 个"),
+        ] {
+            assert!(
+                parse_node_names(&names)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason)
+            );
+        }
+    }
 
     #[test]
     fn node_names_and_socket_path() {

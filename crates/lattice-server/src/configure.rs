@@ -10,32 +10,6 @@ use lattice_conversation::{Effort, ModelRef};
 use lattice_llm::{EffortPolicy, PrepareError};
 use lattice_session::store::SessionSettings;
 
-const MAX_NODE_NAMES: usize = 16;
-
-fn parse_node_names(
-    mut raw: Vec<String>,
-    auth: Option<&lattice_llm::auth::AuthStore>,
-) -> Result<Vec<String>, ConfigRejection> {
-    if raw.len() > MAX_NODE_NAMES {
-        let message = format!("每个会话最多选用 {MAX_NODE_NAMES} 个 CXP 节点");
-        return Err(ConfigRejection::new(&message, auth));
-    }
-    for name in &raw {
-        if let Err(error) = lattice_cxp::NodeName::parse(name) {
-            let message = format!("CXP {error}，收到的名字为 {name:?}");
-            return Err(ConfigRejection::new(&message, auth));
-        }
-    }
-    raw.sort_unstable();
-    for pair in raw.windows(2) {
-        if pair[0] == pair[1] {
-            let message = format!("CXP 节点名 {:?} 重复", pair[0]);
-            return Err(ConfigRejection::new(&message, auth));
-        }
-    }
-    Ok(raw)
-}
-
 /// 已加载的 agent 快照与源文件路径，供配置诊断写明档位来源。
 pub(crate) struct LoadedAgent {
     pub profile: TurnProfile,
@@ -113,7 +87,11 @@ pub(crate) fn resolve_settings(
     };
 
     let node_names = match cmd_node_names {
-        Some(raw) => parse_node_names(raw, auth)?,
+        Some(raw) => lattice_cxp::parse_node_names(&raw)
+            .map_err(|error| ConfigRejection::new(&error.to_string(), auth))?
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect(),
         None => base_node_names,
     };
     let model = cmd_model.or_else(|| base_model.clone());
@@ -244,9 +222,6 @@ mod tests {
         };
         let new = || agent("alpha", vec![]);
         let current = || SettingsBase::Current(&existing);
-        let names = [
-            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
-        ];
         let cases = [
             (new(), None, Some(&[][..])),
             (new(), Some(&[][..]), Some(&[][..])),
@@ -267,14 +242,7 @@ mod tests {
                 Some(&["alpha", "zeta"]),
             ),
             (current(), Some(&[]), Some(&[])),
-            (new(), Some(&names[..16]), Some(&names[..16])),
-            (new(), Some(&names), None),
             (new(), Some(&["notes", "lancet", "notes"]), None),
-            (new(), Some(&[""]), None),
-            (new(), Some(&["Notes"]), None),
-            (new(), Some(&["my-notes"]), None),
-            (new(), Some(&["for"]), None),
-            (new(), Some(&["json"]), None),
         ];
         for (base, raw, expected) in cases {
             let nodes = raw.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
