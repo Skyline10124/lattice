@@ -34,5 +34,6 @@
 | --- | --- |
 | 任何改动 | `env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-cxp` 与 `cargo clippy -p lattice-cxp --all-targets -- -D warnings` |
 | 线上格式或版本 | `env -u LATTICE_UPDATE_WIRE_SHAPE cargo test -p lattice-cxp wire_shape` |
-| 分段解码或节点名单 | `cargo test -p lattice-cxp-gateway` |
+| 分段解码 | `cargo test -p lattice-cxp-gateway` |
+| 节点名单 | `cargo test -p lattice-cxp-gateway` 与 `cargo test -p lattice-server configure` |
 | 依赖 | `cargo xtask crate-boundary` 与 `cargo tree -p lattice-cxp --depth 1 -e normal` |
