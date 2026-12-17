@@ -8,7 +8,11 @@
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use lattice_conversation::{SessionId, ToolOutcome};
+use super::{coordinator::CoordinatorStoreIo, observer::ObserverSink};
+use crate::session::ApiError;
+use lattice_conversation::{
+    InvocationId, NodeId, SessionId, SubcallDispatch, SubcallEffects, SubcallOutcome, ToolOutcome,
+};
 use lattice_session::store::StartedInvocation;
 use tokio::time::Instant;
 
@@ -31,6 +35,49 @@ pub trait ToolExecutor: Send + Sync {
     ) -> std::result::Result<Box<dyn TurnTools>, crate::session::ApiError>;
 }
 
+/// 只向本次已开始的调用提交子调用记录。
+pub struct Subcalls {
+    io: CoordinatorStoreIo,
+    invocation: InvocationId,
+    node: NodeId,
+    observer: Arc<ObserverSink>,
+}
+
+impl Subcalls {
+    pub(crate) fn new(
+        io: CoordinatorStoreIo,
+        started: &StartedInvocation,
+        node: NodeId,
+        observer: Arc<ObserverSink>,
+    ) -> Self {
+        Self {
+            io,
+            invocation: started.binding().invocation_id,
+            node,
+            observer,
+        }
+    }
+
+    pub async fn dispatch(&self, dispatch: SubcallDispatch) -> Result<u32, ApiError> {
+        let ordinal = self.io.dispatch_subcall(self.invocation, dispatch).await?;
+        self.observer.record_subcall(self.node);
+        Ok(ordinal)
+    }
+
+    pub async fn settle(
+        &self,
+        ordinal: u32,
+        outcome: SubcallOutcome,
+        effects: SubcallEffects,
+    ) -> Result<(), ApiError> {
+        self.io
+            .settle_subcall(self.invocation, ordinal, outcome, effects)
+            .await?;
+        self.observer.record_subcall(self.node);
+        Ok(())
+    }
+}
+
 /// 绑定到单个轮次的冻结工具集与调用分发入口。
 #[async_trait::async_trait]
 pub trait TurnTools: Send + Sync {
@@ -41,6 +88,7 @@ pub trait TurnTools: Send + Sync {
         started: StartedInvocation,
         name: &str,
         arguments: serde_json::Value,
+        subcalls: Subcalls,
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> ToolOutcome;
@@ -72,6 +120,7 @@ impl TurnTools for NoTools {
         _started: StartedInvocation,
         _name: &str,
         _arguments: serde_json::Value,
+        _subcalls: Subcalls,
         _cancel: Arc<AtomicBool>,
         _deadline: Instant,
     ) -> ToolOutcome {
@@ -119,7 +168,7 @@ pub(crate) mod fake {
     use lattice_session::store::{MAX_TOOL_CONTENT_BYTES, StartedInvocation};
     use tokio::time::Instant;
 
-    use super::{ToolExecutor, ToolOutcome, ToolSpec, TurnTools};
+    use super::{Subcalls, ToolExecutor, ToolOutcome, ToolSpec, TurnTools};
 
     pub const TEST_TOOLS_ENV: &str = "LATTICE_TEST_TOOLS";
 
@@ -191,6 +240,7 @@ pub(crate) mod fake {
             started: StartedInvocation,
             name: &str,
             arguments: serde_json::Value,
+            _subcalls: Subcalls,
             cancel: Arc<AtomicBool>,
             deadline: Instant,
         ) -> ToolOutcome {

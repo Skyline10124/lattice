@@ -281,6 +281,7 @@ fn hand_project_slot(slot: &SlotFixture) -> (SlotDetail, StoredToolResult) {
             None,
             MaterialSummary::NoContent,
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: slot.invocation_id,
                 name: slot.binding.method.clone(),
                 payload: ResultPayload::NotExecuted,
@@ -292,6 +293,7 @@ fn hand_project_slot(slot: &SlotFixture) -> (SlotDetail, StoredToolResult) {
             Some(SlotReason::Indeterminate(IndeterminateCause::NoResult)),
             MaterialSummary::NoContent,
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: slot.invocation_id,
                 name: slot.binding.method.clone(),
                 payload: ResultPayload::Indeterminate(IndeterminateCause::NoResult),
@@ -953,6 +955,7 @@ pub(super) fn scenario_success_tool_then_finish() -> BuiltScenario {
         invocation_id: call.invocation_id,
         binding,
         state: SlotStateFixture::Terminal(StoredToolResult {
+            subcalls: vec![],
             invocation_id: invocation_id_1(),
             name: "read_file".to_owned(),
             payload: ResultPayload::Succeeded(success_content_json_sample()),
@@ -1074,6 +1077,7 @@ pub(super) fn scenario_tool_failed() -> BuiltScenario {
         invocation_id: call.invocation_id,
         binding,
         state: SlotStateFixture::Terminal(StoredToolResult {
+            subcalls: vec![],
             invocation_id: invocation_id_1(),
             name: "read_file".to_owned(),
             payload: ResultPayload::Failed(tool_error_not_found()),
@@ -1169,6 +1173,7 @@ fn stopped_tool(
             ARGS_SLEEP_CMD_DIGEST_HEX,
         ),
         state: SlotStateFixture::Terminal(StoredToolResult {
+            subcalls: vec![],
             invocation_id: invocation_id_1(),
             name: "run_shell".to_owned(),
             payload,
@@ -1264,6 +1269,7 @@ pub(super) fn scenario_orphan_executing() -> BuiltScenario {
             ARGS_CARGO_TOML_DIGEST_HEX,
         ),
         state: SlotStateFixture::Terminal(StoredToolResult {
+            subcalls: vec![],
             invocation_id: invocation_id_1(),
             name: "read_file".to_owned(),
             payload: ResultPayload::Succeeded(success_content_json_sample()),

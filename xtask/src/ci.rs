@@ -9,7 +9,7 @@
 //! CI 可以调高 `CARGO_BUILD_JOBS`。原始记录见
 //! `git show ead22771^:docs/archive/records/FINDINGS.md` 中的 ENV-OOM-01。
 //!
-//! 测试步骤按依赖顺序，对每个 workspace 成员单独运行 `cargo test -p <crate>`，每次都有
+//! 测试步骤按依赖顺序对主工作区成员逐个运行 `cargo test -p <crate>`，另测独立工作区 `lattice-act`，每次都有
 //! 超时上限。某个 crate 失控时（例如网络测试在 DNS 黑洞环境里挂起），只耗尽它自己的时间
 //! 预算并快速失败，整个门禁随之结束。原始记录见
 //! `git show ead22771^:docs/archive/records/FIX.md` 中的 L-26-01。
@@ -42,6 +42,8 @@ const DEFAULT_BUILD_JOBS: &str = "4";
 /// 每个 crate 的测试超时秒数，可用 `LATTICE_TEST_TIMEOUT_SECS` 覆盖。
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 300;
 
+const ACT_MANIFEST: &str = "crates/lattice-act/Cargo.toml";
+
 fn resolve_target_dir(root: &Path) -> std::path::PathBuf {
     match env::var_os("CARGO_TARGET_DIR") {
         Some(dir) => {
@@ -72,12 +74,36 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
         run_cargo(&root, &["fmt", "--all", "--check"], &build_jobs)
     })?;
 
+    step("lattice-act 格式检查", || {
+        run_cargo(
+            &root,
+            &["fmt", "--manifest-path", ACT_MANIFEST, "--all", "--check"],
+            &build_jobs,
+        )
+    })?;
+
     step("clippy 检查", || {
         run_cargo(
             &root,
             &[
                 "clippy",
                 "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            &build_jobs,
+        )
+    })?;
+
+    step("lattice-act clippy 检查", || {
+        run_cargo(
+            &root,
+            &[
+                "clippy",
+                "--manifest-path",
+                ACT_MANIFEST,
                 "--all-targets",
                 "--",
                 "-D",
@@ -113,6 +139,18 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
             &lattice_daemon_bin,
             &harness_failures,
             &build_jobs,
+        )
+    })?;
+
+    step("测试 lattice-act", || {
+        run_cargo_test(
+            &root,
+            &["--manifest-path", ACT_MANIFEST],
+            &build_jobs,
+            &lattice_bin,
+            &lattice_daemon_bin,
+            &harness_failures,
+            test_timeout_secs(),
         )
     })?;
 
@@ -264,8 +302,7 @@ fn run_tests(
     for name in &crates {
         match run_cargo_test(
             root,
-            name,
-            None,
+            &["-p", name],
             build_jobs,
             lattice_bin,
             lattice_daemon_bin,
@@ -314,8 +351,7 @@ fn run_feature_tests(
         let label = format!("{name}（{features}）");
         match run_cargo_test(
             root,
-            name,
-            Some(features),
+            &["-p", name, "--features", features],
             build_jobs,
             lattice_bin,
             lattice_daemon_bin,
@@ -340,30 +376,21 @@ fn run_feature_tests(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_cargo_test(
     root: &Path,
-    crate_name: &str,
-    features: Option<&str>,
+    args: &[&str],
     build_jobs: &str,
     lattice_bin: &Path,
     lattice_daemon_bin: &Path,
     harness_failures: &Path,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    let cmd_desc = match features {
-        Some(f) => format!("cargo test -p {crate_name} --features {f}"),
-        None => format!("cargo test -p {crate_name}"),
-    };
+    let cmd_desc = format!("cargo test {}", args.join(" "));
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .env("CARGO_BUILD_JOBS", build_jobs)
         .arg("test")
-        .arg("-p")
-        .arg(crate_name);
-    if let Some(features) = features {
-        cmd.arg("--features").arg(features);
-    }
+        .args(args);
     cmd.stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         // 让 cargo 自成进程组，超时时整棵进程树（cargo、rustc 与测试二进制）一起终止，不留下孤儿进程。

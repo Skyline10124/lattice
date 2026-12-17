@@ -1,7 +1,7 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 两个二进制共用的构建期版本推导；库 crate 不持有工作区构建身份。
+//! 三个二进制共用的构建期版本推导；库 crate 不持有工作区构建身份。
 
 use std::{fs, path::Path, process::Command};
 

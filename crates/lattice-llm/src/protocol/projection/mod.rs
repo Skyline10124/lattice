@@ -37,7 +37,7 @@ use lattice_conversation::{
 };
 use lattice_conversation::{
     ConversationItemRef, MAX_TOOL_CONTENT_BYTES, RequestHistory, ResultPayload, StoredToolResult,
-    SuccessContent, bound_tool_error_message, canonical_json, tool_content_digest,
+    SuccessContent, canonical_json, project_tool_result, tool_content_digest,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -392,31 +392,6 @@ struct ToolResultClosure {
     content: String,
 }
 
-fn closure_content(payload: &ResultPayload) -> String {
-    use serde_json::json;
-    let value = match payload {
-        ResultPayload::Succeeded(SuccessContent::Json { value, .. }) => {
-            return canonical_json(value);
-        }
-        ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
-            digest,
-            byte_length,
-        }) => json!({
-            "outcome": "succeeded", "content_unavailable": "output_too_large",
-            "digest": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "byte_length": byte_length,
-        }),
-        ResultPayload::Failed(error) => {
-            json!({"error":{"code":&error.code, "message": bound_tool_error_message(&error.message)}})
-        }
-        ResultPayload::Cancelled => json!({"outcome":"cancelled"}),
-        ResultPayload::Deadline => json!({"outcome":"deadline"}),
-        ResultPayload::NotExecuted => json!({"outcome":"not_executed"}),
-        ResultPayload::Indeterminate(cause) => json!({"outcome":"indeterminate","cause":cause}),
-    };
-    canonical_json(&value)
-}
-
 /// 按助手调用顺序核验精确结果配对；provider ID 只来自同一个调用。
 pub fn tool_results_to_wire(
     origin: Protocol,
@@ -467,7 +442,7 @@ pub fn tool_results_to_wire(
             provider_call_id: call.provider_call_id.clone(),
             name: result.name.clone(),
             outcome: result.payload.outcome(),
-            content: closure_content(&result.payload),
+            content: project_tool_result(result),
         });
     }
     if closures.is_empty() {

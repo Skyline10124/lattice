@@ -83,6 +83,7 @@ impl crate::TurnTools for StaticTestTools {
         _started: lattice_session::store::StartedInvocation,
         name: &str,
         _arguments: serde_json::Value,
+        _subcalls: crate::Subcalls,
         _cancel: Arc<std::sync::atomic::AtomicBool>,
         _deadline: tokio::time::Instant,
     ) -> ToolOutcome {

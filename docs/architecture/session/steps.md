@@ -69,7 +69,7 @@ stateDiagram-v2
 同一回复的调用按片段顺序逐个执行，每次只处理最低序号的未返回槽位：
 
 1. 检查取消与本轮 deadline，把该槽位推进到 `Started` 并提交。从这时起，它停下时的结论是 `Indeterminate(NoResult)`。这是“可能已执行”的保守边界：它不证明执行器已开始或外部效果已发生，但越过它之后不能仅凭没有结果推定未执行。
-2. 把调用连同取消标志与本轮 deadline 交给工具执行器，取得它的返回。
+2. 调用 `TurnTools::execute`，把调用、该槽位的[子调用提交接口](#子调用记录)、取消标志与本轮 deadline 一并交给执行器。
 3. 执行器返回后，协调层把槽位推进到 `Terminal` 并提交。五种返回都写入结局及其对应的载荷。
 
 每个槽位任何时刻都有一种结局，以及按结局确定形状的载荷：`Terminal` 的槽位保存它们，其他阶段由阶段确定。结局与[模型尝试](acceptance.md#模型请求与执行预算)一样分两维：结局是结束形状，原因放在载荷的 `ToolError` 或 `IndeterminateCause` 里。判定只看槽位到达了哪个阶段，以及执行器返回了什么。
@@ -95,7 +95,7 @@ Succeeded 与 Failed 允许继续下一调用。Cancelled、Deadline 与 `Indete
 载荷还遵循：
 
 - Succeeded 载荷的规范 JSON 超过[保存上限](concurrency.md#输入与传输限制)时，不保存正文、不截断，保留摘要与长度，ToolResult 标明内容不可用（`OutputTooLarge`）；结局仍为 Succeeded。需要大输出的 Tool 通过自身接口提供分页、游标或摘要。
-- 发给模型的结果文字不存储，由 provider 投影从载荷派生：Failed 投影为 `{"error":{"code":...,"message":...}}`，`message` 按字符边界裁剪到同一保存上限之内，模型可据此修正参数；Cancelled 和 Deadline 分别投影为 `{"outcome":"cancelled"}` 和 `{"outcome":"deadline"}`。NotExecuted 投影为 `{"outcome":"not_executed"}`，Indeterminate 投影为 `{"outcome":"indeterminate","cause":"no_result"}` 或 `{"outcome":"indeterminate","cause":"reported"}`。provider 的错误标记（Anthropic `is_error`、Gemini `error`）只用于 Failed。
+- 发给模型的结果文字不存储，按[工具结果投影](conversation.md#工具结果投影)生成。槽位本身的载荷按以下规则投影。Failed 投影为 `{"error":{"code":...,"message":...}}`，`message` 按字符边界裁剪到同一保存上限之内，模型可据此修正参数；Cancelled 和 Deadline 分别投影为 `{"outcome":"cancelled"}` 和 `{"outcome":"deadline"}`。NotExecuted 投影为 `{"outcome":"not_executed"}`，Indeterminate 投影为 `{"outcome":"indeterminate","cause":"no_result"}` 或 `{"outcome":"indeterminate","cause":"reported"}`。provider 的错误标记（Anthropic `is_error`、Gemini `error`）只用于 Failed。
 
 停止与收尾的写入：
 
@@ -106,7 +106,11 @@ Succeeded 与 Failed 允许继续下一调用。Cancelled、Deadline 与 `Indete
 
 一次工具调用期间发出的[子调用](../../reference/glossary.md)归所属槽位所有。它没有自己的 InvocationId，不进入 InvocationId 索引，ContextOp 不能指向它。
 
-会话库在[子调用表](README.md#表读取范围与-rewind)中按序号逐条保存记录。分发和结算各提交一次，每次只需读取所属槽位的末条记录。子调用记录与 Step、会话的更新时间在同一事务提交，时间戳未变化时也提交记录。读取步骤、轮次详情或历史条目时，在同一读事务中按序号取回记录。
+协调层提供绑定到当前 `Started` 槽位的 `Subcalls` 接口。`dispatch` 追加 `Dispatched` 记录并返回序号，`settle` 按序号补全为 `Settled`。两者都在记录持久提交、通知观察者后才返回成功。每次提交都触发所属 Step 条目的整条重推，慢观察者可合并中间版本。
+
+两次写入都属于必要收尾，不受取消标志或 Turn deadline 约束。提交失败时，协调层向执行器返回错误，按[事务失败](concurrency.md#事务与一致性)结束本轮，不再分发后续调用。
+
+会话库在[子调用表](README.md#表读取范围与-rewind)中按序号逐条保存记录。分发和结算各提交一次，每次只需读取所属槽位的末条记录。子调用记录与 Step、会话的更新时间在同一事务提交，时间戳未变化时也提交记录。读取步骤、轮次详情、历史条目或有效模型上下文时，在同一读事务中按序号取回记录。
 
 | 阶段 | 写入内容 |
 | --- | --- |

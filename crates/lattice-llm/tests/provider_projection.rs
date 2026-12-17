@@ -1340,6 +1340,7 @@ fn user_input() -> ConversationItem {
 fn success(invocation_id: InvocationId, name: &str, value: Value) -> StoredToolResult {
     let bytes = canonical_json(&value);
     StoredToolResult {
+        subcalls: vec![],
         invocation_id,
         name: name.into(),
         payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1463,8 +1464,31 @@ fn structured_result_outcomes_and_large_success() {
         if let MessageSemantic::ToolCall { call } = &mut assistant.parts[0].semantic {
             call.provider_call_id = Some("real-id".into());
         }
+        if origin == Protocol::ChatCompletions {
+            let mut result = StoredToolResult {
+                invocation_id: invocation(0),
+                name: "get_weather".into(),
+                payload: ResultPayload::Indeterminate(IndeterminateCause::NoResult),
+                subcalls: vec![],
+            };
+            result.subcalls.push(
+                lattice_conversation::SubcallDispatch::new(
+                    "dev".into(),
+                    "weather".into(),
+                    "get".into(),
+                    &serde_json::json!({}),
+                )
+                .into_record(0),
+            );
+            let wire = tool_results_to_wire(origin, &assistant, &[result]).unwrap();
+            assert_eq!(
+                wire[0]["content"],
+                r#"{"content":{"cause":"no_result","outcome":"indeterminate"},"effects":[{"call":"dev.weather.get","effects":[],"incomplete":"indeterminate"}]}"#
+            );
+        }
         for (index, payload) in variants.iter().enumerate() {
             let results = [StoredToolResult {
+                subcalls: vec![],
                 invocation_id: invocation(0),
                 name: "get_weather".into(),
                 payload: payload.clone(),
@@ -1559,6 +1583,7 @@ fn structured_result_fixtures_and_missing_ids() {
         )];
         if origin != Protocol::GenerateContent {
             results.push(StoredToolResult {
+                subcalls: vec![],
                 invocation_id: invocation(1),
                 name: "get_time".into(),
                 payload: ResultPayload::NotExecuted,
