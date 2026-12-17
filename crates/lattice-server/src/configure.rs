@@ -10,6 +10,32 @@ use lattice_conversation::{Effort, ModelRef};
 use lattice_llm::{EffortPolicy, PrepareError};
 use lattice_session::store::SessionSettings;
 
+const MAX_NODE_NAMES: usize = 16;
+
+fn parse_node_names(
+    mut raw: Vec<String>,
+    auth: Option<&lattice_llm::auth::AuthStore>,
+) -> Result<Vec<String>, ConfigRejection> {
+    if raw.len() > MAX_NODE_NAMES {
+        let message = format!("每个会话最多选用 {MAX_NODE_NAMES} 个 CXP 节点");
+        return Err(ConfigRejection::new(&message, auth));
+    }
+    for name in &raw {
+        if let Err(error) = lattice_cxp::NodeName::parse(name) {
+            let message = format!("CXP {error}，收到的名字为 {name:?}");
+            return Err(ConfigRejection::new(&message, auth));
+        }
+    }
+    raw.sort_unstable();
+    for pair in raw.windows(2) {
+        if pair[0] == pair[1] {
+            let message = format!("CXP 节点名 {:?} 重复", pair[0]);
+            return Err(ConfigRejection::new(&message, auth));
+        }
+    }
+    Ok(raw)
+}
+
 /// 已加载的 agent 快照与源文件路径，供配置诊断写明档位来源。
 pub(crate) struct LoadedAgent {
     pub profile: TurnProfile,
@@ -49,11 +75,12 @@ pub(crate) fn resolve_settings(
     base: SettingsBase<'_>,
     cmd_model: Option<ModelRef>,
     cmd_effort: Option<Effort>,
+    cmd_node_names: Option<Vec<String>>,
     auth: Option<&lattice_llm::auth::AuthStore>,
     supported_efforts: impl FnOnce(&ModelRef) -> Result<Vec<Effort>, lattice_llm::LlmError>,
 ) -> Result<(SessionSettings, Option<EffortAdjustment>), ConfigRejection> {
     let (
-        node_names,
+        base_node_names,
         profile,
         system_prompt,
         base_model,
@@ -85,6 +112,10 @@ pub(crate) fn resolve_settings(
         ),
     };
 
+    let node_names = match cmd_node_names {
+        Some(raw) => parse_node_names(raw, auth)?,
+        None => base_node_names,
+    };
     let model = cmd_model.or_else(|| base_model.clone());
     let (effort, adjustment) = match model.as_ref() {
         None => {
@@ -200,22 +231,61 @@ mod tests {
     }
 
     #[test]
-    fn node_names_follow_the_session_across_agent_changes() {
-        let resolve = |base| {
-            resolve_settings(base, None, None, None, |_| unreachable!())
-                .unwrap()
-                .0
+    fn resolve_settings_selects_and_validates_node_names() {
+        let existing = SessionSettings {
+            node_names: vec!["local".into()],
+            profile: effective("alpha", None, None),
+            system_prompt: None,
+            model: None,
+            effort: None,
         };
         let agent = |name, nodes| {
             SettingsBase::Agent(loaded_agent(name, None, None, "p", "agent.toml"), nodes)
         };
-        let mut settings = resolve(agent("alpha", vec![]));
-        assert!(settings.node_names.is_empty());
-        settings.node_names.push("local".into());
-        let retained = resolve(SettingsBase::Current(&settings));
-        assert_eq!(retained.node_names, ["local"]);
-        let switched = resolve(agent("beta", retained.node_names));
-        assert_eq!(switched.node_names, ["local"]);
+        let new = || agent("alpha", vec![]);
+        let current = || SettingsBase::Current(&existing);
+        let names = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+        ];
+        let cases = [
+            (new(), None, Some(&[][..])),
+            (new(), Some(&[][..]), Some(&[][..])),
+            (
+                new(),
+                Some(&["notes", "lancet"]),
+                Some(&["lancet", "notes"]),
+            ),
+            (current(), None, Some(&["local"])),
+            (
+                agent("beta", existing.node_names.clone()),
+                None,
+                Some(&["local"]),
+            ),
+            (
+                current(),
+                Some(&["zeta", "alpha"]),
+                Some(&["alpha", "zeta"]),
+            ),
+            (current(), Some(&[]), Some(&[])),
+            (new(), Some(&names[..16]), Some(&names[..16])),
+            (new(), Some(&names), None),
+            (new(), Some(&["notes", "lancet", "notes"]), None),
+            (new(), Some(&[""]), None),
+            (new(), Some(&["Notes"]), None),
+            (new(), Some(&["my-notes"]), None),
+            (new(), Some(&["for"]), None),
+            (new(), Some(&["json"]), None),
+        ];
+        for (base, raw, expected) in cases {
+            let nodes = raw.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let result = resolve_settings(base, None, None, nodes, None, |_| unreachable!());
+            match expected {
+                Some(names) => {
+                    assert_eq!(result.unwrap().0.node_names, names, "请求名单为 {raw:?}")
+                }
+                None => assert!(result.is_err(), "应拒绝名单 {raw:?}"),
+            }
+        }
     }
 
     #[test]
@@ -396,6 +466,7 @@ mod tests {
                 case.model.map(model_ref),
                 case.effort,
                 None,
+                None,
                 |target| {
                     queried = Some(target.to_string());
                     Ok(case.supported.to_vec())
@@ -506,6 +577,7 @@ mod tests {
                 case.base,
                 case.model.map(model_ref),
                 case.effort,
+                None,
                 None,
                 |_| case.query_result,
             )

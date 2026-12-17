@@ -252,6 +252,7 @@ mod tests {
             model: model.map(|m| lattice_local::ModelId::parse(m).unwrap()),
             provider: provider.map(|p| lattice_local::ProviderId::parse(p).unwrap()),
             effort,
+            node_names: vec![],
             settings_version: serde_json::from_value(json!("11".repeat(32))).unwrap(),
             turn_id: None,
             owner: false,

@@ -491,6 +491,7 @@ fn build_head(
         model,
         provider,
         effort: settings.effort,
+        node_names: settings.node_names.clone(),
         settings_version,
         turn_id,
         owner: false,

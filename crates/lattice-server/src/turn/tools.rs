@@ -3,7 +3,7 @@
 
 //! 协调层的最小工具执行接缝与默认空实现。
 //!
-//! 协调层只在轮次开始前按会话与工作区打开一次 [`TurnTools`] 冻结工具目录，
+//! 协调层只在轮次开始前按会话与选用的 CXP 节点名打开一次 [`TurnTools`] 冻结工具目录，
 //! 并在单个调用槽位持久提交为 `Started` 之后交接执行，不感知底层运行时或策略细节。
 
 use std::sync::{Arc, atomic::AtomicBool};
@@ -15,8 +15,6 @@ use lattice_conversation::{
 };
 use lattice_session::store::StartedInvocation;
 use tokio::time::Instant;
-
-use crate::root::LocalWorkspaceRoot;
 
 /// 单个工具在轮次冻结目录与模型请求中的公开定义。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +31,7 @@ pub trait ToolExecutor: Send + Sync {
     async fn open_turn(
         &self,
         session_id: SessionId,
-        workspace: &LocalWorkspaceRoot,
+        node_names: &[String],
     ) -> std::result::Result<Box<dyn TurnTools>, crate::session::ApiError>;
 }
 
@@ -105,7 +103,7 @@ impl ToolExecutor for NoTools {
     async fn open_turn(
         &self,
         _session_id: SessionId,
-        _workspace: &LocalWorkspaceRoot,
+        _node_names: &[String],
     ) -> crate::session::Result<Box<dyn TurnTools>> {
         Ok(Box::new(Self))
     }
@@ -171,7 +169,6 @@ pub(crate) mod fake {
     use tokio::time::Instant;
 
     use super::{Subcalls, ToolExecutor, ToolOutcome, ToolSpec, TurnTools};
-    use crate::root::LocalWorkspaceRoot;
 
     pub const TEST_TOOLS_ENV: &str = "LATTICE_TEST_TOOLS";
 
@@ -220,7 +217,7 @@ pub(crate) mod fake {
         async fn open_turn(
             &self,
             _session_id: SessionId,
-            _workspace: &LocalWorkspaceRoot,
+            _node_names: &[String],
         ) -> crate::session::Result<Box<dyn TurnTools>> {
             Ok(Box::new(FakeTurnTools {
                 specs: self.specs.clone(),

@@ -1023,6 +1023,7 @@ impl Backend {
         let workspace_for_load = workspace.clone();
         let cmd_model = request.model;
         let cmd_effort = request.effort;
+        let cmd_node_names = request.node_names;
         let (settings, adjustment) = blocking(move || {
             let auth = lattice_llm::auth::AuthStore::new(directory.clone());
             let base = match base_source {
@@ -1045,6 +1046,7 @@ impl Backend {
                 base,
                 cmd_model,
                 cmd_effort,
+                cmd_node_names,
                 Some(&auth),
                 |target| lattice_llm::model_supported_efforts(&directory, target),
             )

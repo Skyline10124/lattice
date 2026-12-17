@@ -1048,6 +1048,7 @@ mod tests {
                     model: None,
                     provider: None,
                     effort: None,
+                    node_names: vec![],
                     settings_version: serde_json::from_value(serde_json::json!("11".repeat(32)))
                         .unwrap(),
                     turn_id: None,

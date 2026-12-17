@@ -13,6 +13,7 @@ futures = { workspace = true }
 lattice-agent = { workspace = true }
 lattice-context = { workspace = true }
 lattice-conversation = { workspace = true }
+lattice-cxp = { workspace = true }
 lattice-ipc = { workspace = true }
 lattice-llm = { workspace = true }
 lattice-profile = { workspace = true }

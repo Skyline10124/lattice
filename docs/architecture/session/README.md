@@ -75,7 +75,7 @@ Turn 没有单独保存的结局，也没有单独的结束节点：最后一个
 | 配置 | 内容摘要 | 一轮所用的系统提示与工具目录，由 `turn_start` 的配置摘要引用；内容相同的只存一份 | 接受时尚无同一摘要才写入，之后不变 |
 | TurnId 索引 | `TurnId` | 这一轮 `Step 0` 的位置，用于按 TurnId 找回、取消和查看详情 | 与 `Step 0` 同事务写入 |
 | Session 记录 | `SessionId` | 身份、项目绑定、创建与更新时间、当前位置 | `configure(New)` 时写入；当前位置随节点写入和 `rewind` 移动，更新时间随 `configure` 与写入事务刷新 |
-| 会话设置 | `SessionId` | 有效 profile、内联系统提示、可选的模型与推理档位，见[会话设置](settings.md) | `configure` 写入；接受事务与 `rewind` 不修改 |
+| 会话设置 | `SessionId` | 有效 profile、内联系统提示、可选的模型与推理档位，以及选用的 CXP 节点名单，见[会话设置](settings.md) | `configure` 写入；接受事务与 `rewind` 不修改 |
 | InvocationId 索引 | `InvocationId` | 调用所在的 Step 与片段位置 | 登记调用时写入 |
 | 子调用（`subcalls`） | `(InvocationId, ordinal)` | 所属槽位的一条[子调用记录](steps.md#子调用记录) | 分发时追加，结算时只补全最后一条待结算记录 |
 | 图片字节（`blobs`）与元数据（`blob_meta`） | 图片 SHA-256 | 原始图片字节，以及媒体类型与字节长度；由 `Input` 与 `ContextOp` 中的图片引用指向，相同摘要只存一份 | 写入含图节点或接受含图轮次时去重追加；删除草稿与 `rewind` 不回收 |

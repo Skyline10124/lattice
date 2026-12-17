@@ -2498,6 +2498,7 @@ dependencies = [
  "lattice-agent",
  "lattice-context",
  "lattice-conversation",
+ "lattice-cxp",
  "lattice-ipc",
  "lattice-llm",
  "lattice-local",

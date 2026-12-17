@@ -352,6 +352,7 @@ async fn configure_to_text_model_rejects_image_history_until_rewind() {
             agent: None,
             model: Some(text_model),
             effort: None,
+            node_names: None,
         })
         .await
         .expect("在已有含图历史的会话上切换到纯文本模型应成功");

@@ -125,6 +125,7 @@ async fn serve_for_test_with_service_shares_backend_with_ipc_and_notifies_stop()
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("进程内创建草稿会话应成功");

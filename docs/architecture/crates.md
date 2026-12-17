@@ -33,6 +33,7 @@ flowchart LR
     LOCAL --> STORE
     LOCAL --> CTX["lattice-context"]
     LOCAL --> CONV["lattice-conversation"]
+    SERVER --> CXP
     SERVER --> IPC
     SERVER --> STORE
     SERVER --> REDACT

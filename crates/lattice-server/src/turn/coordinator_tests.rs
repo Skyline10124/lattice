@@ -183,7 +183,7 @@ impl crate::ToolExecutor for CallbackTools {
     async fn open_turn(
         &self,
         _session_id: SessionId,
-        _workspace: &crate::LocalWorkspaceRoot,
+        _node_names: &[String],
     ) -> crate::session::Result<Box<dyn crate::TurnTools>> {
         panic!("测试若经 start_turn 注入请使用 SharedExecutor 包装")
     }
@@ -196,7 +196,7 @@ impl crate::ToolExecutor for SharedExecutor {
     async fn open_turn(
         &self,
         _session_id: SessionId,
-        _workspace: &crate::LocalWorkspaceRoot,
+        _node_names: &[String],
     ) -> crate::session::Result<Box<dyn crate::TurnTools>> {
         struct Delegate(Arc<dyn crate::TurnTools>);
         #[async_trait::async_trait]

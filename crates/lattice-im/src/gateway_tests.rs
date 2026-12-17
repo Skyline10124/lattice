@@ -1573,6 +1573,7 @@ async fn recovers_all_ledger_phases_without_blocking_polling_and_orders_same_cha
                 agent: Some("local-test".parse().unwrap()),
                 model: None,
                 effort: None,
+                node_names: None,
             })
             .await
             .unwrap();
@@ -2211,6 +2212,7 @@ async fn recovers_live_confirmation_unknown_without_duplicate_turn_and_stops_cle
             agent: Some("local-test".parse().unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();
@@ -8204,6 +8206,7 @@ async fn complete_seed_turn(
             agent: Some("local-test".parse().unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("预置会话配置应成功");
@@ -8833,6 +8836,7 @@ async fn initialize_rejects_v1_and_corrupt_ledger_without_mutation_and_recovers_
             agent: Some(lattice_ipc::AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();
@@ -9854,6 +9858,7 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
             agent: Some(lattice_ipc::AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();

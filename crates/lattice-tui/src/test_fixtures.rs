@@ -68,6 +68,7 @@ pub(super) fn head(position: u64, turn_id: Option<TurnId>, owner: bool) -> Sessi
         model: Some(ModelId::parse("model-a").unwrap()),
         provider: Some(ProviderId::parse("openai").unwrap()),
         effort: None,
+        node_names: vec![],
         settings_version: settings_version(0x11),
         session_id: sid(),
         position: NodeId(position),
