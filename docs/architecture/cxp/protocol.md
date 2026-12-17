@@ -41,7 +41,7 @@ status: active
 
 ## 目录与形状校验
 
-CXP 节点从配置、授权与操作声明推出环境简述，随 `describe_ok` 发布。环境简述只随配置、授权与节点版本变化。调用方保存目录，后续调用带上其中的摘要。
+CXP 节点从配置、授权与操作声明推出环境简述，随 `describe_ok` 发布。环境简述只随配置、授权与 CXP 节点版本变化。调用方保存目录，后续调用带上其中的摘要。
 
 ```text
 EnvironmentSummary = { handles: [Handle], seams: [Seam] }
@@ -75,6 +75,17 @@ CXP 节点计算 `catalog_digest` 时，以 `ops`、`records`、`environment_sum
 每个操作作用于一个句柄，声明可能产生的效果种类。句柄的使用模式 `Mode` 为 `Read` 或 `ReadWrite`。效果种类 `EffectKind` 包括可寻址状态变更 `Write`、子进程或设备动作 `Exec` 和网络外发或物理信号输出 `Emit`。只读操作的效果列表为空。
 
 CXP 节点按授权静态推出跨句柄的边。`Integrity` 表示在起点写入的内容可在终点执行，`Confidentiality` 表示从起点读到的内容可经终点外发。跨越时按 `policy` 处理，`Allow` 放行，`Deny` 以 `Failed` 结束调用，错误码为 `SeamBlocked`。跨越本身不记作效果。
+
+### 值的 JSON 编码
+
+调用方按操作声明编码，CXP 节点按同一规则读取参数并编码成功值。布尔值和字符串直接对应 JSON 的布尔值和字符串，整数与浮点数沿用[线格式的数值表示](#线格式与五个操作)。
+
+| 对象 | 编码 |
+| --- | --- |
+| `arguments` | 以参数名为键的对象，含全部声明参数。无参数时为 `{}` |
+| `Option(T)` | 无值时为 `null`，有值时按 `T` 编码 |
+| `List(T)` | JSON 数组，按原顺序逐项编码 |
+| 记录 | 以字段名为键的对象，含全部声明字段。无值的可选字段也要写为 `null` |
 
 ## 受理与结局
 
