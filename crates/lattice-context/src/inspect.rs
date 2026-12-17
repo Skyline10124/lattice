@@ -7,10 +7,9 @@ use std::collections::BTreeMap;
 
 use lattice_conversation::{
     ImageRef, MessageSemantic, NodeId, ResultPayload, StepContent, SuccessContent,
-    bound_tool_error_message, canonical_json,
+    project_tool_result,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::channel::Channel;
 use crate::resolve::{EffectiveContext, EntryData, InputState, StepState};
@@ -191,7 +190,15 @@ fn summarize_step(node: NodeId, content: &StepContent) -> EffectiveEntrySummary 
     let tool_result_bytes = content
         .results
         .iter()
-        .map(|result| tool_result_payload_bytes(&result.payload))
+        .map(|result| match &result.payload {
+            // 没有子调用时，保存的规范 JSON 长度就是投影长度。
+            ResultPayload::Succeeded(SuccessContent::Json { byte_length, .. })
+                if result.subcalls.is_empty() =>
+            {
+                usize::try_from(*byte_length).unwrap_or(usize::MAX)
+            }
+            _ => project_tool_result(result).len(),
+        })
         .fold(0usize, usize::saturating_add);
 
     EffectiveEntrySummary::Step {
@@ -200,42 +207,5 @@ fn summarize_step(node: NodeId, content: &StepContent) -> EffectiveEntrySummary 
         reasoning_bytes,
         tool_call_count: content.results.len(),
         tool_result_bytes,
-    }
-}
-
-/// 按与 `lattice-llm` 投影一致的规范 JSON 形式计量单条工具结果载荷字节长度。
-fn tool_result_payload_bytes(payload: &ResultPayload) -> usize {
-    match payload {
-        ResultPayload::Succeeded(SuccessContent::Json { byte_length, .. }) => {
-            usize::try_from(*byte_length).unwrap_or(usize::MAX)
-        }
-        ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
-            digest,
-            byte_length,
-        }) => {
-            let value = json!({
-                "outcome": "succeeded",
-                "content_unavailable": "output_too_large",
-                "digest": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                "byte_length": byte_length,
-            });
-            canonical_json(&value).len()
-        }
-        ResultPayload::Failed(error) => {
-            let bounded = bound_tool_error_message(&error.message);
-            let value = json!({
-                "error": {
-                    "code": &error.code,
-                    "message": bounded,
-                }
-            });
-            canonical_json(&value).len()
-        }
-        ResultPayload::Cancelled => canonical_json(&json!({"outcome": "cancelled"})).len(),
-        ResultPayload::Deadline => canonical_json(&json!({"outcome": "deadline"})).len(),
-        ResultPayload::NotExecuted => canonical_json(&json!({"outcome": "not_executed"})).len(),
-        ResultPayload::Indeterminate(cause) => {
-            canonical_json(&json!({"outcome": "indeterminate", "cause": cause})).len()
-        }
     }
 }

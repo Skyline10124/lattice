@@ -2,16 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::TuiOptions;
-use crate::app::{Block, ToolState};
+use crate::app::{Block, Subcall, ToolState};
 use crate::blocks::BlockList;
 use crate::connection::closing_status;
+use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use lattice_local::{
     AttemptEndDetail, AttemptProgressDetail, ConfigureRequest, ConfigureSession, ConflictReason,
-    ConversationEntry, EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageRole,
-    MessageSemantic, ResultPayload, SessionHead, SessionId, SlotState, StepContent, SuccessContent,
+    ConversationEntry, EffortAdjustment, LocalClient, LocalError, LocalErrorKind, MessageSemantic,
+    ResultPayload, SessionHead, SessionId, SlotDetail, SlotState, StepContent, SubcallOutcome,
+    SubcallRecord, SubcallStage, SuccessContent, ToolResultOutcome,
 };
 
 pub(crate) struct SessionContext {
@@ -162,14 +164,14 @@ pub(crate) fn entry_blocks(
             });
             let mut incomplete = false;
             if let Some(content) = reply.clone() {
-                // 这一轮仍在执行时，未到 Terminal 的调用还在运行；结束后才取阶段给出的结论。
-                let running = step
-                    .slots
-                    .iter()
-                    .filter(|slot| !ended && !matches!(slot.progress, SlotState::Terminal { .. }))
-                    .map(|slot| slot.invocation_id.to_string())
-                    .collect();
-                append_history_step(&mut blocks, content, turn_id, step_ordinal, &running);
+                append_history_step(
+                    &mut blocks,
+                    content,
+                    turn_id,
+                    step_ordinal,
+                    &step.slots,
+                    ended,
+                );
             } else if let Some(live) = generating
                 .filter(|live| !ended && !live.text.is_empty() && !superseded(entry, live))
             {
@@ -209,7 +211,8 @@ fn append_history_step(
     content: StepContent,
     turn: lattice_local::TurnId,
     step: u32,
-    running: &std::collections::HashSet<String>,
+    slots: &[SlotDetail],
+    ended: bool,
 ) {
     // 与 append_assistant_text 的相邻拼接规则一致；reasoning 不分块，工具调用分块。
     let mut groups: Vec<(usize, usize)> = Vec::new();
@@ -231,7 +234,7 @@ fn append_history_step(
         }
     }
     let start = blocks.len();
-    append_step(blocks, content, running);
+    append_step(blocks, content, slots, ended);
     let mut groups = groups.into_iter();
     for block in blocks.iter_mut().skip(start) {
         if let Block::Assistant(text) = block
@@ -257,15 +260,38 @@ fn append_context_input(blocks: &mut BlockList, input: &lattice_local::ContextIn
     append_user_message(blocks, input.message().clone());
 }
 
-fn append_step(
-    blocks: &mut BlockList,
-    content: StepContent,
-    running: &std::collections::HashSet<String>,
-) {
-    append_messages(blocks, vec![content.assistant]);
+fn append_step(blocks: &mut BlockList, content: StepContent, slots: &[SlotDetail], ended: bool) {
+    let mut tools = HashMap::new();
+    for part in content.assistant.parts {
+        match part.semantic {
+            MessageSemantic::Text { text } => append_assistant_text(blocks, text),
+            MessageSemantic::ToolCall { call } => {
+                tools.insert(call.invocation_id, blocks.len());
+                blocks.push(Block::Tool {
+                    id: call.invocation_id.to_string(),
+                    name: call.name,
+                    arguments: call.arguments.to_string(),
+                    state: ToolState::Unknown,
+                    subcalls: vec![],
+                });
+            }
+            MessageSemantic::Reasoning { .. } | MessageSemantic::Image { .. } => {}
+        }
+    }
+    let slots: HashMap<_, _> = slots
+        .iter()
+        .map(|slot| (slot.invocation_id, slot))
+        .collect();
     for result in content.results {
-        let id = result.invocation_id.to_string();
-        let state = if running.contains(&id) {
+        let slot = slots.get(&result.invocation_id);
+        let subcalls = slot
+            .into_iter()
+            .flat_map(|slot| &slot.subcalls)
+            .map(|record| subcall(record, ended))
+            .collect();
+        let state = if !ended
+            && slot.is_some_and(|slot| !matches!(slot.progress, SlotState::Terminal { .. }))
+        {
             ToolState::Running
         } else {
             match &result.payload {
@@ -281,58 +307,78 @@ fn append_step(
                 }
                 ResultPayload::Cancelled => ToolState::Cancelled,
                 ResultPayload::Deadline => ToolState::Deadline,
-                ResultPayload::Failed(error) => ToolState::Failed {
-                    output_len: 0,
-                    error: Some(error.message.clone()),
-                },
-                other => ToolState::Failed {
-                    output_len: 0,
-                    error: Some(other.outcome().as_str().into()),
-                },
+                ResultPayload::Failed(error) => failed(&error.message),
+                other => failed(other.outcome().as_str()),
             }
         };
         if let Some(Block::Tool {
-            state: previous, ..
-        }) = blocks
-            .iter_mut()
-            .find(|block| matches!(block, Block::Tool { id: known, .. } if *known == id))
+            state: previous,
+            subcalls: previous_subcalls,
+            ..
+        }) = tools
+            .get(&result.invocation_id)
+            .map(|&index| &mut blocks.entries[index].block)
         {
             *previous = state;
+            *previous_subcalls = subcalls;
         } else {
             blocks.push(Block::Tool {
-                id,
+                id: result.invocation_id.to_string(),
                 name: result.name,
                 arguments: String::new(),
                 state,
+                subcalls,
             });
         }
     }
 }
 
-fn append_messages(
-    blocks: &mut BlockList,
-    messages: Vec<lattice_local::NativeMessage<lattice_local::BoundToolCall>>,
-) {
-    for message in messages {
-        if message.role == MessageRole::User {
-            append_user_message(blocks, message);
-            continue;
-        }
-        for part in message.parts {
-            match part.semantic {
-                MessageSemantic::Text { text } => match message.role {
-                    MessageRole::Assistant => append_assistant_text(blocks, text),
-                    MessageRole::User | MessageRole::System | MessageRole::Tool => {}
-                },
-                MessageSemantic::ToolCall { call } => blocks.push(Block::Tool {
-                    id: call.invocation_id.to_string(),
-                    name: call.name,
-                    arguments: call.arguments.to_string(),
-                    state: ToolState::Unknown,
-                }),
-                MessageSemantic::Reasoning { .. } | MessageSemantic::Image { .. } => {}
-            }
-        }
+fn failed(message: &str) -> ToolState {
+    ToolState::Failed {
+        output_len: 0,
+        error: Some(message.into()),
+    }
+}
+
+fn subcall(record: &SubcallRecord, ended: bool) -> Subcall {
+    let state = match &record.stage {
+        SubcallStage::Dispatched if !ended => ToolState::Running,
+        SubcallStage::Dispatched => failed(ToolResultOutcome::Indeterminate.as_str()),
+        SubcallStage::Settled { outcome, .. } => match outcome {
+            SubcallOutcome::Succeeded {
+                content_bytes: Some(n),
+            } => ToolState::Ok {
+                output_len: *n as usize,
+            },
+            SubcallOutcome::Succeeded {
+                content_bytes: None,
+            } => ToolState::Unavailable {
+                outcome: "succeeded".into(),
+            },
+            SubcallOutcome::Failed { error: Some(error) } => failed(&error.message),
+            SubcallOutcome::Failed { error: None } => ToolState::Unavailable {
+                outcome: "failed".into(),
+            },
+            SubcallOutcome::Cancelled => ToolState::Cancelled,
+            SubcallOutcome::Deadline => ToolState::Deadline,
+            SubcallOutcome::Indeterminate => failed(ToolResultOutcome::Indeterminate.as_str()),
+        },
+    };
+    let (entries, mut incomplete) = record.known_effects();
+    if state == ToolState::Running {
+        incomplete = None;
+    }
+    let changes = entries
+        .iter()
+        .flat_map(|effect| &effect.changes)
+        .map(|change| (change.action.clone(), change.target.clone()))
+        .collect();
+    Subcall {
+        name: record.call_name(),
+        arguments: record.arguments_preview.clone(),
+        state,
+        changes,
+        incomplete,
     }
 }
 

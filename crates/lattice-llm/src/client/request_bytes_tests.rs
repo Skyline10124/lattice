@@ -113,6 +113,7 @@ fn succeeded_result(
 ) -> StoredToolResult {
     let bytes = canonical_json(&value);
     StoredToolResult {
+        subcalls: vec![],
         invocation_id,
         name: name.into(),
         payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -130,6 +131,7 @@ fn failed_result(
     message: &str,
 ) -> StoredToolResult {
     StoredToolResult {
+        subcalls: vec![],
         invocation_id,
         name: name.into(),
         payload: ResultPayload::Failed(ToolError {

@@ -41,7 +41,7 @@ pub(crate) use tools::NoTools;
 pub use tools::ToolExecutor;
 pub(crate) use tools::default_tool_executor;
 #[cfg(any(test, feature = "test-utils"))]
-pub use tools::{ToolSpec, TurnTools};
+pub use tools::{Subcalls, ToolSpec, TurnTools};
 #[cfg(test)]
 pub(crate) use types::TurnEvent;
 #[cfg(any(test, feature = "test-utils"))]
