@@ -531,6 +531,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={exec_daemon} --state-root {exec_state_root} --drain-timeout {drain_arg}\n\
 TimeoutStopSec={timeout_stop}\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -1063,6 +1064,7 @@ StartLimitBurst=5
 Type=notify
 ExecStart=\"/opt/my bin/$HOME 100%%p/lattice-daemon\" --state-root \"/var/lib/state dir \\\"quote\\\" 'single' \\\\back\\ttab %%i $$USER\" --drain-timeout 300ms
 TimeoutStopSec=30300ms
+KillMode=mixed
 NotifyAccess=main
 Restart=on-failure
 RestartSec=5
@@ -1105,7 +1107,7 @@ WantedBy=default.target
     }
 
     #[test]
-    fn render_unit_matches_adr_0011_section_3_verbatim() {
+    fn render_unit_with_default_drain_timeout() {
         let unit = render_unit(
             Path::new("/opt/lattice/bin/lattice-daemon"),
             Path::new("/home/alice/.local/state"),
@@ -1121,6 +1123,7 @@ StartLimitBurst=5
 Type=notify
 ExecStart=/opt/lattice/bin/lattice-daemon --state-root /home/alice/.local/state --drain-timeout 60s
 TimeoutStopSec=90s
+KillMode=mixed
 NotifyAccess=main
 Restart=on-failure
 RestartSec=5

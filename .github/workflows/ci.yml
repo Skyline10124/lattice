@@ -46,10 +46,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: |
-            . -> target
-            crates/lattice-act -> target
       - run: cargo xtask docs-check
       - run: cargo fmt --all --check
         if: steps.changes.outputs.code != 'false'
@@ -57,7 +53,9 @@ jobs:
         if: steps.changes.outputs.code != 'false'
       - run: cargo clippy --workspace --all-targets -- -D warnings
         if: steps.changes.outputs.code != 'false'
-      - run: cargo clippy --manifest-path crates/lattice-act/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path crates/lattice-act/Cargo.toml --target-dir target --all-targets -- -D warnings
+        if: steps.changes.outputs.code != 'false'
+      - run: cargo build --manifest-path crates/lattice-act/Cargo.toml --bin lattice-act --target-dir target
         if: steps.changes.outputs.code != 'false'
       - run: cargo build -p lattice-cli -p lattice-daemon --bins
         if: steps.changes.outputs.code != 'false'
@@ -70,7 +68,7 @@ jobs:
           LATTICE_BIN: ${{ github.workspace }}/target/debug/lattice
           LATTICE_DAEMON_BIN: ${{ github.workspace }}/target/debug/lattice-daemon
           LATTICE_HARNESS_FAILURE_DIR: ${{ github.workspace }}/target/harness-failures
-      - run: cargo test --manifest-path crates/lattice-act/Cargo.toml
+      - run: cargo test --manifest-path crates/lattice-act/Cargo.toml --target-dir target
         if: steps.changes.outputs.code != 'false'
       # 第二轮：先检查测试专用 feature 的编译与 clippy，再用带测试 feature 的产物覆盖
       # target/debug/lattice-daemon（前端沿用第一轮的 target/debug/lattice），运行假执行器单元测试、假工具场景与崩溃屏障。

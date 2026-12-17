@@ -8,10 +8,11 @@
 //!   1. 已跟踪工作树干净检查（已跟踪文件有改动时明确拒绝）
 //!   2. 能力探测（核验固定的 rustc 版本，另记录仅供参考的主机信息）
 //!   3. `cargo build --locked --release -p lattice-cli -p lattice-daemon --bins`
-//!   4. 双产物身份（`lattice` 与 `lattice-daemon` 各自的名称、路径、sha256 与大小）
-//!   5. `cargo xtask harness-boundary`（依赖与架构边界检查）
-//!   6. 以 release 双产物（`LATTICE_BIN` 与 `LATTICE_DAEMON_BIN`）运行 Direct-Local harness 场景
-//!   7. 离线正确性测试组（带零通过保护，空跑不算通过）
+//!   4. 在独立工作区构建锁定依赖的 release 版 `lattice-act`，与前后台共用 target 目录
+//!   5. 产物身份（`lattice`、`lattice-daemon` 与 `lattice-act` 各自的名称、路径、sha256 与大小）
+//!   6. `cargo xtask harness-boundary`（依赖与架构边界检查）
+//!   7. 以 release 产物运行默认 harness 场景
+//!   8. 离线正确性测试组（带零通过保护，空跑不算通过）
 //!
 //! 跳过不等于通过：每个计划步骤先以 `blocked` 写入记录，只有实际运行后才会覆盖；
 //! 全部必需步骤为 `passed` 时结论才是 `pass`（见 [`verdict`]）。
@@ -145,6 +146,7 @@ struct Ctx {
     root: PathBuf,
     lattice_bin: PathBuf,
     lattice_daemon_bin: PathBuf,
+    lattice_act_bin: PathBuf,
     harness_failures: PathBuf,
 }
 
@@ -175,6 +177,7 @@ pub fn run(args: RolloutArgs) -> anyhow::Result<()> {
         root: root.clone(),
         lattice_bin: target_dir.join("release/lattice"),
         lattice_daemon_bin: target_dir.join("release/lattice-daemon"),
+        lattice_act_bin: target_dir.join("release/lattice-act"),
         harness_failures,
     };
 
@@ -188,7 +191,7 @@ pub fn run(args: RolloutArgs) -> anyhow::Result<()> {
     let latest = rollout_dir.join(format!("{channel}-latest.json"));
     let record_paths = vec![primary.clone(), latest.clone()];
 
-    let mut plan = build_plan(&ctx);
+    let mut plan = build_plan(&ctx, &target_dir);
 
     // 先取提交 SHA，再判断工作树是否干净，被拒绝的记录也能标明来源。
     let commit_sha = match git_output(&root, &["rev-parse", "HEAD"]) {
@@ -304,7 +307,7 @@ fn execute(planned: &mut Planned, ctx: &Ctx, record: &mut RolloutRecord) -> Resu
     }
 }
 
-fn build_plan(ctx: &Ctx) -> Vec<Planned> {
+fn build_plan(ctx: &Ctx, target_dir: &Path) -> Vec<Planned> {
     let mut build = Command::new("cargo");
     build.current_dir(&ctx.root).args([
         "build",
@@ -316,6 +319,21 @@ fn build_plan(ctx: &Ctx) -> Vec<Planned> {
         "lattice-daemon",
         "--bins",
     ]);
+
+    let mut build_act = Command::new("cargo");
+    build_act
+        .current_dir(&ctx.root)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--manifest-path",
+            "crates/lattice-act/Cargo.toml",
+            "--bin",
+            "lattice-act",
+            "--target-dir",
+        ])
+        .arg(target_dir);
 
     let mut harness_boundary = Command::new("cargo");
     harness_boundary
@@ -358,11 +376,17 @@ fn build_plan(ctx: &Ctx) -> Vec<Planned> {
             action: Action::Cmd(build, BUILD_TIMEOUT),
         },
         Planned {
+            id: "build_act_release_locked",
+            display: display_command(&build_act),
+            action: Action::Cmd(build_act, BUILD_TIMEOUT),
+        },
+        Planned {
             id: "artifact_identity",
             display: format!(
-                "<内部：sha256 {} {}>",
+                "<内部：sha256 {} {} {}>",
                 ctx.lattice_bin.display(),
-                ctx.lattice_daemon_bin.display()
+                ctx.lattice_daemon_bin.display(),
+                ctx.lattice_act_bin.display()
             ),
             action: Action::ArtifactIdentity,
         },
@@ -523,14 +547,11 @@ fn collect_probes() -> Vec<CapabilityProbe> {
 }
 
 fn collect_artifacts(ctx: &Ctx) -> Result<Vec<ArtifactIdentity>, String> {
-    let mut out = Vec::with_capacity(2);
-    for (name, path) in [
-        ("lattice", &ctx.lattice_bin),
-        ("lattice-daemon", &ctx.lattice_daemon_bin),
-    ] {
-        out.push(hash_artifact(name, path)?);
-    }
-    Ok(out)
+    Ok(vec![
+        hash_artifact("lattice", &ctx.lattice_bin)?,
+        hash_artifact("lattice-daemon", &ctx.lattice_daemon_bin)?,
+        hash_artifact("lattice-act", &ctx.lattice_act_bin)?,
+    ])
 }
 
 fn hash_artifact(name: &str, path: &Path) -> Result<ArtifactIdentity, String> {
@@ -781,13 +802,15 @@ mod tests {
     #[test]
     fn build_plan_runs_production_release_steps_without_test_features() {
         let temp = tempfile::tempdir().expect("创建临时目录");
+        let target_dir = temp.path().join("custom-target");
         let ctx = Ctx {
             root: temp.path().to_path_buf(),
-            lattice_bin: temp.path().join("target/release/lattice"),
-            lattice_daemon_bin: temp.path().join("target/release/lattice-daemon"),
+            lattice_bin: target_dir.join("release/lattice"),
+            lattice_daemon_bin: target_dir.join("release/lattice-daemon"),
+            lattice_act_bin: target_dir.join("release/lattice-act"),
             harness_failures: temp.path().join("harness-failures"),
         };
-        let plan = build_plan(&ctx);
+        let plan = build_plan(&ctx, &target_dir);
         let ids: Vec<&str> = plan.iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
@@ -795,6 +818,7 @@ mod tests {
                 "clean_worktree",
                 "capability_probes",
                 "build_release_locked",
+                "build_act_release_locked",
                 "artifact_identity",
                 "harness_boundary",
                 "direct_local",
@@ -802,15 +826,11 @@ mod tests {
             ],
             "rollout 步骤顺序应只包含现行生产发布验证步骤"
         );
-        for id in [
-            "build_release_locked",
-            "direct_local",
-            "offline_correctness",
-        ] {
+        for id in ["direct_local", "offline_correctness"] {
             let step = plan.iter().find(|s| s.id == id).expect("计划步骤存在");
             assert!(
                 !step.display.contains("--features"),
-                "release 产物及其验证步骤不应启用测试 feature ({id}): {}",
+                "验证步骤 {id} 不应启用测试 feature：{}",
                 step.display
             );
         }
@@ -819,28 +839,37 @@ mod tests {
             .iter()
             .find(|s| s.id == "build_release_locked")
             .expect("构建步骤存在");
-        for token in ["-p lattice-cli", "-p lattice-daemon", "--bins"] {
-            assert!(
-                build_step.display.contains(token),
-                "build_release_locked 应同时构建两个产物（缺少 `{token}`）：{}",
-                build_step.display
-            );
-        }
+        assert_eq!(
+            build_step.display,
+            "cargo build --locked --release -p lattice-cli -p lattice-daemon --bins"
+        );
+        let act_step = plan
+            .iter()
+            .find(|s| s.id == "build_act_release_locked")
+            .expect("独立构建步骤存在");
+        assert_eq!(
+            act_step.display,
+            format!(
+                "cargo build --locked --release --manifest-path crates/lattice-act/Cargo.toml --bin lattice-act --target-dir {}",
+                target_dir.display()
+            )
+        );
 
         let identity_step = plan
             .iter()
             .find(|s| s.id == "artifact_identity")
             .expect("产物身份步骤存在");
-        assert!(
-            identity_step
-                .display
-                .contains(&ctx.lattice_bin.display().to_string())
-                && identity_step
-                    .display
-                    .contains(&ctx.lattice_daemon_bin.display().to_string()),
-            "artifact_identity 显示文本应覆盖两个 release 产物：{}",
-            identity_step.display
-        );
+        for path in [
+            &ctx.lattice_bin,
+            &ctx.lattice_daemon_bin,
+            &ctx.lattice_act_bin,
+        ] {
+            assert!(
+                identity_step.display.contains(&path.display().to_string()),
+                "artifact_identity 显示文本缺少 {}",
+                path.display()
+            );
+        }
 
         let direct_step = plan
             .iter()
@@ -868,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_artifacts_requires_both_lattice_and_lattice_daemon() {
+    fn collect_artifacts_requires_all_release_binaries() {
         let temp = tempfile::tempdir().expect("创建临时目录");
         let release_dir = temp.path().join("target/release");
         fs::create_dir_all(&release_dir).unwrap();
@@ -876,39 +905,33 @@ mod tests {
             root: temp.path().to_path_buf(),
             lattice_bin: release_dir.join("lattice"),
             lattice_daemon_bin: release_dir.join("lattice-daemon"),
+            lattice_act_bin: release_dir.join("lattice-act"),
             harness_failures: temp.path().join("harness-failures"),
         };
 
-        assert!(
-            collect_artifacts(&ctx).is_err(),
-            "两个产物均缺失时 artifact_identity 应失败"
-        );
+        let binaries = [
+            ("lattice", b"cli-binary".as_slice()),
+            ("lattice-daemon", b"daemon-binary"),
+            ("lattice-act", b"act-binary"),
+        ];
+        for (name, bytes) in binaries {
+            fs::write(release_dir.join(name), bytes).unwrap();
+        }
 
-        fs::write(&ctx.lattice_bin, b"cli-binary").unwrap();
-        let missing_daemon = collect_artifacts(&ctx).expect_err("缺失 lattice-daemon 时应失败");
-        assert!(
-            missing_daemon.contains("lattice-daemon"),
-            "错误应指明缺失的 lattice-daemon：{missing_daemon}"
-        );
+        let artifacts = collect_artifacts(&ctx).expect("产物齐全时应成功散列");
+        assert_eq!(artifacts.len(), binaries.len());
+        for (artifact, (name, bytes)) in artifacts.iter().zip(binaries) {
+            assert_eq!(artifact.name, name);
+            assert_eq!(artifact.size_bytes, bytes.len() as u64);
+            assert_eq!(artifact.sha256.len(), 64);
 
-        fs::write(&ctx.lattice_daemon_bin, b"daemon-binary").unwrap();
-        let artifacts = collect_artifacts(&ctx).expect("双产物均存在时应成功散列");
-        assert_eq!(artifacts.len(), 2);
-        assert_eq!(artifacts[0].name, "lattice");
-        assert_eq!(artifacts[0].size_bytes, b"cli-binary".len() as u64);
-        assert_eq!(artifacts[0].sha256.len(), 64);
-        assert_eq!(artifacts[1].name, "lattice-daemon");
-        assert_eq!(artifacts[1].size_bytes, b"daemon-binary".len() as u64);
-        assert_eq!(artifacts[1].sha256.len(), 64);
+            let path = release_dir.join(name);
+            fs::remove_file(&path).unwrap();
+            let error = collect_artifacts(&ctx).expect_err("缺失产物时应失败");
+            assert!(error.contains(name), "错误应指明缺失的 {name}：{error}");
+            fs::write(path, bytes).unwrap();
+        }
         assert_ne!(artifacts[0].sha256, artifacts[1].sha256);
-
-        // 只存在 `lattice-daemon`、缺失 `lattice` 时同样失败。
-        fs::remove_file(&ctx.lattice_bin).unwrap();
-        let missing_cli = collect_artifacts(&ctx).expect_err("缺失 lattice 时应失败");
-        assert!(
-            missing_cli.contains("lattice"),
-            "错误应指明缺失的 lattice：{missing_cli}"
-        );
     }
 
     fn sample_record() -> RolloutRecord {
@@ -930,6 +953,12 @@ mod tests {
                     path: "/repo/target/release/lattice-daemon".to_owned(),
                     sha256: "c".repeat(64),
                     size_bytes: 41_102_336,
+                },
+                ArtifactIdentity {
+                    name: "lattice-act".to_owned(),
+                    path: "/repo/target/release/lattice-act".to_owned(),
+                    sha256: "d".repeat(64),
+                    size_bytes: 19_303_424,
                 },
             ],
             probes: vec![CapabilityProbe {
@@ -979,13 +1008,7 @@ mod tests {
         assert!(back.started_utc.ends_with('Z'));
         assert_eq!(back.steps.len(), 2);
         assert_eq!(back.verdict, Verdict::Pass);
-        assert_eq!(back.artifacts.len(), 2);
-        assert_eq!(back.artifacts[0].name, "lattice");
-        assert_eq!(back.artifacts[0].sha256.len(), 64);
-        assert!(back.artifacts[0].size_bytes > 0);
-        assert_eq!(back.artifacts[1].name, "lattice-daemon");
-        assert_eq!(back.artifacts[1].sha256.len(), 64);
-        assert!(back.artifacts[1].size_bytes > 0);
+        assert_eq!(back.artifacts, record.artifacts);
     }
 
     #[test]

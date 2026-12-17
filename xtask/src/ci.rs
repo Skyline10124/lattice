@@ -14,7 +14,7 @@
 //! 预算并快速失败，整个门禁随之结束。原始记录见
 //! `git show ead22771^:docs/archive/records/FIX.md` 中的 L-26-01。
 //!
-//! 门禁按两轮验证被测二进制：第一轮构建无测试 feature 的生产前端 `lattice` 与后台 `lattice-daemon`
+//! 门禁按两轮验证被测二进制：第一轮构建无测试 feature 的 `lattice`、`lattice-daemon` 与 `lattice-act`
 //! 并跑全部默认测试；第二轮先检查测试 feature 下的 clippy，再用
 //! `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers`
 //! 重新构建并覆盖同一个 `target/debug/lattice-daemon`（`LATTICE_DAEMON_BIN` 路径不变，前端沿用第一轮产物），
@@ -28,10 +28,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cargo_metadata::{Metadata, MetadataCommand, PackageId};
+use cargo_metadata::{Metadata, PackageId};
 use clap::Args;
 
-use crate::{crate_boundary, docs_check, harness_boundary, repo_root};
+use crate::{crate_boundary, docs_check, harness_boundary, repo_root, workspace_metadata};
 
 #[derive(Args, Debug)]
 pub struct CiArgs {}
@@ -44,26 +44,8 @@ const DEFAULT_TEST_TIMEOUT_SECS: u64 = 300;
 
 const ACT_MANIFEST: &str = "crates/lattice-act/Cargo.toml";
 
-fn resolve_target_dir(root: &Path) -> std::path::PathBuf {
-    match env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => {
-            let path = std::path::PathBuf::from(dir);
-            if path.is_absolute() {
-                path
-            } else {
-                root.join(path)
-            }
-        }
-        None => root.join("target"),
-    }
-}
-
 pub fn run(_args: CiArgs) -> anyhow::Result<()> {
     let root = repo_root::repo_root()?;
-    let target_dir = resolve_target_dir(&root);
-    let lattice_bin = target_dir.join("debug/lattice");
-    let lattice_daemon_bin = target_dir.join("debug/lattice-daemon");
-    let harness_failures = target_dir.join("harness-failures");
     let build_jobs = env::var("CARGO_BUILD_JOBS").unwrap_or_else(|_| DEFAULT_BUILD_JOBS.to_owned());
 
     step("工具链预检", check_toolchain)?;
@@ -97,6 +79,13 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
         )
     })?;
 
+    let metadata = workspace_metadata::load_full(&root)?;
+    let target_dir = metadata.target_directory.as_std_path();
+    let lattice_bin = target_dir.join("debug/lattice");
+    let lattice_daemon_bin = target_dir.join("debug/lattice-daemon");
+    let harness_failures = target_dir.join("harness-failures");
+    let act_target = metadata.target_directory.as_str();
+
     step("lattice-act clippy 检查", || {
         run_cargo(
             &root,
@@ -104,10 +93,28 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
                 "clippy",
                 "--manifest-path",
                 ACT_MANIFEST,
+                "--target-dir",
+                act_target,
                 "--all-targets",
                 "--",
                 "-D",
                 "warnings",
+            ],
+            &build_jobs,
+        )
+    })?;
+
+    step("构建 lattice-act（debug）", || {
+        run_cargo(
+            &root,
+            &[
+                "build",
+                "--manifest-path",
+                ACT_MANIFEST,
+                "--bin",
+                "lattice-act",
+                "--target-dir",
+                act_target,
             ],
             &build_jobs,
         )
@@ -134,7 +141,7 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
 
     step("测试", || {
         run_tests(
-            &root,
+            &metadata,
             &lattice_bin,
             &lattice_daemon_bin,
             &harness_failures,
@@ -145,7 +152,7 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
     step("测试 lattice-act", || {
         run_cargo_test(
             &root,
-            &["--manifest-path", ACT_MANIFEST],
+            &["--manifest-path", ACT_MANIFEST, "--target-dir", act_target],
             &build_jobs,
             &lattice_bin,
             &lattice_daemon_bin,
@@ -279,17 +286,13 @@ fn test_timeout_secs() -> u64 {
 }
 
 fn run_tests(
-    root: &Path,
+    metadata: &Metadata,
     lattice_bin: &Path,
     lattice_daemon_bin: &Path,
     harness_failures: &Path,
     build_jobs: &str,
 ) -> anyhow::Result<()> {
-    let metadata = MetadataCommand::new()
-        .current_dir(root)
-        .exec()
-        .map_err(|e| anyhow::anyhow!("无法读取 workspace 元数据：{e}"))?;
-    let crates = ordered_test_crates(&metadata)?;
+    let crates = ordered_test_crates(metadata)?;
     let timeout_secs = test_timeout_secs();
 
     println!();
@@ -301,7 +304,7 @@ fn run_tests(
     let mut failures: Vec<String> = Vec::new();
     for name in &crates {
         match run_cargo_test(
-            root,
+            metadata.workspace_root.as_std_path(),
             &["-p", name],
             build_jobs,
             lattice_bin,

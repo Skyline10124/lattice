@@ -39,7 +39,7 @@
 | 改动 | 运行 |
 | --- | --- |
 | 修改 `src/` 通用驱动或解析器 | `cargo test -p lattice-system-harness --lib` 与 `cargo xtask harness-boundary` |
-| 修改 `fast_*` 场景 | 先构建 `lattice` 与 `lattice-daemon`，再运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_<场景>` |
+| 修改 `fast_*` 场景 | 按[构建被测产物](../../docs/development/testing.md#构建被测产物)准备二进制，再运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_<场景>` |
 | 修改 `direct_*` 场景 | 先构建无测试 feature 的 `lattice` 与 `lattice-daemon`，再运行 `cargo test -p lattice-system-harness --test direct_<场景>` |
 | 修改工具循环场景或 `tui_mock` 工具分支 | 先构建 `lattice` 与带 `--features lattice-server/test-fake-tools` 的 `lattice-daemon`，再运行 `cargo test -p lattice-system-harness --features fake-tools --test <场景>` |
 | 修改 TUI 冒烟驱动或 `pty_tui_smoke` | `cargo test -p lattice-system-harness --test pty_tui_smoke`；含假工具的全集改用带 `lattice-server/test-fake-tools` 的 `lattice-daemon` 并加 `--features fake-tools` |

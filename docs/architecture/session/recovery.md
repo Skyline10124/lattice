@@ -155,7 +155,9 @@ Backend 以实际接管的操作确定取消资格。新建提交的 Owner 时�
 | 6. 撤下 socket 与关闭 runtime | 释放最后的后台资源（排空完成时会话库随之关闭），删除 `api.sock`，关闭 runtime | `api.sock` 未能删除记为运行错误；未完成的后台任务随 runtime 丢弃，不取消在途 Turn，也不伪造持久结局；没关完的会话库下次按 redb 的崩溃恢复打开 |
 | 7. 进程退出与锁释放 | 实例锁持有到进程退出，由内核释放 `owner.lock` | `api.sock` 先于锁撤下；锁可取得时旧后台的用户态线程均已结束，见[本地后台与访问边界](../storage.md#本地后台与访问边界) |
 
-第 3 到 6 阶段各有上限，合计 25 秒；`lattice daemon install` 写入的 `TimeoutStopSec = drain_timeout + 30s` 在此之上留 5 秒裕量。
+`lattice daemon install` 写入的 `lattice.service` 设 `KillMode=mixed`。停机时，systemd 只向后台主进程发 `SIGTERM`。后台退出后，systemd 以 `SIGKILL` 回收 cgroup 中残留的进程。
+
+第 3 到 6 阶段各有上限，合计 25 秒。`TimeoutStopSec = drain_timeout + 30s` 在此之上留 5 秒裕量。
 
 - **后台参数。** `lattice-daemon` 要求 `--state-root <绝对路径>`，不回退到环境变量；可选 `--drain-timeout <时长>`（非负整数加 `ms`、`s` 或 `m`，省略单位按秒，默认 `60s`）。参数缺失或无效时退出 `2`。
 - **排空超时。** 每个尚未收尾的操作计入一次 `unconfirmed_operations`（一轮草稿清理计为一个操作），随后会话库停写并保持到进程退出：停写只等正在进行的那次提交结束，之后的写入都失败，在途 Turn 停在已写入的进度，见[执行者消失后的 Turn](#执行者消失后的-turn)。`unconfirmed_operations` 统计本进程未确认收尾的操作数，不等于会话库中未关闭 Turn 的数量；连接中断也不能证明后台已停止。

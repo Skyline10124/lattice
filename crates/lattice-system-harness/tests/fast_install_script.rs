@@ -1,7 +1,7 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 安装脚本经真实 tar、SHA-256 与前后台二进制运行；下载和 systemctl 留在隔离夹具内。
+//! 安装脚本经真实 tar、SHA-256 与三个发布二进制运行；下载和 systemctl 留在隔离夹具内。
 
 mod support;
 
@@ -17,6 +17,7 @@ use lattice_system_harness::{
     ScenarioSpec, ScenarioWorld, assert_exit_code, assert_stderr_contains,
 };
 
+const BINARIES: [&str; 3] = ["lattice", "lattice-daemon", "lattice-act"];
 const ARCHIVE: &str = "lattice-nightly-x86_64-unknown-linux-gnu.tar.gz";
 const FAKE_CURL: &str = r#"#!/bin/sh
 set -eu
@@ -97,13 +98,19 @@ impl InstallRig {
         fs::copy(cli.binary_path(), release.join("lattice")).map_err(|e| e.to_string())?;
         fs::copy(daemon.binary_path(), release.join("lattice-daemon"))
             .map_err(|e| e.to_string())?;
+        fs::copy(
+            daemon.binary_path().with_file_name("lattice-act"),
+            release.join("lattice-act"),
+        )
+        .map_err(|e| format!("复制 lattice-act 失败：{e}"))?;
+        // 带调试信息的三个二进制合计数百 MB，夹具用最快的压缩级别，避免打包超出单步时限。
         let mut pack = world.command("/bin/sh");
         pack.current_dir(&release).args([
             "-c",
-            "tar -czf \"$1\" lattice lattice-daemon && sha256sum lattice lattice-daemon \"$1\" > SHA256SUMS",
+            "archive=$1; shift; tar -cf - \"$@\" | gzip -1 > \"$archive\" && sha256sum \"$@\" \"$archive\" > SHA256SUMS",
             "fixture",
             ARCHIVE,
-        ]);
+        ]).args(BINARIES);
         assert_exit_code(&run(pack, world, spec, evidence)?, 0).map_err(|e| e.to_string())?;
 
         executable(&tools.join("curl"), FAKE_CURL);
@@ -161,7 +168,7 @@ impl InstallRig {
 }
 
 #[test]
-fn fast_install_script_installs_and_upgrades_both_binaries() {
+fn fast_install_script_installs_and_upgrades_all_binaries() {
     let spec = ScenarioSpec::fast("install-script-upgrade");
     let world = ScenarioWorld::new(&spec.name).expect("创建场景失败");
     let mut evidence = ScenarioEvidence::new(&world, &spec.name, Vec::<String>::new()).unwrap();
@@ -180,25 +187,20 @@ fn fast_install_script_installs_and_upgrades_both_binaries() {
         {
             return Err("安装成功后应指出 PATH 中仍遮蔽新版本的旧前端".into());
         }
-        let old_inode = fs::metadata(rig.bin.join("lattice-daemon")).unwrap().ino();
+        let old_inodes = BINARIES.map(|name| fs::metadata(rig.bin.join(name)).unwrap().ino());
         assert_exit_code(&rig.install(&world, &spec, &mut evidence)?, 0)
             .map_err(|e| e.to_string())?;
-        if old_inode == fs::metadata(rig.bin.join("lattice-daemon")).unwrap().ino() {
-            return Err("升级必须替换文件，不能截断仍可能运行的二进制".into());
-        }
-        for name in ["lattice", "lattice-daemon"] {
+        for (name, old_inode) in BINARIES.into_iter().zip(old_inodes) {
+            let metadata = fs::metadata(rig.bin.join(name)).unwrap();
+            if old_inode == metadata.ino() {
+                return Err(format!("升级必须替换 {name}，不能截断仍可能运行的二进制"));
+            }
             if fs::read(rig.bin.join(name)).unwrap()
                 != fs::read(world.root().join("release").join(name)).unwrap()
             {
                 return Err(format!("安装的 {name} 与发布产物不同"));
             }
-            if fs::metadata(rig.bin.join(name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777
-                != 0o755
-            {
+            if metadata.permissions().mode() & 0o777 != 0o755 {
                 return Err(format!("{name} 的权限不是 0755"));
             }
         }
@@ -223,7 +225,7 @@ fn fast_install_script_installs_and_upgrades_both_binaries() {
         assert_exit_code(&outcome, 1).map_err(|e| e.to_string())?;
         assert_stderr_contains(&outcome, "daemon-reload").map_err(|e| e.to_string())?;
         if String::from_utf8_lossy(&outcome.stdout).contains("安装完成")
-            || !custom.join("lattice").is_file()
+            || BINARIES.iter().any(|name| !custom.join(name).is_file())
         {
             return Err("服务失败应保留已安装二进制，并以失败报告结果".into());
         }
@@ -244,7 +246,7 @@ fn fast_install_script_rejects_failed_downloads_without_replacing_installation()
     let result = (|| -> Result<(), String> {
         let rig = InstallRig::new(&world, &spec, &mut evidence)?;
         fs::create_dir_all(&rig.bin).unwrap();
-        for name in ["lattice", "lattice-daemon"] {
+        for name in BINARIES {
             fs::write(rig.bin.join(name), format!("原有 {name}")).unwrap();
         }
         for (mode, message) in [("failed", "下载"), ("corrupt", "校验"), ("missing", "校验")]
@@ -253,7 +255,7 @@ fn fast_install_script_rejects_failed_downloads_without_replacing_installation()
             let outcome = rig.install(&world, &spec, &mut evidence)?;
             assert_exit_code(&outcome, 1).map_err(|e| e.to_string())?;
             assert_stderr_contains(&outcome, message).map_err(|e| e.to_string())?;
-            for name in ["lattice", "lattice-daemon"] {
+            for name in BINARIES {
                 if fs::read_to_string(rig.bin.join(name)).unwrap() != format!("原有 {name}") {
                     return Err(format!("{mode} 失败后改写了 {name}"));
                 }
@@ -293,14 +295,14 @@ fn fast_install_script_rejects_failed_downloads_without_replacing_installation()
 }
 
 #[test]
-fn fast_install_script_restores_both_binaries_if_replacement_is_interrupted() {
+fn fast_install_script_restores_all_binaries_if_replacement_is_interrupted() {
     let spec = ScenarioSpec::fast("install-script-restore");
     let world = ScenarioWorld::new(&spec.name).expect("创建场景失败");
     let mut evidence = ScenarioEvidence::new(&world, &spec.name, Vec::<String>::new()).unwrap();
     let result = (|| -> Result<(), String> {
         let rig = InstallRig::new(&world, &spec, &mut evidence)?;
         fs::create_dir_all(&rig.bin).unwrap();
-        for name in ["lattice", "lattice-daemon"] {
+        for name in BINARIES {
             fs::write(rig.bin.join(name), format!("原有 {name}")).unwrap();
         }
         executable(
@@ -312,7 +314,7 @@ case "$3" in
         if [ "$REPLACE_MODE" = signal ]; then
             kill -TERM "$PPID"
         fi
-        printf '模拟第二次替换失败\n' >&2
+        printf '模拟最后一次替换失败\n' >&2
         exit 1 ;;
 esac
 exec /usr/bin/mv "$@"
@@ -322,7 +324,7 @@ exec /usr/bin/mv "$@"
             world.set_env("REPLACE_MODE", mode);
             let outcome = rig.install(&world, &spec, &mut evidence)?;
             assert_exit_code(&outcome, expected_exit).map_err(|e| e.to_string())?;
-            for name in ["lattice", "lattice-daemon"] {
+            for name in BINARIES {
                 if fs::read_to_string(rig.bin.join(name)).unwrap() != format!("原有 {name}") {
                     return Err(format!("{mode} 后未恢复原有 {name}"));
                 }
@@ -337,13 +339,13 @@ exec /usr/bin/mv "$@"
 set -eu
 /usr/bin/install "$@"
 for destination do :; done
-printf '#!/bin/sh\nexit 127\n' > "$destination/lattice-daemon"
+printf '#!/bin/sh\nexit 127\n' > "$destination/lattice-act"
 "#,
         );
         let outcome = rig.install(&world, &spec, &mut evidence)?;
         assert_exit_code(&outcome, 1).map_err(|e| e.to_string())?;
         assert_stderr_contains(&outcome, "无法运行").map_err(|e| e.to_string())?;
-        for name in ["lattice", "lattice-daemon"] {
+        for name in BINARIES {
             if fs::read_to_string(rig.bin.join(name)).unwrap() != format!("原有 {name}") {
                 return Err(format!("运行预检失败后改写了 {name}"));
             }
