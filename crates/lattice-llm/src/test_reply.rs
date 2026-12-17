@@ -141,6 +141,7 @@ pub(crate) fn bind_replay_step(
                 let value = serde_json::json!({"ok": true});
                 let bytes = canonical_json(&value);
                 results.push(StoredToolResult {
+                    subcalls: vec![],
                     invocation_id,
                     name,
                     payload: ResultPayload::Succeeded(SuccessContent::Json {

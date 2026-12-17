@@ -108,6 +108,7 @@ fn bound_call(
 fn json_result(invocation: InvocationId, name: &str, value: Value) -> StoredToolResult {
     let bytes = canonical_json(&value);
     StoredToolResult {
+        subcalls: vec![],
         invocation_id: invocation,
         name: name.to_owned(),
         payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -922,6 +923,15 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
     );
 
     // Step 3 测试 OmitInvocation（成对删除）与 ReplaceToolResult（canonical_json + digest），并随清除 provider_origin 一并剥离无来源 Reasoning
+    use lattice_conversation::{SubcallDispatch, SubcallEffects, SubcallOutcome, SubcallStage};
+    let mut record =
+        SubcallDispatch::new("dev".into(), "fs".into(), "list".into(), &json!({})).into_record(0);
+    record.stage = SubcallStage::Settled {
+        outcome: SubcallOutcome::Succeeded {
+            content_bytes: Some(90_000),
+        },
+        effects: SubcallEffects::Unavailable,
+    };
     let tool_step = step_with_parts(
         Some(sample_origin()),
         vec![
@@ -945,6 +955,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
         vec![
             json_result(inv(INV_1), "read_file", json!("big")),
             StoredToolResult {
+                subcalls: vec![record.clone()],
                 invocation_id: inv(INV_2),
                 name: "list_dir".to_owned(),
                 payload: ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
@@ -1057,6 +1068,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
                 })],
             ),
             results: vec![StoredToolResult {
+                subcalls: vec![record],
                 invocation_id: inv(INV_2),
                 name: "list_dir".to_owned(),
                 payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1089,7 +1101,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
                 text_bytes: 0,
                 reasoning_bytes: 0,
                 tool_call_count: 1,
-                tool_result_bytes: expected_canonical.len(),
+                tool_result_bytes: r#"{"content":"精简列表","effects":[{"call":"dev.fs.list","effects":[],"incomplete":"unavailable"}]}"#.len(),
             },
         ],
         "未编辑 Step 1 保留 reasoning_bytes，经局部编辑的 Step 3 同步剥离无来源 Reasoning 后 reasoning_bytes 必须为 0"
@@ -1243,6 +1255,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
         ],
         vec![
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_failed,
                 name: "read_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -1251,27 +1264,32 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
                 }),
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_not_exec,
                 name: "t_ne".to_owned(),
                 payload: ResultPayload::NotExecuted,
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_no_result,
                 name: "t_nr".to_owned(),
                 payload: ResultPayload::Indeterminate(IndeterminateCause::NoResult),
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_cancelled,
                 name: "t_ca".to_owned(),
                 payload: ResultPayload::Cancelled,
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_reported,
                 name: "t_rp".to_owned(),
                 payload: ResultPayload::Indeterminate(IndeterminateCause::Reported),
             },
             json_result(inv_succeeded, "t_ok", json!("ok")),
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_deadline,
                 name: "t_dl".into(),
                 payload: ResultPayload::Deadline,
@@ -1427,6 +1445,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     assert_eq!(
         step_after_1.results[0],
         StoredToolResult {
+            subcalls: vec![],
             invocation_id: inv_failed,
             name: "read_file".to_owned(),
             payload: ResultPayload::Failed(ToolError {
@@ -1553,6 +1572,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
         vec![
             json_result(inv(INV_1), "read_file", json!("超长文件内容")),
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv(INV_2),
                 name: "write_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -1596,6 +1616,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
             assistant: gemini_step.assistant.clone(),
             results: vec![
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_1),
                     name: "read_file".to_owned(),
                     payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1605,6 +1626,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
                     }),
                 },
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_2),
                     name: "write_file".to_owned(),
                     payload: ResultPayload::Failed(ToolError {
@@ -1698,6 +1720,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
             ),
             results: vec![
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_1),
                     name: "read_file".to_owned(),
                     payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1707,6 +1730,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
                     }),
                 },
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_2),
                     name: "write_file".to_owned(),
                     payload: ResultPayload::Failed(ToolError {
@@ -1776,6 +1800,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
                 })],
             ),
             results: vec![StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv(INV_2),
                 name: "write_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -2099,6 +2124,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     let res_json = json_result(inv_json, "t1", json!({"k": "v"}));
     let digest_large = [0x0f; 32];
     let res_large = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_large,
         name: "t2".to_owned(),
         payload: ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
@@ -2107,6 +2133,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
         }),
     };
     let res_failed_cjk = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_failed_cjk,
         name: "t3".to_owned(),
         payload: ResultPayload::Failed(ToolError {
@@ -2115,6 +2142,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
         }),
     };
     let res_failed_escape = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_failed_escape,
         name: "t6".to_owned(),
         payload: ResultPayload::Failed(ToolError {
@@ -2123,11 +2151,13 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
         }),
     };
     let res_not_exec = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_not_exec,
         name: "t4".to_owned(),
         payload: ResultPayload::NotExecuted,
     };
     let res_indet = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_indet,
         name: "t5".to_owned(),
         payload: ResultPayload::Indeterminate(IndeterminateCause::Reported),
@@ -2199,11 +2229,13 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
             res_not_exec,
             res_indet,
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_cancelled,
                 name: "t7".into(),
                 payload: ResultPayload::Cancelled,
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_deadline,
                 name: "t8".into(),
                 payload: ResultPayload::Deadline,
@@ -2532,6 +2564,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         vec![
             json_result(inv(INV_1), "read_file", json!("原始结果")),
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv(INV_2),
                 name: "write_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -3006,6 +3039,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
 
             if last_not_executed && i == 63 {
                 results.push(StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: invocation,
                     name,
                     payload: ResultPayload::NotExecuted,
@@ -3018,6 +3052,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
                 ));
             } else {
                 results.push(StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: invocation,
                     name,
                     payload: ResultPayload::Failed(ToolError {

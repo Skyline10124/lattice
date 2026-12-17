@@ -221,6 +221,7 @@ fn configure_new(dir: &std::path::Path, sid: SessionId) -> ConfigureRequest {
         agent: Some(AgentName::parse("local-test").unwrap()),
         model: None,
         effort: None,
+        node_names: None,
     }
 }
 fn raw_request(dir: &std::path::Path, sid: SessionId) -> TurnRequest {
@@ -1860,6 +1861,7 @@ async fn existing_orphan_and_root_use_session_settings_without_mutating_old_node
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();
@@ -2339,6 +2341,7 @@ async fn symlinked_workspace_path_is_rejected_without_side_effects() {
                 agent: Some(AgentName::parse("local-test").unwrap()),
                 model: None,
                 effort: None,
+                node_names: None,
             })
             .await,
         "configure(Existing)",

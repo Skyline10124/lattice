@@ -74,8 +74,18 @@ pub(crate) enum Block {
         /// 调用参数的单行 JSON；只有结果、找不到调用时为空。
         arguments: String,
         state: ToolState,
+        subcalls: Vec<Subcall>,
     },
     Status(Status),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Subcall {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+    pub(crate) state: ToolState,
+    pub(crate) changes: Vec<(String, String)>,
+    pub(crate) incomplete: Option<lattice_local::IncompleteReason>,
 }
 
 /// 状态消息只描述自己；是否暂驻 Dock 由 Dock 按等级决定，消息上没有位置字段。
@@ -752,11 +762,16 @@ impl App {
         self.connected = false;
         for block in self.blocks.iter_mut() {
             if let Block::Tool {
-                state: state @ ToolState::Running,
-                ..
+                state, subcalls, ..
             } = block
             {
-                *state = ToolState::Unknown;
+                for state in
+                    std::iter::once(state).chain(subcalls.iter_mut().map(|call| &mut call.state))
+                {
+                    if matches!(state, ToolState::Running) {
+                        *state = ToolState::Unknown;
+                    }
+                }
             }
         }
         self.push_status(observation_lost_status(cause));
@@ -2117,6 +2132,7 @@ where
                             agent: None,
                             model: request.model,
                             effort: request.effort,
+                            node_names: None,
                         })
                         .await;
                     (request.generation, result)

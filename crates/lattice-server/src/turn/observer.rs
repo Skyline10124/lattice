@@ -159,6 +159,12 @@ impl ObserverSink {
         Self::mark(&mut state, &[node], false);
         self.changed.send_replace(());
     }
+    pub(crate) fn record_subcall(&self, step_node: NodeId) {
+        let mut state = self.state.lock().expect("观察状态锁不应中毒");
+        Self::mark(&mut state, &[step_node], false);
+        self.changed.send_replace(());
+    }
+
     pub(crate) fn path_replacement_pending(&self, cursor: &Mutex<PushState>) -> bool {
         cursor.lock().expect("push state lock").path_replaced
     }
@@ -485,6 +491,7 @@ fn build_head(
         model,
         provider,
         effort: settings.effort,
+        node_names: settings.node_names.clone(),
         settings_version,
         turn_id,
         owner: false,

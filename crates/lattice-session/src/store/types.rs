@@ -142,8 +142,13 @@ impl Node {
                 ..
             } => super::read::input_record(id, *accepted_at, timezone.as_ref(), input),
             Self::ContextOp { op, .. } => PathRecord::Op { id, op },
-            Self::Step { attempts, .. } => {
-                if let Some(content) = self.step_content() {
+            Self::Step {
+                attempts, slots, ..
+            } => {
+                if let Some(mut content) = self.step_content() {
+                    for (result, slot) in content.results.iter_mut().zip(slots) {
+                        result.subcalls.clone_from(&slot.subcalls);
+                    }
                     return Ok(Some(PathRecord::step_or_stopped(
                         id,
                         Some(content),
@@ -442,6 +447,7 @@ pub struct CompleteReply {
 }
 #[derive(Clone)]
 pub struct RegisteredCalls {
+    pub node: NodeId,
     pub key: StepKey,
     pub reply: NativeMessage<BoundToolCall>,
     pub bindings: Vec<InvocationBinding>,

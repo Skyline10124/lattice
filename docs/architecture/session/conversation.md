@@ -29,7 +29,23 @@ Tool 参数整理为规范 JSON 对象并计算摘要。有效调用要求参数
 | Cancelled、Deadline、NotExecuted | 无 |
 | Indeterminate | 原因 `NoResult` 或 `Reported` |
 
-`ReplaceToolResult` 只适用于 Succeeded 和 Failed。
+### 工具结果投影
+
+没有[子调用记录](steps.md#子调用记录)时，工具结果只投影[槽位结局与载荷](steps.md#调用槽位)对应的值 `R`。有记录时投影为 `{"content": R, "effects": E}`，即使 `E` 为空数组也保留这两项。整个结果按规范 JSON 编码，键按字节序排列。`inspect` 的 `tool_result_bytes` 计入完整投影的字节数。
+
+`E` 按序号列出子调用。每项的 `call` 为 `<节点名>.<句柄>.<方法>`，`effects` 列出已知的外部效果。每条效果含 `handle`、`kind` 和 `changes`，每项变更含 `target`、`action` 和 `residue`，不含 `diff`。效果完整且为空的子调用整项省略，包括确定未执行的子调用。
+
+效果不完整时，该项另带 `incomplete`，按表中第一个成立的条件取值。
+
+| 条件 | `incomplete` | 已知外部效果 |
+| --- | --- | --- |
+| 停在 `Dispatched` 或结局为 `Indeterminate` | `indeterminate` | 有完整或截断摘要时列出其中的条目，否则为空 |
+| 摘要截断 | `truncated` | 摘要保留的条目 |
+| 摘要不可取 | `unavailable` | 空列表 |
+
+若 `E` 的紧凑 JSON 超过 64 KiB（65,536 字节），在数组末尾加上 `{"omitted": n}`，保留连同该项在内能放下的最长前缀。`n` 是因大小限制省略的子调用项数。恰好达到上限时完整保留。
+
+`ReplaceToolResult` 只适用于 Succeeded 和 Failed，只替换 `R` 中的载荷。`E` 由原始记录派生，随整次调用被 `OmitInvocation` 移出，或随整步被 `OmitNode`、`ReplaceStep` 移出。外部效果以 `E` 为准。
 
 ### 用户图片与单轮输入规范化
 

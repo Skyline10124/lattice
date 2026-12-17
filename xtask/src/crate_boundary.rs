@@ -1,10 +1,12 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 受控 crate 的内部直接依赖与普通依赖闭包检查。
+//! 工作区隔离、受控 crate 的内部直接依赖与普通依赖闭包检查。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use cargo_metadata::{DependencyKind, Metadata, Package, PackageId};
 
@@ -123,6 +125,8 @@ pub const EXCLUSIVE_CONSUMER_RULES: &[ExclusiveConsumerRule] = &[ExclusiveConsum
     allowed_consumers: &["lattice-daemon"],
 }];
 
+const ACT_PACKAGES: &[&str] = &["starlark", "lattice-act"];
+
 pub const CLOSURE_RULES: &[NormalClosureRule] = &[
     NormalClosureRule {
         package: "lattice-cli",
@@ -157,18 +161,25 @@ pub const CLOSURE_RULES: &[NormalClosureRule] = &[
             "lattice-im",
         ],
     },
+    NormalClosureRule {
+        package: "lattice-daemon",
+        forbidden_packages: ACT_PACKAGES,
+    },
 ];
 
 pub fn run() -> anyhow::Result<()> {
     let root = repo_root::repo_root()?;
-    let metadata = workspace_metadata::load_no_deps(&root)?;
-    let direct_hits = check_metadata_rules(&metadata, RULES)?;
+    let metadata = workspace_metadata::load_full_all_features(&root)?;
+    let isolation_hits = check_main_workspace(&metadata);
+    let mut direct_hits = check_metadata_rules(&metadata, RULES)?;
+    direct_hits.extend(check_act_dependencies(&metadata)?);
     let consumer_hits = check_metadata_exclusive_consumers(&metadata, EXCLUSIVE_CONSUMER_RULES)?;
-    let closure_hits = check_workspace_normal_closure(&root, CLOSURE_RULES)?;
+    let closure_hits = check_metadata_normal_closure(&metadata, CLOSURE_RULES)?;
     boundary_report::run_groups(
         "crate 依赖边界检查通过",
         "crate 依赖边界检查失败",
         &[
+            ("主工作区隔离", isolation_hits),
             ("内部直接依赖", direct_hits),
             ("内部独占消费限制", consumer_hits),
             ("普通依赖闭包", closure_hits),
@@ -194,6 +205,7 @@ pub fn check_workspace_exclusive_consumers(
     check_metadata_exclusive_consumers(&metadata, rules)
 }
 
+#[cfg(test)]
 pub fn check_workspace_normal_closure(
     repo_root: &Path,
     rules: &[NormalClosureRule],
@@ -283,6 +295,55 @@ fn resolve_workspace_dependency<'a>(
     }
 }
 
+fn check_main_workspace(metadata: &Metadata) -> Vec<String> {
+    metadata.packages.iter()
+        .filter(|pkg| ACT_PACKAGES.contains(&pkg.name.as_str()))
+        .map(|pkg| format!(
+            "主工作区的完整解析图中出现禁止的包 '{}'。starlark 为 serde_json 启用 arbitrary_precision，Cargo 特性合并会改变其他 crate 的 JSON 数值解码",
+            pkg.name
+        ))
+        .collect()
+}
+
+fn check_act_dependencies(main: &Metadata) -> anyhow::Result<Vec<String>> {
+    let root = main.workspace_root.join("crates/lattice-act");
+    let metadata = workspace_metadata::load_no_deps(root.as_std_path())?;
+    let act = metadata
+        .root_package()
+        .filter(|pkg| pkg.name == "lattice-act")
+        .ok_or_else(|| anyhow::anyhow!("crates/lattice-act 必须是独立工作区的根包 lattice-act"))?;
+    let members = index_workspace_members(main)?;
+    let mut hits = Vec::new();
+    for dep in &act.dependencies {
+        if dep.name != "lattice-cxp" && members.by_name.contains_key(dep.name.as_str()) {
+            hits.push(format_dependency_hit(
+                &act.name,
+                dependency_section(act, dep)?,
+                dep,
+                &dep.name,
+                "允许的内部依赖：[lattice-cxp]",
+            ));
+        }
+    }
+    Ok(hits)
+}
+
+fn dependency_section(
+    pkg: &Package,
+    dep: &cargo_metadata::Dependency,
+) -> anyhow::Result<&'static str> {
+    match dep.kind {
+        DependencyKind::Normal => Ok("dependencies"),
+        DependencyKind::Build => Ok("build-dependencies"),
+        DependencyKind::Development => Ok("dev-dependencies"),
+        DependencyKind::Unknown => anyhow::bail!(
+            "crate 依赖边界：{}: 无法识别依赖 '{}' 的 kind",
+            pkg.name,
+            dep.name
+        ),
+    }
+}
+
 fn format_dependency_hit(
     checked_pkg_name: &str,
     section: &str,
@@ -328,19 +389,10 @@ pub fn check_metadata_rules(
         })?;
 
         for dep in &checked_pkg.dependencies {
-            let section = match dep.kind {
-                DependencyKind::Development => continue,
-                DependencyKind::Normal => "dependencies",
-                DependencyKind::Build => "build-dependencies",
-                DependencyKind::Unknown => {
-                    anyhow::bail!(
-                        "crate 依赖边界：{}: 无法识别依赖 '{}' 的 kind",
-                        checked_pkg.name,
-                        dep.name
-                    );
-                }
-            };
-
+            if dep.kind == DependencyKind::Development {
+                continue;
+            }
+            let section = dependency_section(checked_pkg, dep)?;
             let Some(workspace_dep_name) =
                 resolve_workspace_dependency(checked_pkg, dep, &members_by_dir)?
             else {
@@ -407,19 +459,7 @@ pub fn check_metadata_exclusive_consumers(
                 continue;
             }
             for dep in &checked_pkg.dependencies {
-                let section = match dep.kind {
-                    DependencyKind::Normal => "dependencies",
-                    DependencyKind::Build => "build-dependencies",
-                    DependencyKind::Development => "dev-dependencies",
-                    DependencyKind::Unknown => {
-                        anyhow::bail!(
-                            "crate 依赖边界：{}: 无法识别依赖 '{}' 的 kind",
-                            checked_pkg.name,
-                            dep.name
-                        );
-                    }
-                };
-
+                let section = dependency_section(checked_pkg, dep)?;
                 let Some(workspace_dep_name) =
                     resolve_workspace_dependency(checked_pkg, dep, &members_by_dir)?
                 else {
@@ -947,7 +987,6 @@ mod tests {
         workspace_packages: &[&str],
         external_packages: &[&str],
         edges: &[(&str, &str, &[Option<&str>])],
-        include_resolve: bool,
     ) -> Metadata {
         let mut packages = Vec::new();
         let mut id_by_name = BTreeMap::new();
@@ -970,7 +1009,7 @@ mod tests {
             packages.push(pkg);
         }
 
-        let resolve = if include_resolve {
+        let resolve = {
             let mut deps_by_from: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
             for &(from, to, kinds) in edges {
                 let to_id = id_by_name
@@ -1001,8 +1040,6 @@ mod tests {
                 })
                 .collect();
             json!({ "nodes": nodes, "root": null })
-        } else {
-            Value::Null
         };
 
         serde_json::from_value(json!({
@@ -1016,6 +1053,17 @@ mod tests {
             "metadata": null
         }))
         .expect("构造测试 Metadata 夹具失败")
+    }
+
+    /// 闭包用例只列额外成员，所有受检根包由规则统一补齐。
+    fn closure_graph(
+        extra_members: &[&str],
+        external_packages: &[&str],
+        edges: &[(&str, &str, &[Option<&str>])],
+    ) -> Metadata {
+        let mut members: Vec<_> = CLOSURE_RULES.iter().map(|rule| rule.package).collect();
+        members.extend_from_slice(extra_members);
+        build_graph_metadata(&members, external_packages, edges)
     }
 
     #[test]
@@ -1225,6 +1273,87 @@ mod tests {
             "允许的内部依赖：[]",
         );
         assert_direct_normal_violation(&ws, "lattice-cxp", "plain-helper");
+    }
+
+    #[test]
+    fn direct_rule_lattice_act_rejects_other_members() {
+        let ws = TestWorkspace::new();
+        let spec = CrateSpec {
+            deps: concat!(
+                "lattice-cxp = { path = \"../lattice-cxp\" }\n",
+                "starlark = \"=0.14.2\"\n",
+                "lattice-store = { path = \"../lattice-store\" }\n",
+            )
+            .into(),
+            dev_deps: "lattice-im = { path = \"../lattice-im\" }\n".into(),
+            build_deps: "helper = { package = \"lattice-local\", version = \"1\" }\n".into(),
+            extra: concat!(
+                "[workspace]\n",
+                "[target.'cfg(windows)'.dependencies]\n",
+                "lattice-session = { path = \"../lattice-session\", optional = true }\n",
+            )
+            .into(),
+            ..Default::default()
+        };
+        write_crate_dir(&ws.ws_root.join("crates/lattice-act"), "lattice-act", &spec);
+        let main = workspace_metadata::load_no_deps(&ws.ws_root).unwrap();
+        let hits = check_act_dependencies(&main).unwrap();
+        assert_eq!(hits.len(), 4, "{hits:?}");
+        for name in [
+            "lattice-store",
+            "lattice-local",
+            "lattice-session",
+            "lattice-im",
+        ] {
+            assert!(
+                hits.iter().any(|hit| hit.contains(name)),
+                "未检出 {name}：{hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_workspace_rejects_act_and_starlark_across_dependency_kinds() {
+        let metadata = build_graph_metadata(
+            &["lattice-cli", "lattice-act"],
+            &["starlark", "serde_json"],
+            &[
+                ("lattice-cli", "lattice-act", &[Some("dev")]),
+                ("lattice-cli", "starlark", &[Some("build")]),
+                ("starlark", "serde_json", &[None]),
+            ],
+        );
+        let hits = check_main_workspace(&metadata);
+        assert_eq!(hits.len(), 2);
+        for name in ["lattice-act", "starlark"] {
+            assert!(
+                hits.iter()
+                    .any(|hit| hit.contains(&format!("'{name}'"))
+                        && hit.contains("arbitrary_precision")),
+                "{hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_closure_rejects_interpreter_and_runtime() {
+        let metadata = closure_graph(
+            &["lattice-server", "lattice-act"],
+            &["starlark"],
+            &[
+                ("lattice-daemon", "lattice-server", &[None]),
+                ("lattice-server", "lattice-act", &[None]),
+                ("lattice-server", "starlark", &[None]),
+            ],
+        );
+        let hits = check_metadata_normal_closure(&metadata, CLOSURE_RULES).unwrap();
+        assert_eq!(
+            hits,
+            [
+                "lattice-daemon: 普通依赖闭包中可达禁止的包 'lattice-act'，路径：lattice-daemon -> lattice-server -> lattice-act",
+                "lattice-daemon: 普通依赖闭包中可达禁止的包 'starlark'，路径：lattice-daemon -> lattice-server -> starlark",
+            ]
+        );
     }
 
     #[test]
@@ -1591,8 +1720,8 @@ mod tests {
 
     #[test]
     fn closure_reports_transitive_path_through_external_intermediate_node() {
-        let metadata = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local", "lattice-llm"],
+        let metadata = closure_graph(
+            &["lattice-llm"],
             &["external-bridge"],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
@@ -1600,7 +1729,6 @@ mod tests {
                 ("lattice-local", "external-bridge", &[None]),
                 ("external-bridge", "lattice-llm", &[None]),
             ],
-            true,
         );
         let hits = check_metadata_normal_closure(&metadata, CLOSURE_RULES).unwrap();
         assert_eq!(
@@ -1630,13 +1758,8 @@ mod tests {
     #[test]
     fn closure_handles_cycles_with_or_without_forbidden_packages() {
         // 环中含禁止包：local -> cycle-a -> lattice-profile -> cycle-a
-        let in_cycle = build_graph_metadata(
-            &[
-                "lattice-cli",
-                "lattice-tui",
-                "lattice-local",
-                "lattice-profile",
-            ],
+        let in_cycle = closure_graph(
+            &["lattice-profile"],
             &["cycle-a"],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
@@ -1645,7 +1768,6 @@ mod tests {
                 ("cycle-a", "lattice-profile", &[None]),
                 ("lattice-profile", "cycle-a", &[None]),
             ],
-            true,
         );
         let hits = check_metadata_normal_closure(&in_cycle, CLOSURE_RULES).unwrap();
         assert!(
@@ -1655,13 +1777,8 @@ mod tests {
         );
 
         // 环后含禁止包：local -> cycle-a -> cycle-b -> cycle-a，且 cycle-b -> tail -> lattice-agent
-        let after_cycle = build_graph_metadata(
-            &[
-                "lattice-cli",
-                "lattice-tui",
-                "lattice-local",
-                "lattice-agent",
-            ],
+        let after_cycle = closure_graph(
+            &["lattice-agent"],
             &["cycle-a", "cycle-b", "tail"],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
@@ -1672,7 +1789,6 @@ mod tests {
                 ("cycle-b", "tail", &[None]),
                 ("tail", "lattice-agent", &[None]),
             ],
-            true,
         );
         let hits = check_metadata_normal_closure(&after_cycle, CLOSURE_RULES).unwrap();
         assert!(
@@ -1683,8 +1799,8 @@ mod tests {
         );
 
         // 无禁止包的环必须正常终止且无命中
-        let clean_cycle = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local"],
+        let clean_cycle = closure_graph(
+            &[],
             &["cycle-a", "cycle-b"],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
@@ -1693,7 +1809,6 @@ mod tests {
                 ("cycle-a", "cycle-b", &[None]),
                 ("cycle-b", "cycle-a", &[None]),
             ],
-            true,
         );
         let hits = check_metadata_normal_closure(&clean_cycle, CLOSURE_RULES).unwrap();
         assert!(hits.is_empty(), "无禁止包的环应干净终止，实际：{hits:?}");
@@ -1702,11 +1817,8 @@ mod tests {
     #[test]
     fn closure_ignores_dev_and_build_only_edges_and_follows_mixed_normal_dev_edges() {
         // 只含 dev 或只含 build 的边不进入普通依赖闭包；`lattice-session` 与 `redb` 允许出现在普通依赖闭包中。
-        let clean = build_graph_metadata(
+        let clean = closure_graph(
             &[
-                "lattice-cli",
-                "lattice-tui",
-                "lattice-local",
                 "lattice-ipc",
                 "lattice-session",
                 "lattice-server",
@@ -1723,7 +1835,6 @@ mod tests {
                 ("lattice-local", "lattice-server", &[Some("dev")]),
                 ("lattice-ipc", "lattice-llm", &[Some("build")]),
             ],
-            true,
         );
         let hits = check_metadata_normal_closure(&clean, CLOSURE_RULES).unwrap();
         assert!(
@@ -1732,20 +1843,14 @@ mod tests {
         );
 
         // 同时含 normal 与 dev 的边进入普通依赖闭包。
-        let mixed = build_graph_metadata(
-            &[
-                "lattice-cli",
-                "lattice-tui",
-                "lattice-local",
-                "lattice-server",
-            ],
+        let mixed = closure_graph(
+            &["lattice-server"],
             &[],
             &[
                 ("lattice-cli", "lattice-tui", &[None]),
                 ("lattice-tui", "lattice-local", &[None]),
                 ("lattice-local", "lattice-server", &[Some("dev"), None]),
             ],
-            true,
         );
         let hits = check_metadata_normal_closure(&mixed, CLOSURE_RULES).unwrap();
         assert_eq!(
@@ -1762,33 +1867,29 @@ mod tests {
 
     #[test]
     fn closure_errors_on_missing_resolve_missing_package_or_dangling_node() {
-        let missing_resolve = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local"],
-            &[],
-            &[("lattice-tui", "lattice-local", &[None])],
-            false,
-        );
+        let mut missing_resolve = closure_graph(&[], &[], &[]);
+        missing_resolve.resolve = None;
         let err = check_metadata_normal_closure(&missing_resolve, CLOSURE_RULES).unwrap_err();
         assert!(
             err.to_string().contains("缺少依赖解析图"),
             "报错应指出缺少 resolve：{err}"
         );
 
-        let missing_pkg = build_graph_metadata(&["lattice-cli", "lattice-tui"], &[], &[], true);
+        let missing_pkg =
+            build_graph_metadata(&["lattice-daemon", "lattice-cli", "lattice-tui"], &[], &[]);
         let err = check_metadata_normal_closure(&missing_pkg, CLOSURE_RULES).unwrap_err();
         assert!(
             err.to_string().contains("受检包 'lattice-local'"),
             "报错应指出缺失的受检包：{err}"
         );
 
-        let dangling = build_graph_metadata(
-            &["lattice-cli", "lattice-tui", "lattice-local"],
+        let dangling = closure_graph(
+            &[],
             &[],
             &[
                 ("lattice-tui", "lattice-local", &[None]),
                 ("lattice-local", "ghost-node", &[None]),
             ],
-            true,
         );
         let err = check_metadata_normal_closure(&dangling, CLOSURE_RULES).unwrap_err();
         assert!(

@@ -146,6 +146,7 @@ async fn new_and_continued_sessions_neither_create_nor_require_workspace_history
             agent: Some(AgentName::parse("alpha").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();
@@ -246,6 +247,7 @@ async fn preexisting_workspace_history_directory_is_left_untouched_across_turns(
             agent: Some(AgentName::parse("alpha").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();

@@ -287,6 +287,7 @@ mod tests {
                 }),
             };
             step.results.push(StoredToolResult {
+                subcalls: vec![],
                 invocation_id,
                 name: "read_file".into(),
                 payload,

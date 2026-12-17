@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::io::{Read, Write};
 
+/// 脚本进程超出内存上限时的退出码。
+pub const MEMORY_LIMIT_EXIT_CODE: i32 = 20;
+
+/// 查询脚本进程构建身份的参数。
+pub const BUILD_ID_ARG: &str = "--build-id";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActMount {
     pub name: NodeName,

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["crates/lattice-act"]
 members = [
     "crates/net-guard",
     "crates/lattice-redact",

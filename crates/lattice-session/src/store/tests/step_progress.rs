@@ -24,6 +24,7 @@ fn progress_conclusions_and_stop_precedence() {
         assert_eq!(
             resolve_slot(slot),
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: iid(1),
                 name: "observe__workspace".into(),
                 payload,

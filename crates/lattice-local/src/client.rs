@@ -806,6 +806,7 @@ mod tests {
                 model: Some(ModelId::parse("test").unwrap()),
                 provider: Some(ProviderId::parse("openai-compatible").unwrap()),
                 effort: None,
+                node_names: vec![],
                 settings_version: serde_json::from_value(serde_json::json!("11".repeat(32)))
                     .unwrap(),
                 session_id: crate::new_session_id(),

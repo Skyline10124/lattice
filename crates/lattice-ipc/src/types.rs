@@ -123,6 +123,7 @@ pub struct SessionHead {
     pub model: Option<ModelId>,
     pub provider: Option<ProviderId>,
     pub effort: Option<Effort>,
+    pub node_names: Vec<String>,
     pub settings_version: SettingsVersion,
     pub turn_id: Option<TurnId>,
     pub owner: bool,
@@ -618,6 +619,7 @@ pub struct ConfigureRequest {
     pub agent: Option<AgentName>,
     pub model: Option<ModelRef>,
     pub effort: Option<Effort>,
+    pub node_names: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1211,6 +1213,7 @@ mod tests {
                 agent,
                 model,
                 effort,
+                node_names: None,
             };
             let wire = serde_json::to_value(&configure_req).unwrap();
             assert_eq!(
@@ -1503,6 +1506,7 @@ mod tests {
             model: Some(ModelId::parse("test").unwrap()),
             provider: Some(ProviderId::parse("openai-compatible").unwrap()),
             effort: None,
+            node_names: vec![],
             settings_version: version,
             session_id: sid,
             position: NodeId(0),
@@ -1518,7 +1522,7 @@ mod tests {
             serde_json::json!({"response":"head", "value":{
                 "session_id":sid, "position":0, "agent":"local-test", "turn_id":null,
                 "model":"test", "provider":"openai-compatible", "effort":null,
-                "settings_version":version,
+                "node_names":[], "settings_version":version,
                 "owner":false, "diagnostic":null, "path_replaced":false,
             }})
         );

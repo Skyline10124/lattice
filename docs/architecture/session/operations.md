@@ -24,11 +24,11 @@ status: active
 
 | 用途与 IPC 消息 | 客户端入口（`lattice-local`） | 输入及前提 | 输出与效果 |
 | --- | --- | --- | --- |
-| 配置会话：`configure` | `LocalClient::configure_once`、`configure` | `New(SessionId)` 或 `Existing(SessionId)`、工作区路径（必须是存在的规范绝对路径，后台规范化后与传入值核对，不符返回 BadRequest），以及可选的 `agent`、`model`、`effort`；`New` 必须给出 `agent` | 新建草稿会话并写入初始会话设置，或核对项目绑定后更新已有会话的设置；返回会话头与可选的档位调整，观察者收到新的会话头，见[会话设置](settings.md) |
+| 配置会话：`configure` | `LocalClient::configure_once`、`configure` | `New(SessionId)` 或 `Existing(SessionId)`、工作区路径（必须是存在的规范绝对路径，后台规范化后与传入值核对，不符返回 BadRequest），以及可选的 `agent`、`model`、`effort`、`node_names`；`New` 必须给出 `agent` | 新建草稿会话并写入初始会话设置，或核对项目绑定后更新已有会话的设置；返回会话头与可选的档位调整，观察者收到新的会话头，见[会话设置](settings.md) |
 | 解析会话身份：`resolve_session` | `LocalClient::resolve_session` | 完整 `SessionId` 或至少 4 个字符的前缀 | 精确身份优先，否则按前缀匹配；不足 4 个字符返回 BadRequest，无匹配返回 NotFound，多条匹配列出候选并返回 BadRequest |
 | 查看会话：`list`、`log` | `LocalClient::list_sessions`、`log` | 无，或 SessionId | `list` 列出全部会话（含草稿会话）及其项目绑定、当前节点、节点数、更新时间与未关闭的最后一轮；`log` 给出项目绑定、当前位置、当前 agent 与未关闭的最后一轮，再以树形列出全部节点并标出当前位置 |
 | 观察会话：`watch` | `LocalTurn`（`LocalClient::observe`、`follow_turn`、`start_turn`） | SessionId | 推送会话头、当前路径上最近几轮的对话条目、之后变化的条目与生成中的文字，见[观察与重连](recovery.md#观察与重连)；会话不存在时返回 NotFound |
-| 查看会话头：`head` | `LocalClient::session_head` | SessionId | 返回与视图开头相同的会话头：当前位置、当前 agent、模型、provider、推理档位、设置版本、当前位置所属的一轮与它有没有 Owner、后台已知的执行诊断，以及窗口是否有更早历史。当前位置停在根、`Input` 或 `ContextOp` 节点时所属的一轮为空，所以不能据此判断草稿会话。会话不存在时返回 NotFound |
+| 查看会话头：`head` | `LocalClient::session_head` | SessionId | 返回与视图开头相同的会话头：当前位置、当前 agent、模型、provider、推理档位、CXP 节点名单（`node_names`）、设置版本、当前位置所属的一轮与它有没有 Owner、后台已知的执行诊断，以及窗口是否有更早历史。当前位置停在根、`Input` 或 `ContextOp` 节点时所属的一轮为空，所以不能据此判断草稿会话。会话不存在时返回 NotFound |
 | 查看一个 Turn：`turn` | `LocalClient::turn`、`wait_for_turn` | TurnId | 返回这一轮的 `TurnSummary` 与全部 Step 节点；请求仍在准入时返回在途，没有这个请求时返回 NotFound；接受结果不明时用它找回 |
 | 投喂输入：`feed` | `LocalClient::feed` | 已有会话、工作区路径、来源渠道、保序的文本与图片片段，可选期望位置 | 写入一条 `Input` 节点并推进当前位置，观察者实时收到新条目；不触发模型请求 |
 | 上下文操作：`context_op` | `LocalClient::context_op` | 已有会话、工作区路径、`ContextOp`、供替换引用的图片，可选期望位置 | 写入一条 `ContextOp` 节点并推进当前位置，观察者实时收到新条目；编辑不合法返回 BadRequest |

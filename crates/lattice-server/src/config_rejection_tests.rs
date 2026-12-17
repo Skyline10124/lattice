@@ -422,6 +422,7 @@ fn configure_resolve_settings_redacts_query_secrets_with_quotes_backslashes_and_
             crate::configure::SettingsBase::Current(&current),
             Some(model.clone()),
             Some(lattice_conversation::Effort::High),
+            None,
             Some(&auth),
             |_| Ok(vec![lattice_conversation::Effort::Low]),
         )
@@ -440,6 +441,7 @@ fn configure_resolve_settings_redacts_query_secrets_with_quotes_backslashes_and_
             crate::configure::SettingsBase::Current(&same_model),
             None,
             None,
+            None,
             Some(&auth),
             |_| Ok(vec![lattice_conversation::Effort::Low]),
         )
@@ -450,6 +452,7 @@ fn configure_resolve_settings_redacts_query_secrets_with_quotes_backslashes_and_
         let query_reason = crate::configure::resolve_settings(
             crate::configure::SettingsBase::Current(&current),
             Some(model.clone()),
+            None,
             None,
             Some(&auth),
             |target| {

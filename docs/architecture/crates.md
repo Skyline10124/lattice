@@ -8,15 +8,18 @@ status: active
 > 上位依据：[项目宪章](../governance/charter.md)、[工程规范](../development/engineering.md)
 > 决策记录：[ADR 0011](../adr/0011-im-gateway-inside-backend.md)、[ADR 0014](../adr/0014-model-context-domain.md)、[ADR 0016](../adr/0016-context-exchange-protocol.md)
 
-本合同规定上下文交换协议（`lattice-cxp`）、CXP 网关（`lattice-cxp-gateway`）、本地 IPC 协议（`lattice-ipc`）、本地前端客户端门面（`lattice-local`）、后台协调服务（`lattice-server`）、进程内 IM 网关库（`lattice-im`）、独立后台宿主（`lattice-daemon`）与前端（`lattice-cli`、`lattice-tui`）的职责切分、类型归属、依赖边界门禁与线上形状快照门禁。
+本合同规定上下文交换协议（`lattice-cxp`）、CXP 网关（`lattice-cxp-gateway`）、脚本进程（`lattice-act`）、本地 IPC 协议（`lattice-ipc`）、本地前端客户端门面（`lattice-local`）、后台协调服务（`lattice-server`）、进程内 IM 网关库（`lattice-im`）、独立后台宿主（`lattice-daemon`）与前端（`lattice-cli`、`lattice-tui`）的职责切分、类型归属、依赖边界门禁与线上形状快照门禁。
 
 ## 组件与依赖关系
+
+`lattice-act` 使用独立的 Cargo 工作区，避免 `starlark` 为 `serde_json` 启用的 `arbitrary_precision` 经特性合并改变主工作区的 JSON 数值解码。
 
 ```mermaid
 flowchart LR
     GATEWAY["lattice-cxp-gateway"] --> CXP["lattice-cxp"]
     GATEWAY --> CONV
     GATEWAY --> STORE
+    ACT["lattice-act"] --> CXP
     CLI["lattice-cli"] --> TUI["lattice-tui"]
     CLI --> LOCAL["lattice-local"]
     DAEMON["lattice-daemon"] --> SERVER["lattice-server"]
@@ -33,6 +36,7 @@ flowchart LR
     LOCAL --> STORE
     LOCAL --> CTX["lattice-context"]
     LOCAL --> CONV["lattice-conversation"]
+    SERVER --> CXP
     SERVER --> IPC
     SERVER --> STORE
     SERVER --> REDACT
@@ -57,6 +61,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | [`lattice-cxp`](../../crates/lattice-cxp/src/lib.rs) | [上下文交换协议](cxp/README.md)的消息、目录声明、结局、回执、版本与线上形状基线 | 帧编解码、形状校验、目录摘要计算、回执裁剪、节点名解析与套接字路径计算 | 根模块显式重导出协议类型与操作入口，公开子模块 `act` 提供管道消息和读写入口 |
 | [`lattice-cxp-gateway`](../../crates/lattice-cxp-gateway/src/lib.rs) | 每轮的 CXP 挂载、连接、实例身份和冻结目录 | [CXP 网关](cxp/gateway.md)的默认名单、连接与路径核对、调用、取消和回执对账 | `CxpGateway`、`CxpMount`、`SubcallSettlement` 与 `GatewayError` |
+| [`lattice-act`](../../crates/lattice-act/src/main.rs) | 单次命令的 CXP 挂载、Starlark 全局环境与打印缓冲 | 生成说明、静态检查、求值、管道子调用、内存与系统调用限制 | 纯二进制，使用 `lattice-cxp` 的[脚本管道](cxp/act.md#进程接口) |
 | [`lattice-ipc`](../../crates/lattice-ipc/src/lib.rs) | 本地 IPC 的请求、响应、登录帧、视图、状态与错误类型，模型与凭据展示类型，版本无关的控制停机帧，`PROTOCOL_VERSION` 与线上形状基线 | 单帧上限与魔数校验，版本不兼容时报出双方协议号与对端进程号，本机身份、对端与目录权限核验，提交前的帧长计算 | 根模块显式重导出的协议与展示类型，以及线上消息引用的领域只读值类型；唯一公开子模块 `ipc` 提供帧读写与核验入口 |
 | [`lattice-local`](../../crates/lattice-local/src/lib.rs) | 客户端句柄（`LocalClient`、`LocalTurn`）、登录客户端与授权链接包装 | 连接已经运行的后台，提交、取消与回执交接，观察流与空闲判定，跨版本停止更旧后台，请求身份生成，提交前本地预检，日志初始化 | 扁平的显式重导出门面；前端经 `LocalTurn` 观察会话，不接触 IPC 帧 |
 | [`lattice-server`](../../crates/lattice-server/src/lib.rs) | 实例锁与监听端点、`Backend` 与 `Owner` 运行态、组件托管器、进程内服务门面 `Service`、IM 平台凭据存储、会话门面与 `TurnCoordinator` | 后台准入与有界停机、IPC 与进程内共用的操作分发、组件挂载与重新挂载、会话与 Turn 协调、工作区路径解析与项目绑定、错误映射与展示类型转换 | 见下文的公开面 |
@@ -77,7 +82,7 @@ flowchart LR
 
 | 类型类别 | 定义与持有者 | 跨边界传递规则 |
 | --- | --- | --- |
-| 构建期版本号与构建身份 | `lattice-cli` 与 `lattice-daemon` 的 `build.rs`，共用 `crates/build_info.rs` | 只由两个二进制的构建脚本生成，库 crate 不读取。版本为 `alpha-<提交者 UTC 日期>`；身份为提交号前 12 位，工作区有本地改动时加 `+dirty`（只表示存在本地改动，不区分改动内容），取不到时为 `未知`。`lattice-daemon` 把身份交给后台，由 `DaemonStatus.build_id` 报出；`lattice-cli` 在 `restart` / `install` 后比较，提示规则见[实现模块与公开操作](session/operations.md#实现模块与公开操作) |
+| 构建期版本号与构建身份 | `lattice-cli`、`lattice-daemon` 与 `lattice-act` 的 `build.rs`，共用 `crates/build_info.rs` | 只由三个二进制的构建脚本生成，库 crate 不读取。版本为 `alpha-<提交者 UTC 日期>`；身份为提交号前 12 位，工作区有本地改动时加 `+dirty`（只表示存在本地改动，不区分改动内容），取不到时为 `未知`。`lattice-act --build-id` 输出构建身份。`lattice-daemon` 把身份交给后台，由 `DaemonStatus.build_id` 报出；`lattice-cli` 在 `restart` / `install` 后比较，提示规则见[实现模块与公开操作](session/operations.md#实现模块与公开操作) |
 | 本地 IPC 协议号 | `lattice-ipc` | 前后台二进制的 `--version` 与 `DaemonStatus.protocol_version` 读取同一来源 |
 | 支持的会话库格式号 | `lattice-session`，经 `lattice-server` 转交 | `lattice-daemon --version` 与 `DaemonStatus.store_format_version` 读取同一来源；显示二进制支持的格式，不读取磁盘上的会话库 |
 | IPC 请求、响应、登录帧与传输材料 | `lattice-ipc` | `lattice-local` 与 `lattice-server` 只在内部使用，不放进各自的公开门面 |
@@ -90,16 +95,23 @@ flowchart LR
 
 ## 依赖边界门禁
 
-[`xtask/src/crate_boundary.rs`](../../xtask/src/crate_boundary.rs) 检查下面三组规则，在本地 `cargo xtask ci` 与 `ci.yml`、`full-gate.yml` 中运行。
+[`xtask/src/crate_boundary.rs`](../../xtask/src/crate_boundary.rs) 检查下面四组规则，在本地 `cargo xtask ci` 与 `ci.yml`、`full-gate.yml` 中运行。
+
+### 主工作区隔离
+
+| 检查范围 | 禁止出现的包 |
+| --- | --- |
+| 主工作区启用全部特性后的完整解析图，含普通、构建和开发依赖 | `starlark`、`lattice-act` |
 
 ### 内部直接依赖规则
 
-适用于受检包的 `dependencies` 与 `build-dependencies`（含可选、改名与 `target` 专属声明）；`dev-dependencies` 不计入：
+主工作区检查 `dependencies` 与 `build-dependencies`，独立工作区还检查 `dev-dependencies`。两者都检查可选、改名与 `target` 专属声明。
 
 | 受检包 | 内部直接依赖规则 |
 | --- | --- |
 | `lattice-cxp` | 不依赖任何内部 workspace 成员 |
 | `lattice-cxp-gateway` | 只允许依赖 `lattice-cxp`、`lattice-conversation`、`lattice-store` |
+| `lattice-act` | 读取独立工作区的元数据，与主工作区成员同名的依赖只允许 `lattice-cxp` |
 | `lattice-redact` | 不依赖任何内部 workspace 成员 |
 | `lattice-context` | 只允许依赖 `lattice-conversation` |
 | `lattice-session` | 只允许依赖 `lattice-context`、`lattice-conversation`、`lattice-store` |
@@ -127,6 +139,7 @@ flowchart LR
 | --- | --- |
 | `lattice-tui` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im`、`lattice-cxp-gateway` |
 | `lattice-local` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im`、`lattice-cxp-gateway` |
+| `lattice-daemon` | `starlark`、`lattice-act` |
 | `lattice-cli` | `lattice-server`、`lattice-llm`、`lattice-profile`、`lattice-agent`、`lattice-im`、`lattice-cxp-gateway` |
 
 `lattice-session` 与 `redb` 允许出现在前端的普通依赖闭包中：`lattice-ipc` 的线上类型复用 `lattice-session` 的会话视图类型，而 `lattice-session` 同时持有 `redb` 会话库实现。

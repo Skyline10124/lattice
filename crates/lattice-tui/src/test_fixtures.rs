@@ -68,6 +68,7 @@ pub(super) fn head(position: u64, turn_id: Option<TurnId>, owner: bool) -> Sessi
         model: Some(ModelId::parse("model-a").unwrap()),
         provider: Some(ProviderId::parse("openai").unwrap()),
         effort: None,
+        node_names: vec![],
         settings_version: settings_version(0x11),
         session_id: sid(),
         position: NodeId(position),
@@ -383,6 +384,28 @@ impl StepEntry {
             material,
             result_payload,
         )
+    }
+    pub(super) fn act(self, calls: &[(&str, lattice_local::SubcallStage)]) -> Self {
+        let mut step = self.tool(1, false);
+        let records: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (method, stage))| lattice_local::SubcallRecord {
+                ordinal: ordinal as u32,
+                node_name: "dev".into(),
+                handle: "fs".into(),
+                method: (*method).into(),
+                arguments_preview: "{}".into(),
+                arguments_bytes: 2,
+                stage: stage.clone(),
+            })
+            .collect();
+        step.parts.as_mut().unwrap()[0]["semantic"]["tool_call"]["call"]["name"] = json!("act");
+        step.slots[0]["binding"]["method"] = json!("act");
+        step.slots[0]["binding"]["tool_identity"] = json!("act");
+        step.slots[0]["subcalls"] = json!(records);
+        step.results[0]["name"] = json!("act");
+        step
     }
     pub(super) fn stopped_tool(self, n: u32, outcome: &str) -> Self {
         let material = json!({"kind":"no_content"});

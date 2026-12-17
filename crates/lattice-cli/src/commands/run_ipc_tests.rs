@@ -398,6 +398,7 @@ pub(super) fn head(id: TurnId, owner: bool) -> SessionHead {
         model: Some(lattice_local::ModelId::parse("test").unwrap()),
         provider: Some(lattice_local::ProviderId::parse("openai-compatible").unwrap()),
         effort: None,
+        node_names: vec![],
         settings_version: serde_json::from_value(json!("11".repeat(32))).unwrap(),
         session_id: sid(),
         position: NodeId(2),

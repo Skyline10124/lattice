@@ -64,7 +64,7 @@ impl crate::ToolExecutor for StaticTestTools {
     async fn open_turn(
         &self,
         _session_id: lattice_conversation::SessionId,
-        _workspace: &crate::LocalWorkspaceRoot,
+        _node_names: &[String],
     ) -> crate::session::Result<Box<dyn crate::TurnTools>> {
         Ok(Box::new(Self {
             specs: self.specs.clone(),
@@ -83,6 +83,7 @@ impl crate::TurnTools for StaticTestTools {
         _started: lattice_session::store::StartedInvocation,
         name: &str,
         _arguments: serde_json::Value,
+        _subcalls: crate::Subcalls,
         _cancel: Arc<std::sync::atomic::AtomicBool>,
         _deadline: tokio::time::Instant,
     ) -> ToolOutcome {

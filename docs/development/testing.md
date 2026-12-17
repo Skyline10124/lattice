@@ -150,15 +150,16 @@ sha256sum target/release/lattice target/release/lattice-daemon
 ### 运行测试
 
 ```sh
-# crate 测试
+# 主工作区的单个 crate
 cargo test -p <crate>
 
 # harness：单个场景文件，或全部默认场景
 cargo test -p lattice-system-harness --test <场景文件名>
 cargo test -p lattice-system-harness
 
-# 全工作区
+# 主工作区与独立工作区
 cargo test --workspace
+cargo test --manifest-path crates/lattice-act/Cargo.toml
 
 # 假工具与崩溃屏障场景：先构建带测试 feature 的后台
 cargo build -p lattice-daemon --bin lattice-daemon \

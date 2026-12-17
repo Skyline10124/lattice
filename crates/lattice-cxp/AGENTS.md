@@ -14,7 +14,7 @@
 | `src/receipt.rs` | 变更项校验、回执与摘要裁剪 |
 | `src/message.rs` | 协议版本、请求、回复、结局与目录校验 |
 | `src/node.rs` | 节点名与名单校验、保留名与套接字路径 |
-| `src/act.rs` | 脚本管道的消息与读写入口 |
+| `src/act.rs` | 脚本管道的消息、读写入口、构建身份参数与内存超限退出码 |
 | `src/wire_shape/`、`src/wire_shape.json` | 线上形状快照门禁 |
 
 ## 先读
