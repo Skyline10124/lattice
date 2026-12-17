@@ -18,14 +18,15 @@ pub struct SubcallSettlement {
     pub content: Option<Value>,
 }
 
+fn failed(code: String, message: String) -> SubcallOutcome {
+    SubcallOutcome::Failed {
+        error: Some(ToolError { code, message }),
+    }
+}
+
 pub(crate) fn rejected(code: &str, message: String) -> SubcallSettlement {
     SubcallSettlement {
-        outcome: SubcallOutcome::Failed {
-            error: Some(ToolError {
-                code: code.into(),
-                message,
-            }),
-        },
+        outcome: failed(code.into(), message),
         effects: SubcallEffects::Complete { entries: vec![] },
         content: None,
     }
@@ -40,7 +41,15 @@ pub(crate) fn indeterminate() -> SubcallSettlement {
 }
 
 pub(crate) fn expired(kind: OutcomeKind) -> SubcallSettlement {
-    let outcome = match kind {
+    SubcallSettlement {
+        outcome: without_details(kind),
+        effects: SubcallEffects::Unavailable,
+        content: None,
+    }
+}
+
+fn without_details(kind: OutcomeKind) -> SubcallOutcome {
+    match kind {
         OutcomeKind::Succeeded => SubcallOutcome::Succeeded {
             content_bytes: None,
         },
@@ -48,11 +57,6 @@ pub(crate) fn expired(kind: OutcomeKind) -> SubcallSettlement {
         OutcomeKind::Cancelled => SubcallOutcome::Cancelled,
         OutcomeKind::Deadline => SubcallOutcome::Deadline,
         OutcomeKind::Indeterminate => SubcallOutcome::Indeterminate,
-    };
-    SubcallSettlement {
-        outcome,
-        effects: SubcallEffects::Unavailable,
-        content: None,
     }
 }
 
@@ -111,18 +115,8 @@ fn settled(result: ReceiptOutcome, effects: SubcallEffects) -> SubcallSettlement
             },
             Some(content),
         ),
-        ReceiptOutcome::Failed { error } => (
-            SubcallOutcome::Failed {
-                error: Some(ToolError {
-                    code: error.code,
-                    message: error.message,
-                }),
-            },
-            None,
-        ),
-        ReceiptOutcome::Cancelled => (SubcallOutcome::Cancelled, None),
-        ReceiptOutcome::Deadline => (SubcallOutcome::Deadline, None),
-        ReceiptOutcome::Indeterminate { .. } => (SubcallOutcome::Indeterminate, None),
+        ReceiptOutcome::Failed { error } => (failed(error.code, error.message), None),
+        other => (without_details(other.kind()), None),
     };
     SubcallSettlement {
         outcome,

@@ -148,43 +148,50 @@ async fn missing_lattice_root_is_reported_before_contacting_nodes() {
 }
 
 #[tokio::test]
-async fn handshake_and_bad_catalog_diagnostics() {
-    let version = format!("本端版本 {CXP_VERSION}");
-    for reason in ["握手时关闭了连接", version.as_str(), "技能索引"] {
+async fn handshake_reports_disconnect_or_both_versions() {
+    let unsupported = Response::HelloUnsupported {
+        supported_versions: vec![17.into()],
+    };
+    for reply in [None, Some(unsupported)] {
         let f = Fixture::new();
         let listener = f.listen("demo");
-        let script = async {
-            if reason == "技能索引" {
-                let mut peer = Peer::hello(&listener, NODE, 100).await;
-                assert_eq!(peer.request(2).await, Request::Describe);
-                let mut value = json!(Response::DescribeOk(description(None, vec![])));
-                value["skills"] = json!([{"name":"demo","handle":"fs","description":"x".repeat(16384),"path":"SKILL.md"}]);
-                peer.send(2, value).await;
-            } else {
-                let mut peer = Peer(listener.accept().await.unwrap().0);
-                assert!(matches!(peer.request(1).await, Request::Hello { .. }));
-                if reason == version {
-                    peer.send(
-                        1,
-                        Response::HelloUnsupported {
-                            supported_versions: vec![17.into()],
-                        },
-                    )
-                    .await;
-                }
-            }
-        };
         let names = [name("demo")];
-        let (result, ()) = tokio::join!(f.gateway.open(&names, deadline()), script);
+        let (result, ()) = tokio::join!(f.gateway.open(&names, deadline()), async {
+            let mut peer = Peer::accept_hello(&listener).await;
+            if let Some(message) = &reply {
+                peer.send(1, message).await;
+            }
+        });
         let message = result.err().unwrap().to_string();
-        assert!(
-            message.contains("demo") && message.contains(reason),
-            "{message}"
-        );
-        if reason == version {
-            assert!(message.contains("17"));
+        assert!(message.contains("demo"), "{message}");
+        if reply.is_some() {
+            assert!(
+                message.contains(&format!("本端版本 {CXP_VERSION}")) && message.contains("17"),
+                "{message}"
+            );
+        } else {
+            assert!(message.contains("握手时关闭了连接"), "{message}");
         }
     }
+}
+
+#[tokio::test]
+async fn oversized_skill_index_identifies_node() {
+    let f = Fixture::new();
+    let listener = f.listen("demo");
+    let names = [name("demo")];
+    let (result, ()) = tokio::join!(f.gateway.open(&names, deadline()), async {
+        let mut peer = Peer::hello(&listener, NODE, 100).await;
+        assert_eq!(peer.request(2).await, Request::Describe);
+        let mut value = json!(Response::DescribeOk(description(None, vec![])));
+        value["skills"] = json!([{"name":"demo","handle":"fs","description":"x".repeat(16384),"path":"SKILL.md"}]);
+        peer.send(2, value).await;
+    });
+    let message = result.err().unwrap().to_string();
+    assert!(
+        message.contains("demo") && message.contains("技能索引"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -195,8 +202,7 @@ async fn shared_deadline_closes_all_connections() {
     let names = [name("a"), name("b")];
     let script = async {
         let mut first = Peer::open(&a, NODE, 100, description(None, vec![])).await;
-        let mut second = Peer(b.accept().await.unwrap().0);
-        assert!(matches!(second.request(1).await, Request::Hello { .. }));
+        let mut second = Peer::accept_hello(&b).await;
         first.closed().await;
         second.closed().await;
     };

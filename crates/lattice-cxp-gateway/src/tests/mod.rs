@@ -53,10 +53,18 @@ fn receipt() -> Receipt {
 }
 
 fn description(path: Option<&Path>, private: Vec<PathBuf>) -> DescribeOk {
+    description_with_effects(path, private, vec![EffectKind::Write])
+}
+
+fn description_with_effects(
+    path: Option<&Path>,
+    private: Vec<PathBuf>,
+    effects: Vec<EffectKind>,
+) -> DescribeOk {
     let handle = Handle {
         name: "fs".into(),
         kind: "Files".into(),
-        effects: vec![EffectKind::Write],
+        effects,
         modes: vec![Mode::ReadWrite],
         attributes: Default::default(),
         path: path.map(Path::to_owned),
@@ -117,9 +125,22 @@ impl Fixture {
     }
 }
 
+fn frame_bytes(request_id: u64, message: impl serde::Serialize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_frame(
+        &mut bytes,
+        &Frame {
+            request_id,
+            message,
+        },
+    )
+    .unwrap();
+    bytes
+}
+
 struct Peer(UnixStream);
 impl Peer {
-    async fn hello(listener: &UnixListener, node: &str, grace: u64) -> Self {
+    async fn accept_hello(listener: &UnixListener) -> Self {
         let mut peer = Self(listener.accept().await.unwrap().0);
         assert_eq!(
             peer.request(1).await,
@@ -127,6 +148,11 @@ impl Peer {
                 supported_versions: vec![CXP_VERSION]
             }
         );
+        peer
+    }
+
+    async fn hello(listener: &UnixListener, node: &str, grace: u64) -> Self {
+        let mut peer = Self::accept_hello(listener).await;
         peer.send(
             1,
             Response::HelloOk {
@@ -165,16 +191,10 @@ impl Peer {
     }
 
     async fn send(&mut self, request_id: u64, message: impl serde::Serialize) {
-        let mut bytes = Vec::new();
-        write_frame(
-            &mut bytes,
-            &Frame {
-                request_id,
-                message,
-            },
-        )
-        .unwrap();
-        self.0.write_all(&bytes).await.unwrap();
+        self.0
+            .write_all(&frame_bytes(request_id, message))
+            .await
+            .unwrap();
     }
 
     async fn closed(&mut self) {

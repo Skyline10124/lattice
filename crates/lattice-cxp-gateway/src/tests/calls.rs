@@ -55,11 +55,11 @@ fn assert_unknown(result: SubcallSettlement) {
     assert_eq!(result.content, None);
 }
 
-fn assert_not_executed(result: SubcallSettlement) -> String {
+fn assert_rejected(result: SubcallSettlement, code: &str) -> String {
     let SubcallOutcome::Failed { error: Some(error) } = result.outcome else {
-        panic!("应确认没有执行")
+        panic!("应返回失败及错误详情")
     };
-    assert_eq!(error.code, "not_executed");
+    assert_eq!(error.code, code);
     assert!(!error.message.is_empty());
     assert_eq!(result.effects, SubcallEffects::Complete { entries: vec![] });
     assert_eq!(result.content, None);
@@ -95,14 +95,24 @@ impl Peer {
 }
 
 #[tokio::test]
-async fn execute_uses_frozen_catalog_and_remaining_budget() {
-    let f = Fixture::new();
-    let (mount, _, mut peer) = f.mounted(100).await;
-    let (result, ()) = tokio::join!(call(&mount, 0), async {
-        peer.execute(3, 0).await;
-        peer.send(3, success()).await;
-    });
-    assert_success(result);
+async fn rejection_preserves_error_without_querying_receipt() {
+    for (code, expected) in [
+        (RejectCode::CatalogMismatch, "CatalogMismatch"),
+        (RejectCode::InvalidRequest, "InvalidRequest"),
+    ] {
+        let f = Fixture::new();
+        let (mount, _, mut peer) = f.mounted(100).await;
+        let reply = Response::Rejected {
+            code,
+            message: "原因".into(),
+        };
+        let (result, ()) = tokio::join!(async move { call(&mount, 0).await }, async {
+            peer.execute(3, 0).await;
+            peer.send(3, reply).await;
+            peer.closed().await;
+        });
+        assert_eq!(assert_rejected(result, expected), "原因");
+    }
 }
 
 #[tokio::test]
@@ -127,17 +137,11 @@ async fn expired_settlement_sends_nothing_and_preserves_connection() {
     let f = Fixture::new();
     let (mount, _, mut peer) = f.mounted(100).await;
     let end = Instant::now() - Duration::from_secs(1);
+    let cancel = AtomicBool::new(false);
     let result = mount
-        .call(
-            id(0),
-            "fs",
-            "put",
-            json!({"x":1}),
-            end,
-            &AtomicBool::new(false),
-        )
+        .call(id(0), "fs", "put", json!({"x":1}), end, &cancel)
         .await;
-    let message = assert_not_executed(result);
+    let message = assert_rejected(result, "not_executed");
     assert!(message.contains("结算期限已过"), "{message}");
 
     // 原连接的下一帧应直接是第二次调用，编号也未被占用。
@@ -180,7 +184,7 @@ async fn never_executed_confirms_the_fence_after_disconnect() {
         assert!(disconnected.elapsed() >= Duration::from_millis(20));
         new.lookup(2, ReceiptLookup::NeverExecuted).await;
     });
-    assert_not_executed(result);
+    assert_rejected(result, "not_executed");
 }
 
 #[tokio::test]
@@ -196,15 +200,10 @@ async fn cancel_ack_is_not_a_settlement() {
             assert_eq!(peer.request(4).await, Request::Cancel { call_id: id(0) });
             if responds {
                 peer.send(4, Response::CancelOk).await;
-                peer.send(
-                    3,
-                    Response::ExecuteResult {
-                        outcome: ExecuteOutcome::Cancelled {
-                            receipt_summary: None,
-                        },
-                    },
-                )
-                .await;
+                let outcome = ExecuteOutcome::Cancelled {
+                    receipt_summary: None,
+                };
+                peer.send(3, Response::ExecuteResult { outcome }).await;
             } else {
                 peer.closed().await;
             }
@@ -214,7 +213,9 @@ async fn cancel_ack_is_not_a_settlement() {
             script
         );
         if responds {
-            assert_eq!(result.outcome, SubcallOutcome::Cancelled)
+            assert_eq!(result.outcome, SubcallOutcome::Cancelled);
+            assert_eq!(result.effects, SubcallEffects::Unavailable);
+            assert_eq!(result.content, None);
         } else {
             assert_unknown(result)
         }
@@ -230,15 +231,7 @@ async fn cancellation_preserves_partial_read_and_late_ack_is_matched() {
         let cancel = AtomicBool::new(false);
         let script = async {
             peer.execute(3, 0).await;
-            let mut bytes = Vec::new();
-            write_frame(
-                &mut bytes,
-                &Frame {
-                    request_id: 3,
-                    message: success(),
-                },
-            )
-            .unwrap();
+            let bytes = frame_bytes(3, success());
             peer.0.write_all(&bytes[..split]).await.unwrap();
             cancel.store(true, Ordering::Relaxed);
             assert_eq!(peer.request(4).await, Request::Cancel { call_id: id(0) });
@@ -289,7 +282,7 @@ async fn disconnect_reconciles_on_original_instance_and_reuses_connection() {
 
 #[tokio::test]
 async fn reconnect_before_sending_or_report_not_executed() {
-    for available in [true, false] {
+    for instance in [Some(NODE), Some(OTHER), None] {
         let f = Fixture::new();
         let (mount, listener, mut peer) = f.mounted(1000).await;
         let (result, ()) = tokio::join!(call(&mount, 0), async {
@@ -298,16 +291,24 @@ async fn reconnect_before_sending_or_report_not_executed() {
         });
         assert_success(result);
         drop(peer);
-        if available {
-            let (result, ()) = tokio::join!(call(&mount, 1), async {
-                let mut new = Peer::hello(&listener, NODE, 100).await;
+        let Some(node) = instance else {
+            drop(listener);
+            assert_rejected(call(&mount, 1).await, "not_executed");
+            continue;
+        };
+        let (result, ()) = tokio::join!(call(&mount, 1), async {
+            let mut new = Peer::hello(&listener, node, 100).await;
+            if node == NODE {
                 new.execute(2, 1).await;
                 new.send(2, success()).await;
-            });
+            } else {
+                new.closed().await;
+            }
+        });
+        if node == NODE {
             assert_success(result);
         } else {
-            drop(listener);
-            assert_not_executed(call(&mount, 1).await);
+            assert_rejected(result, "not_executed");
         }
     }
 }
@@ -334,56 +335,55 @@ async fn disconnect_with_changed_or_missing_instance_returns_early() {
 }
 
 #[tokio::test]
-async fn protocol_errors_close_connection() {
-    for violation in [
-        "越权",
-        "编号",
-        "变体",
-        "坏帧",
-        "调用身份",
-        "目录摘要",
-        "回执越权",
+async fn invalid_execute_replies_close_connection() {
+    let unauthorized = Receipt {
+        effects: vec![EffectEntry::new("fs", EffectKind::Exec, vec![]).unwrap()],
+        ..receipt()
+    };
+    let outcome = ExecuteOutcome::Cancelled {
+        receipt_summary: Some(ReceiptSummary::from_receipt(&unauthorized)),
+    };
+    for bytes in [
+        frame_bytes(3, Response::ExecuteResult { outcome }),
+        frame_bytes(9, success()),
+        frame_bytes(3, Response::CancelOk),
+        vec![0; 4], // 长度为零的坏帧
     ] {
         let f = Fixture::new();
         let (mount, _, mut peer) = f.mounted(100).await;
-        let script = async {
+        let (result, ()) = tokio::join!(call(&mount, 0), async {
             peer.execute(3, 0).await;
-            match violation {
-                "越权" => {
-                    let mut r = receipt();
-                    r.effects
-                        .push(EffectEntry::new("fs", EffectKind::Exec, vec![]).unwrap());
-                    peer.send(
-                        3,
-                        Response::ExecuteResult {
-                            outcome: ExecuteOutcome::Cancelled {
-                                receipt_summary: Some(ReceiptSummary::from_receipt(&r)),
-                            },
-                        },
-                    )
-                    .await;
-                }
-                "编号" => peer.send(9, success()).await,
-                "变体" => peer.send(3, Response::CancelOk).await,
-                "坏帧" => peer.0.write_all(&[0; 4]).await.unwrap(),
-                _ => {
-                    let mut r = receipt();
-                    match violation {
-                        "调用身份" => r.call_id = id(1),
-                        "目录摘要" => {
-                            r.catalog_digest = CatalogDigest::from_sha256_bytes([1; 32])
-                        }
-                        _ => r
-                            .effects
-                            .push(EffectEntry::new("other", EffectKind::Write, vec![]).unwrap()),
-                    }
-                    peer.send(3, duplicate()).await;
-                    peer.lookup(4, ReceiptLookup::Settled { receipt: r }).await;
-                }
-            }
+            peer.0.write_all(&bytes).await.unwrap();
             peer.closed().await;
-        };
-        let (result, ()) = tokio::join!(call(&mount, 0), script);
+        });
+        assert_unknown(result);
+    }
+}
+
+#[tokio::test]
+async fn mismatched_or_unauthorized_receipts_close_connection() {
+    for receipt in [
+        Receipt {
+            call_id: id(1),
+            ..receipt()
+        },
+        Receipt {
+            catalog_digest: CatalogDigest::from_sha256_bytes([1; 32]),
+            ..receipt()
+        },
+        Receipt {
+            effects: vec![EffectEntry::new("other", EffectKind::Write, vec![]).unwrap()],
+            ..receipt()
+        },
+    ] {
+        let f = Fixture::new();
+        let (mount, _, mut peer) = f.mounted(100).await;
+        let (result, ()) = tokio::join!(call(&mount, 0), async {
+            peer.execute(3, 0).await;
+            peer.send(3, duplicate()).await;
+            peer.lookup(4, ReceiptLookup::Settled { receipt }).await;
+            peer.closed().await;
+        });
         assert_unknown(result);
     }
 }
@@ -392,18 +392,12 @@ async fn protocol_errors_close_connection() {
 async fn oversized_execute_is_never_sent() {
     let f = Fixture::new();
     let (mount, _, mut peer) = f.mounted(100).await;
-    assert_not_executed(
-        mount
-            .call(
-                id(0),
-                "fs",
-                "put",
-                "x".repeat(8 * 1024 * 1024).into(),
-                deadline(),
-                &AtomicBool::new(false),
-            )
-            .await,
-    );
+    let args = "x".repeat(8 * 1024 * 1024).into();
+    let cancel = AtomicBool::new(false);
+    let result = mount
+        .call(id(0), "fs", "put", args, deadline(), &cancel)
+        .await;
+    assert_rejected(result, "not_executed");
     drop(mount);
     peer.closed().await;
 }
