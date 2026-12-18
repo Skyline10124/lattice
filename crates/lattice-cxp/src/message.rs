@@ -225,12 +225,18 @@ pub enum Response {
 /// 已核对形状的节点目录。摘要与环境简述在各自的类型边界校验。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DescribeOk {
+    #[serde(flatten)]
+    catalog: Catalog,
+    skills: Vec<SkillEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Catalog {
     catalog_digest: CatalogDigest,
     environment_summary: EnvironmentSummary,
     private_paths: Vec<PathBuf>,
     ops: Vec<OpDecl>,
     records: Vec<RecordDecl>,
-    skills: Vec<SkillEntry>,
 }
 
 fn check_identifier(name: &str) -> Result<(), ValidationError> {
@@ -334,33 +340,50 @@ impl DescribeOk {
             }
         }
         Ok(Self {
-            catalog_digest,
-            environment_summary,
-            private_paths,
-            ops,
-            records,
+            catalog: Catalog {
+                catalog_digest,
+                environment_summary,
+                private_paths,
+                ops,
+                records,
+            },
             skills,
         })
     }
 
+    /// 节点借用静态目录和本次索引发送 `describe_ok`。完整索引由接收端解码时校验。
+    pub fn response_with_skills<'a>(&'a self, skills: &'a [SkillEntry]) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "describe_ok")]
+        struct Reply<'a> {
+            #[serde(flatten)]
+            catalog: &'a Catalog,
+            skills: &'a [SkillEntry],
+        }
+        Reply {
+            catalog: &self.catalog,
+            skills,
+        }
+    }
+
     pub fn catalog_digest(&self) -> &CatalogDigest {
-        &self.catalog_digest
+        &self.catalog.catalog_digest
     }
 
     pub fn environment_summary(&self) -> &EnvironmentSummary {
-        &self.environment_summary
+        &self.catalog.environment_summary
     }
 
     pub fn private_paths(&self) -> &[PathBuf] {
-        &self.private_paths
+        &self.catalog.private_paths
     }
 
     pub fn ops(&self) -> &[OpDecl] {
-        &self.ops
+        &self.catalog.ops
     }
 
     pub fn records(&self) -> &[RecordDecl] {
-        &self.records
+        &self.catalog.records
     }
 
     pub fn skills(&self) -> &[SkillEntry] {
@@ -372,21 +395,18 @@ impl<'de> Deserialize<'de> for DescribeOk {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Raw {
-            catalog_digest: CatalogDigest,
-            environment_summary: EnvironmentSummary,
-            private_paths: Vec<PathBuf>,
-            ops: Vec<OpDecl>,
-            records: Vec<RecordDecl>,
+            #[serde(flatten)]
+            catalog: Catalog,
             skills: Vec<SkillEntry>,
         }
-        let raw = Raw::deserialize(deserializer)?;
+        let Raw { catalog, skills } = Raw::deserialize(deserializer)?;
         Self::new(
-            raw.catalog_digest,
-            raw.environment_summary,
-            raw.private_paths,
-            raw.ops,
-            raw.records,
-            raw.skills,
+            catalog.catalog_digest,
+            catalog.environment_summary,
+            catalog.private_paths,
+            catalog.ops,
+            catalog.records,
+            skills,
         )
         .map_err(serde::de::Error::custom)
     }
@@ -404,6 +424,44 @@ mod tests {
 
     fn describe() -> Value {
         serde_json::to_value(Response::DescribeOk(description())).unwrap()
+    }
+
+    #[test]
+    fn live_skills_replace_only_the_index_and_are_checked_on_decode() {
+        let base = description();
+        let reply = |skills: &[SkillEntry]| {
+            let mut bytes = Vec::new();
+            write_frame(
+                &mut bytes,
+                &Frame {
+                    request_id: 2,
+                    message: base.response_with_skills(skills),
+                },
+            )
+            .unwrap();
+            bytes
+        };
+        let mut live = base.skills()[0].clone();
+        live.description = "实时说明".into();
+        let bytes = reply(std::slice::from_ref(&live));
+        let frame = crate::read_frame::<_, Response>(&mut &bytes[..])
+            .unwrap()
+            .unwrap();
+        let Response::DescribeOk(updated) = frame.message else {
+            panic!("应返回操作目录");
+        };
+        assert_eq!(updated.catalog_digest(), base.catalog_digest());
+        assert_eq!(updated.skills()[0].description, "实时说明");
+        assert_eq!(base.skills()[0].description, "审查代码");
+
+        live.description = "文".repeat(1024);
+        let bytes = reply(&vec![live; 6]);
+        let raw = crate::read_frame::<_, Value>(&mut &bytes[..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.message["skills"].as_array().unwrap().len(), 6);
+        let err = crate::read_frame::<_, Response>(&mut &bytes[..]).unwrap_err();
+        assert!(err.to_string().contains("16384"), "{err}");
     }
 
     #[test]
