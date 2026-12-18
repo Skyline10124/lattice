@@ -51,7 +51,7 @@ status: active
 
 | 目标 | 未给出 `node_names`（`null`） | 给出 `node_names`（数组） |
 | --- | --- | --- |
-| `New(S)` | 空名单 | 使用请求中的名单 |
+| `New(S)` | 取 [`nodes.toml` 的 `default`](../cxp/gateway.md#默认名单)，文件或键缺失时为空名单 | 使用请求中的名单，含空数组，不读 `nodes.toml` |
 | `Existing(S)` | 保持当前名单，换 agent 时也保持 | 用请求中的名单替换当前名单，空数组清空名单 |
 
 保存按目标会话分支执行：

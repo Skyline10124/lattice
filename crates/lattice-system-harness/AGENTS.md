@@ -30,8 +30,9 @@
 - 保持零 `lattice-*` 产品 crate 依赖，只经公开 CLI、JSONL、Local IPC 与 PTY 驱动产品，由 `cargo xtask harness-boundary` 检查。
 - 隔离、预算、后台管理、清理与证据按[测试工程](../../docs/development/testing.md)执行；运行环境异常（含 PTY 环境错误）计为测试失败。
 - 表示“变量不存在”时调用 `unset_env` 移除变量，空字符串表示变量已定义。
-- `src/` 只放跨场景通用驱动；Direct 场景的共用辅助放在 `tests/support/mod.rs`；场景专用夹具与断言留在各自的 `tests/*.rs`。
-- 需要工具循环的场景以 `#[cfg(feature = "fake-tools")]` 标记，并在启动后台前设置 `LATTICE_TEST_TOOLS`。
+- `src/` 只放跨场景通用驱动；Direct 场景的共用辅助放在 `tests/support/mod.rs`；场景专用夹具与断言留在对应测试文件或同名目录中。
+- [`act` 执行器](../../docs/architecture/cxp/executor.md)场景用真实 `lattice-act` 与 `tests/direct_cxp/` 下的假 CXP 节点。
+- 需要假执行器的场景以 `#[cfg(feature = "fake-tools")]` 标记，并在启动后台前设置 `LATTICE_TEST_TOOLS`。
 - 本 crate 之外：未公开的表编码、值版本与内部状态机分支由对应产品 crate 的测试负责。
 
 ## 验证
@@ -40,7 +41,7 @@
 | --- | --- |
 | 修改 `src/` 通用驱动或解析器 | `cargo test -p lattice-system-harness --lib` 与 `cargo xtask harness-boundary` |
 | 修改 `fast_*` 场景 | 按[构建被测产物](../../docs/development/testing.md#构建被测产物)准备二进制，再运行 `TMPDIR=/tmp cargo test -p lattice-system-harness --test fast_<场景>` |
-| 修改 `direct_*` 场景 | 先构建无测试 feature 的 `lattice` 与 `lattice-daemon`，再运行 `cargo test -p lattice-system-harness --test direct_<场景>` |
-| 修改工具循环场景或 `tui_mock` 工具分支 | 先构建 `lattice` 与带 `--features lattice-server/test-fake-tools` 的 `lattice-daemon`，再运行 `cargo test -p lattice-system-harness --features fake-tools --test <场景>` |
+| 修改 `direct_*` 场景 | 按[构建被测产物](../../docs/development/testing.md#构建被测产物)准备无测试 feature 的二进制，再运行 `cargo test -p lattice-system-harness --test direct_<场景>` |
+| 修改假工具循环场景或 `tui_mock` 工具分支 | 先构建 `lattice` 与带 `--features lattice-server/test-fake-tools` 的 `lattice-daemon`，再运行 `cargo test -p lattice-system-harness --features fake-tools --test <场景>` |
 | 修改 TUI 冒烟驱动或 `pty_tui_smoke` | `cargo test -p lattice-system-harness --test pty_tui_smoke`；含假工具的全集改用带 `lattice-server/test-fake-tools` 的 `lattice-daemon` 并加 `--features fake-tools` |
 | 修改崩溃窗口场景 | 先构建带 `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 的 `lattice-daemon`，再运行 `cargo test -p lattice-system-harness --features fake-tools,crash-barriers --test direct_crash_barriers` |

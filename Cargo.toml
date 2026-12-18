@@ -38,6 +38,7 @@ lattice-redact  = { path = "crates/lattice-redact" }
 lattice-store    = { path = "crates/lattice-store" }
 lattice-ipc      = { path = "crates/lattice-ipc" }
 lattice-cxp      = { path = "crates/lattice-cxp" }
+lattice-cxp-gateway = { path = "crates/lattice-cxp-gateway" }
 lattice-local    = { path = "crates/lattice-local" }
 lattice-llm      = { path = "crates/lattice-llm" }
 lattice-server   = { path = "crates/lattice-server" }

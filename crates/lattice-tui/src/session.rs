@@ -45,15 +45,15 @@ pub(crate) async fn open_or_create(
             }
             .into());
         }
-        if let Some(agent) = options.agent.clone() {
+        if options.agent.is_some() || options.node_names.is_some() {
             let reply = client
                 .configure(ConfigureRequest {
                     session: ConfigureSession::Existing(session.session_id),
                     workspace: workspace.to_path_buf(),
-                    agent: Some(agent),
+                    agent: options.agent.clone(),
                     model: None,
                     effort: None,
-                    node_names: None,
+                    node_names: options.node_names.clone(),
                 })
                 .await
                 .map_err(|mut err| {
@@ -97,7 +97,7 @@ pub(crate) async fn open_or_create(
             agent: Some(agent),
             model: None,
             effort: None,
-            node_names: None,
+            node_names: options.node_names.clone(),
         })
         .await?;
     Ok(SessionContext {

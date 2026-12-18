@@ -852,6 +852,7 @@ async fn send_configure_outcomes_and_exit_codes() {
             let send = run_session_prompt_with_io(
                 &peer.client,
                 super::super::session::SendArgs {
+                    nodes: None,
                     prompt: Some("hello".into()),
                     images: Vec::new(),
                     session_id: None,
@@ -946,6 +947,7 @@ async fn send_configure_outcomes_and_exit_codes() {
             let send = run_session_prompt_with_io(
                 &peer.client,
                 super::super::session::SendArgs {
+                    nodes: None,
                     prompt: Some("reply lost".into()),
                     images: Vec::new(),
                     session_id: existing.then(|| "1111".into()),
@@ -1045,6 +1047,7 @@ async fn send_configure_outcomes_and_exit_codes() {
             let send = run_session_prompt_with_io(
                 &peer.client,
                 super::super::session::SendArgs {
+                    nodes: None,
                     prompt: Some("interrupted configure".into()),
                     images: Vec::new(),
                     session_id: None,
@@ -1127,6 +1130,7 @@ async fn send_configures_new_and_explicit_sessions_before_submitting() {
         let send = run_session_prompt(
             &peer.client,
             super::super::session::SendArgs {
+                nodes: (!existing || explicit).then(|| vec!["notes".into()]),
                 prompt: Some("original input".into()),
                 images: Vec::new(),
                 session_id: existing.then(|| "1111".into()),
@@ -1147,6 +1151,7 @@ async fn send_configures_new_and_explicit_sessions_before_submitting() {
             let expected_sid = if mode == "new" || explicit {
                 let mut cfg = peer.request("configure").await;
                 let creq = &cfg.request["request"];
+                assert_eq!(creq["node_names"], json!(["notes"]));
                 let target_sid: SessionId = if mode == "new" {
                     let parsed: SessionId =
                         creq["session"]["new"].as_str().unwrap().parse().unwrap();
@@ -1259,6 +1264,7 @@ async fn send_rejects_oversized_ipc_frame_before_configure_and_submit() {
         let send = run_session_prompt_with_io(
             &peer.client,
             super::super::session::SendArgs {
+                nodes: None,
                 prompt: Some("\"".repeat(2_097_152)),
                 images: vec![p1, p2, p3],
                 session_id: None,
@@ -1337,6 +1343,7 @@ async fn send_rejects_image_modified_after_configure_before_submit() {
         let send = run_session_prompt_with_io(
             &peer.client,
             super::super::session::SendArgs {
+                nodes: None,
                 prompt: Some("检查图片".into()),
                 images: vec![img_path.clone()],
                 session_id: None,
@@ -1443,6 +1450,7 @@ async fn send_rejects_unreadable_image_path_before_configure() {
         let send = run_session_prompt_with_io(
             &peer.client,
             super::super::session::SendArgs {
+                nodes: None,
                 prompt: Some("hello".into()),
                 images: vec![missing_path],
                 session_id: None,
@@ -1517,6 +1525,7 @@ async fn send_forwards_channel_and_expected_position_to_ipc() {
     let send = run_session_prompt_with_io(
         &peer.client,
         super::super::session::SendArgs {
+            nodes: None,
             prompt: Some("带通道提交".into()),
             images: Vec::new(),
             session_id: Some("1111".into()),

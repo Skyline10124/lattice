@@ -6,6 +6,7 @@
 //! 生产路径经 [`start_execution`] 接管同进程执行任务；[`start_turn`] 仅在测试与 `test-utils` 下导出，
 //! `execute::run_turn` 仅在单元测试下复用该执行路径。Owner 同步保存当前尝试的观察段，持久执行与关闭由 `TurnCoordinator` 独占负责。
 
+pub(crate) mod act;
 pub(crate) mod coordinator;
 #[cfg(feature = "test-crash-barriers")]
 pub(crate) mod crash_barrier;
@@ -36,8 +37,6 @@ mod live_tests;
 pub(crate) use execute::start_execution;
 #[cfg(any(test, feature = "test-utils"))]
 pub use execute::start_turn;
-#[cfg(test)]
-pub(crate) use tools::NoTools;
 pub use tools::ToolExecutor;
 pub(crate) use tools::default_tool_executor;
 #[cfg(any(test, feature = "test-utils"))]

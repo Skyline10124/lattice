@@ -3,6 +3,7 @@
 
 use super::*;
 use lattice_local::{LocalClient, new_session_id, new_turn_id};
+use std::os::unix::fs::PermissionsExt;
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), future)
@@ -25,7 +26,6 @@ async fn backend() -> (
         Some(dir.path().into()),
         "test-build".to_owned(),
         vec![include_bytes!("test_root.der").to_vec()],
-        Arc::new(crate::turn::NoTools),
     );
     let server = backend.clone();
     let task = tokio::spawn(async move {
@@ -109,6 +109,26 @@ async fn configure_sorts_node_names_and_preserves_them_on_rejection() {
         .await
         .unwrap();
     assert_eq!(created.head.node_names, ["lancet", "notes"]);
+    let nodes_path = dir.path().join(".lattice/nodes.toml");
+    for (config, node_names, expected) in [
+        ("default = ['notes']", None, vec!["notes"]),
+        ("损坏", Some(vec![]), vec![]),
+    ] {
+        std::fs::write(&nodes_path, config).unwrap();
+        std::fs::set_permissions(&nodes_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reply = client
+            .configure(ConfigureRequest {
+                session: ConfigureSession::New(new_session_id()),
+                workspace: workspace.clone(),
+                agent: Some(AgentName::parse("modeless").unwrap()),
+                model: None,
+                effort: None,
+                node_names,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.head.node_names, expected);
+    }
 
     let error = client
         .configure(ConfigureRequest {

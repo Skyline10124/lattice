@@ -14,13 +14,14 @@ lattice-agent = { workspace = true }
 lattice-context = { workspace = true }
 lattice-conversation = { workspace = true }
 lattice-cxp = { workspace = true }
+lattice-cxp-gateway = { workspace = true }
 lattice-ipc = { workspace = true }
 lattice-llm = { workspace = true }
 lattice-profile = { workspace = true }
 lattice-redact = { workspace = true }
 lattice-session = { workspace = true }
 lattice-store = { workspace = true }
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 # 崩溃屏障需要线程定向的 `raise(SIGSTOP)`，只随 `test-crash-barriers` 引入。
 libc = { workspace = true, optional = true }
 serde = { workspace = true }

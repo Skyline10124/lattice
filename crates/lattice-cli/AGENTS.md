@@ -38,6 +38,7 @@
 - 前端连接已经运行的后台，不自动启动后台。
 - 工作区路径原样发送 `current_dir()`，规范化与校验交给后台。
 - API key 与 IM 机器人凭据只从无回显终端或标准输入读取，不出现在命令行参数、日志、错误与标准输出中，见[凭据命令](../../docs/architecture/llm/credentials.md#凭据命令)。
+- `--nodes` 只拆分名单，空字符串清空名单，名字校验由后台负责。
 - `--model` 与 `--effort` 在前端只校验语法，取值是否可用由后台判定。
 - 本 crate 之外：全屏交互界面由 `lattice-tui` 负责；客户端连接、观察与日志初始化由 `lattice-local` 负责；IPC 分帧与线上类型由 `lattice-ipc` 负责；配置、凭据与持久 Turn 执行由后台负责；全系统黑盒验收由 `lattice-system-harness` 负责。
 

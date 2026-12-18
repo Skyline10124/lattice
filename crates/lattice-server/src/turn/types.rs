@@ -32,8 +32,8 @@ pub struct RunTurnRequest {
     pub expected_settings: Option<SettingsVersion>,
     pub expected_position: Option<NodeId>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
-    /// 注入本轮工具执行器；未指定时使用默认生产实现（或 `test-fake-tools` 环境变量选择）。
-    pub tools: Option<Arc<dyn super::tools::ToolExecutor>>,
+    /// 注入本轮工具执行器。
+    pub tools: Arc<dyn super::tools::ToolExecutor>,
     /// 注入客户端、协议及最终模型的可用档位，由测试提供能力来源。
     #[cfg(any(test, feature = "test-utils"))]
     pub test_llm: Option<(

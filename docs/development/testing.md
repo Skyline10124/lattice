@@ -39,6 +39,7 @@ flowchart LR
     B["已构建的 lattice 与 lattice-daemon 二进制"] --> D
     D -->|公开 CLI、Local IPC 或 PTY| P["产品路径"]
     P -->|正式 provider 协议| F["本地 fake LLM"]
+    P -->|CXP v2| N["本地假 CXP 节点"]
     P -->|文件操作| W["场景工作区"]
     P -->|输出与退出状态| A["断言与证据记录"]
     W -->|可观察文件状态| A
@@ -65,7 +66,8 @@ LATTICE_BIN 或 LATTICE_DAEMON_BIN 未设置、路径不存在、不能规范化
 
 ### 假工具与故障注入
 
-- 生产二进制不暴露内置工具，测试 feature 只定义在 `lattice-server`。需要工具循环的场景配合开启 `lattice-server/test-fake-tools` 构建的 `lattice-daemon` 二进制与 harness 的 `fake-tools` feature，在后台首次启动前经 `ScenarioWorld::set_env("LATTICE_TEST_TOOLS", ...)` 传入逗号分隔的工具名启用假执行器。
+- [`act` 场景](../../crates/lattice-system-harness/tests/direct_cxp/main.rs)使用无测试 feature 的后台、同一构建的 `lattice-act` 和场景内的[假 CXP 节点](../../crates/lattice-system-harness/tests/direct_cxp/node.rs)。假节点通过场景主目录下的套接字收发 CXP v2 帧，按请求控制回复和断连，供场景观察调用与结算。
+- 需要假执行器的场景配合开启 `lattice-server/test-fake-tools` 构建的 `lattice-daemon` 二进制与 harness 的 `fake-tools` feature，在后台首次启动前经 `ScenarioWorld::set_env("LATTICE_TEST_TOOLS", ...)` 传入逗号分隔的工具名启用假执行器。
 - 崩溃、调度交错与模拟错误由后台 feature `test-crash-barriers`（转发 `lattice-session/test-crash-barriers`）插桩，钩子只在这个 feature 下编译；构建被测后台时显式开启 `lattice-server/test-crash-barriers`，harness 用 `crash-barriers` feature 启用对应场景。
 
 | 插桩 | 作用 |
@@ -128,7 +130,7 @@ LATTICE_BIN 或 LATTICE_DAEMON_BIN 未设置、路径不存在、不能规范化
 
 ### 构建被测产物
 
-安装脚本场景从 `lattice-daemon` 所在目录取 `lattice-act`。`lattice-act` 使用[独立工作区](../architecture/crates.md#组件与依赖关系)，须单独调用 Cargo，指定与主工作区相同的 target 目录。以下命令使用默认的 `target/`。
+后台与安装脚本场景都从 `lattice-daemon` 所在目录取 `lattice-act`。`lattice-act` 使用[独立工作区](../architecture/crates.md#组件与依赖关系)，须单独调用 Cargo，指定与主工作区相同的 target 目录。以下命令使用默认的 `target/`。
 
 ```sh
 # 调试构建，并导出被测前后台二进制与失败 bundle 目录的绝对路径

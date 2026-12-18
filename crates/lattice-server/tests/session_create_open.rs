@@ -8,6 +8,37 @@ use lattice_server::{RunTurnRequest, SessionApi, TurnAcceptance, TurnCompletion,
 use lattice_session::store::{EffectiveProfile, PublicTurnOutcome, SessionSettings, SessionStore};
 use std::sync::Arc;
 
+struct EmptyTools;
+
+#[async_trait::async_trait]
+impl lattice_server::ToolExecutor for EmptyTools {
+    async fn open_turn(
+        &self,
+        _: lattice_conversation::SessionId,
+        _: &[String],
+    ) -> Result<Box<dyn lattice_server::TurnTools>, lattice_server::ApiError> {
+        Ok(Box::new(Self))
+    }
+}
+
+#[async_trait::async_trait]
+impl lattice_server::TurnTools for EmptyTools {
+    fn specs(&self) -> &[lattice_server::ToolSpec] {
+        &[]
+    }
+    async fn execute(
+        &self,
+        _: lattice_session::store::StartedInvocation,
+        _: &str,
+        _: serde_json::Value,
+        _: lattice_server::Subcalls,
+        _: Arc<std::sync::atomic::AtomicBool>,
+        _: tokio::time::Instant,
+    ) -> lattice_conversation::ToolOutcome {
+        unreachable!("空目录没有可执行的工具")
+    }
+}
+
 #[tokio::test]
 async fn first_acceptance_reopen_preserves_identity_without_observers_or_configuration() {
     let state = tempfile::tempdir().unwrap();
@@ -82,7 +113,7 @@ async fn first_acceptance_reopen_preserves_identity_without_observers_or_configu
         expected_settings: None,
         expected_position: None,
         cancel_flag: None,
-        tools: None,
+        tools: Arc::new(EmptyTools),
         test_llm: Some((
             llm.clone(),
             lattice_session::store::AttemptProtocol::ChatCompletions,

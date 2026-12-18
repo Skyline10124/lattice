@@ -37,6 +37,7 @@ flowchart LR
     LOCAL --> CTX["lattice-context"]
     LOCAL --> CONV["lattice-conversation"]
     SERVER --> CXP
+    SERVER --> GATEWAY
     SERVER --> IPC
     SERVER --> STORE
     SERVER --> REDACT
@@ -64,7 +65,7 @@ flowchart LR
 | [`lattice-act`](../../crates/lattice-act/src/main.rs) | 单次命令的 CXP 挂载、Starlark 全局环境与打印缓冲 | 生成说明、静态检查、求值、管道子调用、内存与系统调用限制 | 纯二进制，使用 `lattice-cxp` 的[脚本管道](cxp/act.md#进程接口) |
 | [`lattice-ipc`](../../crates/lattice-ipc/src/lib.rs) | 本地 IPC 的请求、响应、登录帧、视图、状态与错误类型，模型与凭据展示类型，版本无关的控制停机帧，`PROTOCOL_VERSION` 与线上形状基线 | 单帧上限与魔数校验，版本不兼容时报出双方协议号与对端进程号，本机身份、对端与目录权限核验，提交前的帧长计算 | 根模块显式重导出的协议与展示类型，以及线上消息引用的领域只读值类型；唯一公开子模块 `ipc` 提供帧读写与核验入口 |
 | [`lattice-local`](../../crates/lattice-local/src/lib.rs) | 客户端句柄（`LocalClient`、`LocalTurn`）、登录客户端与授权链接包装 | 连接已经运行的后台，提交、取消与回执交接，观察流与空闲判定，跨版本停止更旧后台，请求身份生成，提交前本地预检，日志初始化 | 扁平的显式重导出门面；前端经 `LocalTurn` 观察会话，不接触 IPC 帧 |
-| [`lattice-server`](../../crates/lattice-server/src/lib.rs) | 实例锁与监听端点、`Backend` 与 `Owner` 运行态、组件托管器、进程内服务门面 `Service`、IM 平台凭据存储、会话门面与 `TurnCoordinator` | 后台准入与有界停机、IPC 与进程内共用的操作分发、组件挂载与重新挂载、会话与 Turn 协调、工作区路径解析与项目绑定、错误映射与展示类型转换 | 见下文的公开面 |
+| [`lattice-server`](../../crates/lattice-server/src/lib.rs) | 实例锁与监听端点、`Backend` 与 `Owner` 运行态、组件托管器、进程内服务门面 `Service`、IM 平台凭据存储、会话门面与 `TurnCoordinator` | 后台准入与有界停机、IPC 与进程内共用的操作分发、组件挂载与重新挂载、会话与 Turn 协调、[`act` 执行器](cxp/executor.md)、工作区路径解析与项目绑定、错误映射与展示类型转换 | 见下文的公开面 |
 | [`lattice-redact`](../../crates/lattice-redact/src/lib.rs) | 无持久状态；脱敏器 `Redactor` 与策略类型 | 已知凭据替换、形状规则与单行规整，见[文本脱敏与诊断规整](sanitization.md) | `Redactor`、策略类型与规整函数 |
 | [`lattice-im`](../../crates/lattice-im/src/lib.rs) | 网关实例、平台身份键、相册收集、私有台账与确认游标 | 读取 IM 配置与凭据，台账的打开、升级与相位维护，Telegram 私聊接入、下载核验、回复与停机排空，见[IM 网关](im.md) | 网关构造与初始化入口、台账格式查询与升级，只供 `lattice-daemon` 使用 |
 | [`lattice-daemon`](../../crates/lattice-daemon/src/main.rs) | 启动参数、宿主生命周期回调、systemd 通知、IM 组件宿主与配置目录监视 | 启动参数校验、信号监听、组件注册、就绪与停机通知、进程退出码映射，实例锁保持到进程退出 | 纯二进制，不提供库目标，不定义测试转发 feature |
@@ -82,7 +83,7 @@ flowchart LR
 
 | 类型类别 | 定义与持有者 | 跨边界传递规则 |
 | --- | --- | --- |
-| 构建期版本号与构建身份 | `lattice-cli`、`lattice-daemon` 与 `lattice-act` 的 `build.rs`，共用 `crates/build_info.rs` | 只由三个二进制的构建脚本生成，库 crate 不读取。版本为 `alpha-<提交者 UTC 日期>`；身份为提交号前 12 位，工作区有本地改动时加 `+dirty`（只表示存在本地改动，不区分改动内容），取不到时为 `未知`。`lattice-act --build-id` 输出构建身份。`lattice-daemon` 把身份交给后台，由 `DaemonStatus.build_id` 报出；`lattice-cli` 在 `restart` / `install` 后比较，提示规则见[实现模块与公开操作](session/operations.md#实现模块与公开操作) |
+| 构建期版本号与构建身份 | `lattice-cli`、`lattice-daemon` 与 `lattice-act` 的 `build.rs`，共用 `crates/build_info.rs` | 只由三个二进制的构建脚本生成，库 crate 不自行推导。版本为 `alpha-<提交者 UTC 日期>`；身份为提交号前 12 位，工作区有本地改动时加 `+dirty`（只表示存在本地改动，不区分改动内容），取不到时为 `未知`。`lattice-act --build-id` 输出构建身份。`lattice-daemon` 把身份交给后台，供 [`act` 执行器核对](cxp/executor.md#启动与开轮)并由 `DaemonStatus.build_id` 报出；`lattice-cli` 在 `restart` / `install` 后比较，提示规则见[实现模块与公开操作](session/operations.md#实现模块与公开操作) |
 | 本地 IPC 协议号 | `lattice-ipc` | 前后台二进制的 `--version` 与 `DaemonStatus.protocol_version` 读取同一来源 |
 | 支持的会话库格式号 | `lattice-session`，经 `lattice-server` 转交 | `lattice-daemon --version` 与 `DaemonStatus.store_format_version` 读取同一来源；显示二进制支持的格式，不读取磁盘上的会话库 |
 | IPC 请求、响应、登录帧与传输材料 | `lattice-ipc` | `lattice-local` 与 `lattice-server` 只在内部使用，不放进各自的公开门面 |

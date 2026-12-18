@@ -8,7 +8,7 @@
 | --- | --- |
 | `src/lib.rs` | `TuiOptions` 与 `run` 入口 |
 | `src/app.rs` | 主事件循环 |
-| `src/session.rs` | 启动时创建或打开会话，把对话条目转换为显示块 |
+| `src/session.rs` | 启动时创建或打开会话，传递 Agent 与 CXP 节点名单，把对话条目转换为显示块 |
 | `src/connection.rs` | 回执、会话头、异常与结局到状态消息的转换 |
 | `src/blocks.rs` | 显示块列表与原位更新 |
 | `src/input.rs` | 输入区、图片粘贴、按键与输入历史 |

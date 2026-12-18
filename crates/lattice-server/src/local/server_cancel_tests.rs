@@ -187,7 +187,6 @@ async fn backend_with_roots(
                     Some(home),
                     "test-build".to_owned(),
                     roots,
-                    Arc::new(crate::turn::NoTools),
                 );
                 Arc::get_mut(&mut backend)
                     .expect("unshared test backend")
@@ -2078,12 +2077,7 @@ async fn serve_configured(
         (layout.clone(), layout.clone(), dir.path().to_path_buf());
     let serving = tokio::spawn(async move {
         let exit = serve_with_backend(serving_layout, drain_timeout, stop_rx, move || {
-            let mut backend = Backend::with_tools(
-                backend_layout,
-                Some(home),
-                "test-build".to_owned(),
-                crate::turn::default_tool_executor(),
-            );
+            let mut backend = Backend::new(backend_layout, Some(home), "test-build".to_owned());
             Arc::get_mut(&mut backend)
                 .expect("unshared test backend")
                 .metadata =
@@ -2151,12 +2145,7 @@ async fn serve_holding_lock() -> GatedServe {
             Duration::from_secs(60),
             stop_rx,
             move || {
-                let mut backend = Backend::with_tools(
-                    backend_layout,
-                    Some(home),
-                    "test-build".to_owned(),
-                    crate::turn::default_tool_executor(),
-                );
+                let mut backend = Backend::new(backend_layout, Some(home), "test-build".to_owned());
                 Arc::get_mut(&mut backend)
                     .expect("unshared test backend")
                     .metadata = super::super::metadata::MetadataRefresh::without_network();
@@ -2586,12 +2575,7 @@ async fn final_release_and_socket_removal_share_the_shutdown_deadline() {
         Duration::from_secs(60),
         stop_rx,
         move || {
-            let mut backend = Backend::with_tools(
-                backend_layout,
-                Some(home),
-                "test-build".to_owned(),
-                crate::turn::default_tool_executor(),
-            );
+            let mut backend = Backend::new(backend_layout, Some(home), "test-build".to_owned());
             Arc::get_mut(&mut backend)
                 .expect("unshared test backend")
                 .metadata = super::super::metadata::MetadataRefresh::without_network();

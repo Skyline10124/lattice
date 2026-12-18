@@ -102,8 +102,8 @@ flowchart LR
 
    | 方式 | 行为 |
    | --- | --- |
-   | `lattice tui --agent A` | 不带会话时须给 `--agent`（CLI 解析时检查）。生成 `SessionId`，执行 `configure(New)` 创建[草稿会话](../session/concurrency.md#会话状态与草稿清理)，以回复中的会话头作为初始显示 |
-   | `lattice tui S --agent A` | 先核对会话的 `project_path` 与当前项目路径的字节，不一致时报 Conflict（`binding_mismatch`）并写明会话所属的项目；核对通过后执行 `configure(Existing)`（见[计算基准与保存](../session/settings.md#configure-的计算基准与保存)），返回 Busy 时提示该会话正在执行一轮、请稍后再试 |
+   | `lattice tui --agent A [--nodes 名单]` | 不带会话时须给 `--agent`（CLI 解析时检查）。生成 `SessionId`，执行 `configure(New)` 创建[草稿会话](../session/concurrency.md#会话状态与草稿清理)，以回复中的会话头作为初始显示 |
+   | `lattice tui S` 带 `--agent` 或 `--nodes` | 先核对会话的 `project_path` 与当前项目路径的字节，不一致时报 Conflict（`binding_mismatch`）并写明会话所属的项目；核对通过后执行 `configure(Existing)`（见[计算基准与保存](../session/settings.md#configure-的计算基准与保存)），返回 Busy 时提示该会话正在执行一轮、请稍后再试 |
    | `lattice tui S` | 核对项目路径后读取一次会话头作为初始显示，不读取 `log` |
 
    TUI 不自行读取 profile、provider 配置或凭据；profile 错误在 `configure` 时拒绝，凭据与会话模型缺失在提交准入时拒绝，见[配置拒绝的原因](../session/acceptance.md#配置拒绝的原因)。回复中有档位调整时，启动后显示一条 Info 状态消息。

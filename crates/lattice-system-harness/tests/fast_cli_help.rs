@@ -271,6 +271,7 @@ fn fast_cli_help_lists_public_commands() {
                 "--model",
                 "--effort",
                 "<provider>/<model>",
+                "--nodes <名单>",
                 "省略时继承",
                 "off/minimal/low/medium/high/xhigh/max",
             ],
@@ -287,6 +288,7 @@ fn fast_cli_help_lists_public_commands() {
                 "--model",
                 "--effort",
                 "<provider>/<model>",
+                "--nodes <名单>",
                 "省略时继承",
                 "off/minimal/low/medium/high/xhigh/max",
             ],
@@ -349,6 +351,7 @@ fn fast_cli_help_lists_public_commands() {
                 "打开终端交互界面",
                 "用法：lattice tui [选项] [会话ID]",
                 "--agent <Agent>",
+                "--nodes <名单>",
             ],
         ),
     ] {

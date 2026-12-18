@@ -26,7 +26,6 @@ async fn model_query_fetches_only_a_missing_signed_in_account_catalog_and_preser
         Some(home.path().into()),
         "test-build".to_owned(),
         vec![],
-        Arc::new(crate::turn::NoTools),
     );
     let gateway = backend.gateway.as_ref().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));

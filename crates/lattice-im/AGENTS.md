@@ -36,6 +36,7 @@
 
 - 依赖边界见 [Crate 职责与依赖边界](../../docs/architecture/crates.md)：只有 `lattice-daemon` 可以依赖本 crate，由 `cargo xtask crate-boundary` 检查。
 - 构造阶段只读本地配置与凭据，不启动任务、不访问网络，也不触碰上一代实例正在使用的台账。
+- 新话题按 [IM 网关](../../docs/architecture/im.md)传递可选的 CXP 节点名单，名字由后台校验。
 - 本包唯一的 trait 是平台接口 `TelegramIo`，用作测试替身；时钟、存储与后台服务直接使用具体实现。
 - Telegram 把机器人凭据放在请求 URL 中：`reqwest::Error` 先去掉 URL，再经 `ImRedactor` 脱敏，才能进入日志、诊断或回复。
 - 台账只保存身份、相位、绑定与私聊时区偏好；凭据、消息与回复正文、图片字节、轮询游标与草稿编号留在台账之外。

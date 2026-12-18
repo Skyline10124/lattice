@@ -77,7 +77,18 @@ enum Commands {
             value_parser = help::parse_agent_name
         )]
         agent: Option<lattice_local::AgentName>,
+        /// 设置 CXP 节点名单，用逗号分隔，空字符串表示清空
+        #[arg(long, value_name = "名单", value_parser = crate::parse_nodes)]
+        nodes: Option<std::vec::Vec<String>>,
     },
+}
+
+fn parse_nodes(raw: &str) -> Result<Vec<String>, std::convert::Infallible> {
+    Ok(if raw.is_empty() {
+        vec![]
+    } else {
+        raw.split(',').map(str::to_owned).collect()
+    })
 }
 
 fn cli_version() -> &'static str {
@@ -146,6 +157,7 @@ pub(crate) fn option_value_arity(arg: &std::ffi::OsStr) -> usize {
             | "--image"
             | "--session"
             | "--agent"
+            | "--nodes"
             | "--model"
             | "--effort"
             | "--channel"
@@ -292,10 +304,15 @@ async fn run_commands(cli: Cli) -> Result<std::process::ExitCode> {
         Some(Commands::Session { action }) => {
             return session_cmd::run(action, cli.json, cli.verbose).await;
         }
-        Some(Commands::Tui { session_id, agent }) => {
+        Some(Commands::Tui {
+            session_id,
+            agent,
+            nodes,
+        }) => {
             return lattice_tui::run(lattice_tui::TuiOptions {
                 session_id,
                 agent,
+                node_names: nodes,
                 session_dir: session_cmd::default_session_dir(),
                 project_root: std::env::current_dir()?,
             })
@@ -582,13 +599,14 @@ mod tests {
     fn cli_surface_tui_requires_agent_only_without_session() {
         assert!(Cli::try_parse_from(["lattice", "tui"]).is_err());
         assert!(Cli::try_parse_from(["lattice", "tui", "--agent", "coder"]).is_ok());
-        let cli = Cli::try_parse_from(["lattice", "tui", "abcd"]).unwrap();
+        let cli = Cli::try_parse_from(["lattice", "tui", "abcd", "--nodes", ""]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Commands::Tui {
                 session_id: Some(_),
-                agent: None
-            })
+                agent: None,
+                nodes: Some(names),
+            }) if names.is_empty()
         ));
     }
 
@@ -1144,6 +1162,8 @@ mod tests {
                 "abcd",
                 "--channel",
                 "ci/review",
+                "--nodes",
+                "a,b",
                 "--expected-position",
                 "0",
             ]))
@@ -1156,6 +1176,7 @@ mod tests {
                 _ => panic!("预期为 SendArgs"),
             };
             assert_eq!(args.channel.as_str(), "ci/review");
+            assert_eq!(args.nodes.unwrap(), ["a", "b"]);
             assert_eq!(args.expected_position, Some(lattice_local::NodeId(0)));
 
             // 不带 --session 时 --expected-position 必须被 clap 拒绝（退出码 2）。

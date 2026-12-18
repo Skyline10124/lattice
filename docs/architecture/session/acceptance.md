@@ -39,7 +39,7 @@ status: active
 | --- | --- | --- |
 | agent 名、模型、provider、推理档位 | 会话设置；准入时核对模型非空，再由请求网关确认 provider 与模型处于可用状态（见[可用性判定](../llm/models.md#可用性判定)），并严格复核模型支持该推理档位 | 记在 `turn_start` |
 | 系统提示 | 会话设置 | 按摘要写入配置表 |
-| 工具目录 | 工具执行器为本轮打开的目录；生产后台默认的执行器给出空目录，请求不带工具定义（见 [ADR 0009](../../adr/0009-remove-legacy-lancet-tool-executor.md#2-工具执行收窄为-toolexecutor)） | 按工具名排序，每项含名称、不透明的工具身份、描述与规范输入 schema，按摘要写入配置表。回复含目录外的工具名时整批拒绝（`InvalidBatch`） |
+| 工具目录 | [`act` 执行器](../cxp/executor.md#启动与开轮)按会话选用的 CXP 节点准备，名单为空时请求不带工具定义 | 按工具名排序，每项含名称、不透明的工具身份、描述与规范输入 schema，按摘要写入配置表。回复含目录外的工具名时整批拒绝（`InvalidBatch`） |
 | 执行限制 | 会话设置中 profile 的超时与重试次数，以及代码定义的步骤上限 | 秒数与计数记在 `turn_start`；单调时钟 deadline 只在内存中 |
 | 凭据 | `auth.json` | 不冻结：请求网关每次请求时取得，SIWC 的 access token 按需刷新，见[刷新](../llm/credentials.md#刷新) |
 | 输出上限与推理预算 | 模型元数据 | 不冻结：每次请求按当前状态取得，见[元数据的来源与合并](../llm/models.md#元数据的来源与合并) |
@@ -53,7 +53,7 @@ status: active
 
 | 项 | 来源 |
 | --- | --- |
-| 配置目录 | 后台环境中的 `$HOME/.lattice`；其中有 `providers.toml`、`auth.json`、`cache/`、`agents/`，以及 IM 组件使用的 `im/config.toml` 与 `im/auth.json`（见[IM 网关](../im.md)） |
+| 配置目录 | 后台环境中的 `$HOME/.lattice`；其中有 `providers.toml`、`auth.json`、`cache/`、`agents/`、[默认名单](../cxp/gateway.md#默认名单) `nodes.toml` 和存放 `<名字>.sock` 的节点套接字目录 `nodes/`，以及 IM 组件使用的 `im/config.toml` 与 `im/auth.json`（见[IM 网关](../im.md)） |
 | agents 目录 | 项目内的 `.lattice/agents` 与配置目录下的 `agents`，查找顺序见[configure 的计算基准与保存](settings.md#configure-的计算基准与保存)；没有其他覆盖方式 |
 | TLS 根证书 | 平台根证书，按 `rustls-native-certs` 的规则从后台环境加载，所以 `SSL_CERT_FILE`、`SSL_CERT_DIR` 有效 |
 
@@ -70,8 +70,8 @@ status: active
 
 配置错误按发生时点分两处拒绝，用户由此知道该改哪里。配置由后台读取，报错面向配置的主人，所以后台把原始诊断脱敏后带回前端；同一问题在 CLI 与 TUI 中给出同一句说明，`kind` 为 `bad_request`，CLI 退出 2。
 
-- **`configure` 时拒绝**：profile 查找失败、全局 `agents` 权限不符、出现未知或禁止的顶层节（如 `[lancet]`、`[tools]`）、TOML 解析与字段错误（给出文件路径、节名与字段名）、`[agent].name` 与所选不一致、系统提示文件缺失或超限、`providers.toml` 与模型元数据解析失败，[档位规则](settings.md#档位规则)拒绝，以及 `node_names` 的名字写法不合规则、名字重复或超过 16 个。
-- **提交时拒绝**：会话设置中的模型为空，`providers.toml` 或 `auth.json` 解析失败，provider 与模型不可用（未声明、未录入 key、未登录或配置无效），没有可用根证书而端点是 https，全局配置或元数据变更后模型不再支持会话设置中的推理档位（来源注明 `(from session settings)`），以及当前路径历史或本轮输入含图片而目标模型明确不支持图片。
+- **`configure` 时拒绝**：profile 查找失败、全局 `agents` 权限不符、出现未知或禁止的顶层节（如 `[lancet]`、`[tools]`）、TOML 解析与字段错误（给出文件路径、节名与字段名）、`[agent].name` 与所选不一致、系统提示文件缺失或超限、`providers.toml` 与模型元数据解析失败，[档位规则](settings.md#档位规则)拒绝，以及 `node_names` 的名字写法不合规则、名字重复、超过 16 个或读取新会话的默认名单失败。
+- **提交时拒绝**：会话设置中的模型为空，`providers.toml` 或 `auth.json` 解析失败，provider 与模型不可用（未声明、未录入 key、未登录或配置无效），没有可用根证书而端点是 https，全局配置或元数据变更后模型不再支持会话设置中的推理档位（来源注明 `(from session settings)`），以及当前路径历史或本轮输入含图片而目标模型明确不支持图片。选用 CXP 节点时，`lattice-act` 缺失、构建身份不符、[挂载核对](../cxp/gateway.md#开轮)或说明渲染失败、开轮准备超过 10 秒，也在接受前拒绝。
 
 说明经 [`lattice-redact`](../sanitization.md#规则) 脱敏：`auth.json` 中的凭据值（不足 8 个字符的短值除外）与常见密钥形状都替换为 `[REDACTED]`。说明是一行文字，超长截断；TOML 解析错误给出路径、行号与解析器的描述，不附源码行。输入超限或无法解析、首步请求超过本地预算、持久配置校验失败等其他拒绝，保持各自的固定文本。
 

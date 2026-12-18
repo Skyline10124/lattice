@@ -17,7 +17,7 @@ status: active
 | 托管组件槽位 | 后台按组件名（`"im"`）维护的挂载状态、运行实例与重新挂载协调 | `lattice-server` | 后台就绪后完成初始挂载；运行期响应 IPC 或配置变化重新挂载；停机时统一收尾 |
 | IM 网关实例 | 读取配置与凭据后构造、打开台账后进入运行的平台接入循环 | `lattice-im` | 构造阶段只读本地文件；初始化阶段打开并校验台账，不访问网络；运行阶段轮询、收集相册、下载、恢复与回复；收到停止信号时排空全部子任务后退出 |
 | IM 配置目录监视 | 对 `<config_dir>/im` 目录的 `inotify` 监视 | `lattice-daemon` | 每次成功准备目录时重建；目录被删除或移走后失效，下次重新挂载时恢复 |
-| IM 配置文件 | `<config_dir>/im/config.toml`：平台启用表、发送者白名单、默认工作区与默认 agent | 用户维护，网关只读 | 构造实例时读取并校验，实例运行期间不变 |
+| IM 配置文件 | `<config_dir>/im/config.toml`：平台启用表、发送者白名单、默认工作区、默认 agent 和可选的 CXP 节点名单 | 用户维护，网关只读 | 构造实例时读取并校验，实例运行期间不变 |
 | 平台凭据存储 | `<config_dir>/im/auth.json`，保存各平台访问密钥 | `lattice-server` | 按需读取；更新时串行写入并原子替换 |
 | 身份键 | 带小写平台前缀的发送者、对话与入站事件标识（如 `tg:12345`） | `lattice-im` | 平台原始标识在平台边界转换，贯穿授权、相册、绑定、台账与草稿 |
 | 相册收集器 | 每个对话当前开放的相册缓冲与近期已闭合的相册标识 | `lattice-im` | 只在当前实例内存中；收集期间不确认平台更新，闭合后入队 |
@@ -99,12 +99,15 @@ status: active
         allowed_senders: 整数数组（可以为空，空数组拒绝全部发送者）
         workspace: 绝对路径，规范化后必须是真实目录
         agent: 合法的 Agent 名（构造时不检查 profile 是否存在）
+        nodes: 可选的字符串数组
         任一项不满足 -> return InvalidConfiguration
     读取 <config_dir>/im/auth.json 中的 telegram 凭据:
         没有凭据   -> return Unavailable
         读取出错   -> return InvalidConfiguration
         读到凭据   -> return Prepared
 ```
+
+新话题创建会话时，网关把 `[telegram].nodes` 原样传给 `configure(New)` 的 `node_names`，由后台检查名单。省略时使用 [`nodes.toml` 的 `default`](cxp/gateway.md#默认名单)，空数组表示不用节点。已有会话沿用保存的名单。
 
 `im/auth.json` 的结构为 `{"version": 1, "platforms": {"telegram": "<密钥>"}}`：
 
@@ -246,6 +249,6 @@ stateDiagram-v2
 
 - 会话树、Step 节点、图片内容寻址表 `BLOBS`、调用槽位与会话设置的持久权威由 `lattice-session` 与 `lattice-server` 维护（见[会话与 Turn](session/README.md) 与 [私有存储与持久化](storage.md)）；台账不保存对话正文或图片字节，CLI 与 TUI 可在同一含图会话上直接续发。
 - 模型输入模态能力、五种协议含图流式请求编码、本地请求体预算、远端 `HTTP 413` 分类、供应商凭据与用量计费规则由 `lattice-llm` 维护（见[模型接入](llm/README.md)）；`lattice-im` 不直接依赖 `lattice-llm`。
-- 工具目录冻结与调用执行由 `lattice-server` 注入的 `ToolExecutor` 负责。
+- 工具目录冻结与调用执行由后台的 [`act` 执行器](cxp/executor.md)负责。
 - IM 网关不向外部平台发送图片附件回复，也不反向解析入站 Telegram `entities` 为 Markdown，也不处理群组/频道消息及无静态缩略图的动态或视频贴纸、转码为 MP4 的动图、视频、语音、音频与非图片文档；命令菜单仅注册私聊作用域，不注册群组/频道作用域或多语言菜单。
 - systemd user service 安装、后台实例单例锁与 TUI 交互分别由 `lattice-cli`、`lattice-server` 与 `lattice-tui` 维护（见 [Crate 职责与依赖边界](crates.md) 与 [TUI 交互与视觉](tui/README.md)）。

@@ -818,6 +818,7 @@ fn configure_before_first_view_confirm_preserves_initial_expected_position() {
     let root = tempfile::tempdir().unwrap();
     let unused = lattice_local::AgentName::parse("unused").unwrap();
     let options = TuiOptions {
+        node_names: None,
         session_id: Some(SESSION.into()),
         agent: Some(unused),
         session_dir: root.path().join("history"),
@@ -1635,6 +1636,7 @@ impl Harness {
         let root = tempfile::tempdir().unwrap();
         let unused = lattice_local::AgentName::parse("unused").unwrap();
         let options = TuiOptions {
+            node_names: None,
             session_id: Some(SESSION.into()),
             agent: Some(unused),
             session_dir: root.path().join("history"),
@@ -2647,6 +2649,7 @@ async fn readonly_open_rejects_mismatched_project_path_before_watch() {
     let current = tempfile::tempdir().expect("创建当前工作区临时目录");
     let workspace = std::fs::canonicalize(current.path()).expect("解析当前工作区");
     let options = crate::TuiOptions {
+        node_names: None,
         session_id: Some("abcd".into()),
         agent: None,
         session_dir: current.path().join("state"),
@@ -2839,6 +2842,7 @@ async fn submit_before_first_watch_head_carries_startup_head_version() {
         _ => Reply::Never,
     });
     let options = crate::TuiOptions {
+        node_names: None,
         session_id: Some(SESSION.into()),
         agent: None,
         session_dir: dir.path().join("state"),
@@ -2915,6 +2919,7 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
         _ => Reply::Never,
     });
     let new_opts = crate::TuiOptions {
+        node_names: Some(vec!["notes".into()]),
         session_id: None,
         agent: Some(lattice_local::AgentName::parse("coder").unwrap()),
         session_dir: dir.path().join("state"),
@@ -2929,6 +2934,7 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
     let cfg_req = &requests(&seen, "configure").next().unwrap()["request"];
     assert!(cfg_req["session"].get("new").is_some());
     assert_eq!(cfg_req["agent"], json!("coder"));
+    assert_eq!(cfg_req["node_names"], json!(["notes"]));
     let local = err.downcast_ref::<LocalError>().expect("保持 LocalError");
     assert!(local.message.contains("agent profile missing"));
 
@@ -2956,7 +2962,7 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
     assert_eq!(created_ctx.initial_head.agent.as_str(), "coder");
     assert!(created_ctx.initial_adjustment.is_some());
 
-    // 3. `lattice tui S --agent A` 遇到 Busy 时写明会话正在执行一轮、稍后再试，并退出。
+    // 3. 打开已有会话并指定 Agent 或节点名单，遇到 Busy 时写明会话正在执行一轮、稍后再试，并退出。
     let raw_cwd = std::os::unix::ffi::OsStrExt::as_bytes(workspace.as_os_str()).to_vec();
     let busy_peer = Peer::start(move |r| match r["operation"].as_str() {
         Some("resolve_session") => Reply::Now(json!({
@@ -2975,34 +2981,43 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
         ))),
         _ => Reply::Never,
     });
-    let existing_agent_opts = crate::TuiOptions {
-        session_id: Some("11111111".into()),
-        agent: Some(lattice_local::AgentName::parse("reviewer").unwrap()),
-        session_dir: dir.path().join("state"),
-        project_root: workspace.clone(),
-    };
-    let busy_err =
-        match crate::session::open_or_create(&existing_agent_opts, &workspace, &busy_peer.client)
-            .await
-        {
-            Ok(_) => panic!("已有会话 configure Busy 必须以启动错误退出"),
-            Err(err) => err,
+    for (i, (agent, node_names)) in [
+        (
+            Some(lattice_local::AgentName::parse("reviewer").unwrap()),
+            None,
+        ),
+        (None, Some(vec![])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let options = crate::TuiOptions {
+            node_names: node_names.clone(),
+            session_id: Some("11111111".into()),
+            agent,
+            session_dir: dir.path().join("state"),
+            project_root: workspace.clone(),
         };
-    let seen = busy_peer.wait(|s| count(s, "configure") == 1).await;
-    assert_eq!(count(&seen, "watch"), 0);
-    assert_eq!(
-        requests(&seen, "configure").next().unwrap()["request"]["session"],
-        json!({"existing": sid()})
-    );
-    let busy_local = busy_err
-        .downcast_ref::<LocalError>()
-        .expect("保持 LocalError");
-    assert_eq!(busy_local.kind, LocalErrorKind::Busy);
-    assert!(
-        busy_local.message.contains("正在执行一轮") && busy_local.message.contains("稍后再试"),
-        "Busy 错误应说明会话正在执行一轮、稍后再试：{}",
-        busy_local.message
-    );
+        let busy_err =
+            match crate::session::open_or_create(&options, &workspace, &busy_peer.client).await {
+                Ok(_) => panic!("已有会话 configure Busy 必须以启动错误退出"),
+                Err(err) => err,
+            };
+        let seen = busy_peer.wait(|s| count(s, "configure") == i + 1).await;
+        assert_eq!(count(&seen, "watch"), 0);
+        let request = &requests(&seen, "configure").nth(i).unwrap()["request"];
+        assert_eq!(request["session"], json!({"existing": sid()}));
+        assert_eq!(request["node_names"], json!(node_names));
+        let busy_local = busy_err
+            .downcast_ref::<LocalError>()
+            .expect("保持 LocalError");
+        assert_eq!(busy_local.kind, LocalErrorKind::Busy);
+        assert!(
+            busy_local.message.contains("正在执行一轮") && busy_local.message.contains("稍后再试"),
+            "Busy 错误应说明会话正在执行一轮、稍后再试：{}",
+            busy_local.message
+        );
+    }
 }
 
 #[tokio::test]

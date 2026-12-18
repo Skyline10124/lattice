@@ -23,6 +23,7 @@ use std::path::PathBuf;
 pub struct TuiOptions {
     pub session_id: Option<String>,
     pub agent: Option<lattice_local::AgentName>,
+    pub node_names: Option<Vec<String>>,
     pub session_dir: PathBuf,
     pub project_root: PathBuf,
 }

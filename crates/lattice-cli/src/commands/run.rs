@@ -369,6 +369,7 @@ async fn configure_session_if_needed(
     agent: Option<AgentName>,
     model: Option<ModelRef>,
     effort: Option<Effort>,
+    node_names: Option<Vec<String>>,
     turn_id: TurnId,
     signal: &mut tokio::signal::unix::Signal,
     state: &mut RunRenderState,
@@ -387,7 +388,7 @@ async fn configure_session_if_needed(
         agent,
         model,
         effort,
-        node_names: None,
+        node_names,
     };
     let configure_result = configure_once_or_interrupt(api, configure_req, signal).await;
     render_update(
@@ -511,7 +512,11 @@ pub(super) async fn run_session_prompt_with_io(
     }
     let configure_session = if args.session_id.is_none() {
         Some(ConfigureSession::New(session_id))
-    } else if args.agent.is_some() || args.model.is_some() || args.effort.is_some() {
+    } else if args.nodes.is_some()
+        || args.agent.is_some()
+        || args.model.is_some()
+        || args.effort.is_some()
+    {
         Some(ConfigureSession::Existing(session_id))
     } else {
         None
@@ -523,6 +528,7 @@ pub(super) async fn run_session_prompt_with_io(
         args.agent,
         args.model,
         args.effort,
+        args.nodes,
         id,
         &mut signal,
         &mut state,
@@ -621,6 +627,7 @@ pub(super) async fn run_session_trigger_with_io(
         args.agent,
         args.model,
         args.effort,
+        None,
         id,
         &mut signal,
         &mut state,

@@ -36,15 +36,12 @@ pub(super) fn happy_events() -> Vec<ScriptEvent> {
         },
     ]
 }
-struct StaticTestTools {
+pub(super) struct StaticTestTools {
     specs: Vec<crate::ToolSpec>,
 }
 
 impl StaticTestTools {
-    fn from_names(names: &[&str]) -> Arc<dyn crate::ToolExecutor> {
-        if names.is_empty() {
-            return Arc::new(crate::turn::NoTools);
-        }
+    pub(super) fn from_names(names: &[&str]) -> Arc<dyn crate::ToolExecutor> {
         Arc::new(Self {
             specs: names
                 .iter()
@@ -144,7 +141,7 @@ pub(super) fn setup_fixture(llm: Arc<dyn LlmClient>, enabled_tools: &[&str]) -> 
         expected_settings: None,
         expected_position: None,
         cancel_flag: None,
-        tools: Some(StaticTestTools::from_names(enabled_tools)),
+        tools: StaticTestTools::from_names(enabled_tools),
         test_llm: Some((
             llm,
             lattice_session::store::AttemptProtocol::ChatCompletions,

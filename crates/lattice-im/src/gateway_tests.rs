@@ -7,7 +7,7 @@
 use std::{
     collections::VecDeque,
     ffi::OsStr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
@@ -860,13 +860,17 @@ impl ImTestHarness {
         let home_dir = dir.path().to_path_buf();
         let config_dir = home_dir.join(".lattice");
         let agent_path = config_dir.join("agents/local-test/agent.toml");
-        std::fs::create_dir_all(agent_path.parent().unwrap()).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(agent_path.parent().unwrap())
+            .unwrap();
         std::fs::write(
             &agent_path,
             "schema_version = 1\n[agent]\nname = 'local-test'\nmodel = 'local/local-test'\n[prompt]\nsystem = 'test'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(agent_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let cfg_priv = PrivateDirectory::open_or_create(&config_dir).unwrap();
         cfg_priv
@@ -1027,6 +1031,56 @@ impl ImTestHarness {
                 .as_bytes(),
             )
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn new_topic_uses_telegram_nodes_or_session_defaults() {
+    for (nodes, expected) in [
+        ("", vec!["local"]),
+        ("nodes=[]", vec![]),
+        ("nodes=['notes']", vec!["notes"]),
+    ] {
+        let harness = ImTestHarness::start(&[ALLOWED_UID]).await;
+        let nodes_path = harness.config_dir.join("nodes.toml");
+        std::fs::write(&nodes_path, "default=['local']").unwrap();
+        std::fs::set_permissions(nodes_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = harness.config_dir.join("im/config.toml");
+        let base = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(config, format!("{base}{nodes}")).unwrap();
+        // 会话配置成功后让提交停在模型检查，单独核对新话题保存的名单。
+        std::fs::write(
+            harness.config_dir.join("agents/local-test/agent.toml"),
+            "schema_version=1\n[agent]\nname='local-test'\n[prompt]\nsystem='test'",
+        )
+        .unwrap();
+        let io = Arc::new(FakeTelegramIo::default());
+        let (stop, task) = harness.spawn_gateway(io.clone());
+        io.push_updates(vec![private_text_update(
+            100,
+            PRIVATE_CHAT_ID,
+            ALLOWED_UID,
+            "新话题",
+        )]);
+        io.wait_message_count(1).await;
+        let _ = stop.send(());
+        bounded(task).await.unwrap().unwrap();
+        let ledger = Ledger::open_and_prune(
+            harness.layout.clone(),
+            Utc::now(),
+            TELEGRAM_REDELIVERY_WINDOW,
+        )
+        .await
+        .unwrap();
+        let session = ledger
+            .bound_session(&chat_key_from_id(PRIVATE_CHAT_ID))
+            .await
+            .unwrap();
+        assert_eq!(
+            harness.service.head(session).await.unwrap().node_names,
+            expected
+        );
+        harness.shutdown().await;
     }
 }
 
