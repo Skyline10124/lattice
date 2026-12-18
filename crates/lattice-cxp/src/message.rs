@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -222,15 +223,25 @@ pub enum Response {
     },
 }
 
-/// 已核对形状的节点目录。摘要与环境简述在各自的类型边界校验。
+/// 单次目录回复。节点发送完整索引，接收端在解码时核对索引。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DescribeOk {
+    #[serde(flatten)]
+    catalog: Catalog,
+    skills: Vec<SkillEntry>,
+}
+
+/// 启动时校验的静态目录。各次回复共享同一份不可变数据。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Catalog(Arc<CatalogFields>);
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct CatalogFields {
     catalog_digest: CatalogDigest,
     environment_summary: EnvironmentSummary,
     private_paths: Vec<PathBuf>,
     ops: Vec<OpDecl>,
     records: Vec<RecordDecl>,
-    skills: Vec<SkillEntry>,
 }
 
 fn check_identifier(name: &str) -> Result<(), ValidationError> {
@@ -260,14 +271,13 @@ fn check_type(mut ty: &Ty, records: &BTreeSet<&str>) -> Result<(), ValidationErr
     Ok(())
 }
 
-impl DescribeOk {
+impl Catalog {
     pub fn new(
         catalog_digest: CatalogDigest,
         environment_summary: EnvironmentSummary,
         private_paths: Vec<PathBuf>,
         ops: Vec<OpDecl>,
         records: Vec<RecordDecl>,
-        skills: Vec<SkillEntry>,
     ) -> Result<Self, ValidationError> {
         for path in &private_paths {
             if !valid_path(path) {
@@ -313,7 +323,51 @@ impl DescribeOk {
                 ReturnType::Unit | ReturnType::Result { ok: None } => {}
             }
         }
-        if json_len_within(&skills, MAX_SKILLS_BYTES)
+        Ok(Self(Arc::new(CatalogFields {
+            catalog_digest,
+            environment_summary,
+            private_paths,
+            ops,
+            records,
+        })))
+    }
+
+    pub fn digest(&self) -> &CatalogDigest {
+        &self.0.catalog_digest
+    }
+
+    pub fn environment_summary(&self) -> &EnvironmentSummary {
+        &self.0.environment_summary
+    }
+
+    pub fn private_paths(&self) -> &[PathBuf] {
+        &self.0.private_paths
+    }
+
+    pub fn ops(&self) -> &[OpDecl] {
+        &self.0.ops
+    }
+
+    pub fn records(&self) -> &[RecordDecl] {
+        &self.0.records
+    }
+}
+
+impl DescribeOk {
+    pub fn new(catalog: Catalog, skills: Vec<SkillEntry>) -> Self {
+        Self { catalog, skills }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn skills(&self) -> &[SkillEntry] {
+        &self.skills
+    }
+
+    fn check_skills(&self) -> Result<(), ValidationError> {
+        if json_len_within(&self.skills, MAX_SKILLS_BYTES)
             .map_err(|err| ValidationError(format!("技能索引序列化失败：{err}")))?
             .is_none()
         {
@@ -321,50 +375,16 @@ impl DescribeOk {
                 "技能索引超过 {MAX_SKILLS_BYTES} 字节"
             )));
         }
-        for skill in &skills {
-            if !environment_summary
-                .handles()
-                .iter()
-                .any(|h| h.name == skill.handle)
-            {
+        let handles = self.catalog.environment_summary().handles();
+        for skill in &self.skills {
+            if !handles.iter().any(|h| h.name == skill.handle) {
                 return Err(ValidationError(format!(
                     "技能引用的句柄不存在：{}",
                     skill.handle
                 )));
             }
         }
-        Ok(Self {
-            catalog_digest,
-            environment_summary,
-            private_paths,
-            ops,
-            records,
-            skills,
-        })
-    }
-
-    pub fn catalog_digest(&self) -> &CatalogDigest {
-        &self.catalog_digest
-    }
-
-    pub fn environment_summary(&self) -> &EnvironmentSummary {
-        &self.environment_summary
-    }
-
-    pub fn private_paths(&self) -> &[PathBuf] {
-        &self.private_paths
-    }
-
-    pub fn ops(&self) -> &[OpDecl] {
-        &self.ops
-    }
-
-    pub fn records(&self) -> &[RecordDecl] {
-        &self.records
-    }
-
-    pub fn skills(&self) -> &[SkillEntry] {
-        &self.skills
+        Ok(())
     }
 }
 
@@ -372,23 +392,22 @@ impl<'de> Deserialize<'de> for DescribeOk {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Raw {
-            catalog_digest: CatalogDigest,
-            environment_summary: EnvironmentSummary,
-            private_paths: Vec<PathBuf>,
-            ops: Vec<OpDecl>,
-            records: Vec<RecordDecl>,
+            #[serde(flatten)]
+            catalog: CatalogFields,
             skills: Vec<SkillEntry>,
         }
-        let raw = Raw::deserialize(deserializer)?;
-        Self::new(
-            raw.catalog_digest,
-            raw.environment_summary,
-            raw.private_paths,
-            raw.ops,
-            raw.records,
-            raw.skills,
+        let Raw { catalog, skills } = Raw::deserialize(deserializer)?;
+        let catalog = Catalog::new(
+            catalog.catalog_digest,
+            catalog.environment_summary,
+            catalog.private_paths,
+            catalog.ops,
+            catalog.records,
         )
-        .map_err(serde::de::Error::custom)
+        .map_err(serde::de::Error::custom)?;
+        let reply = Self::new(catalog, skills);
+        reply.check_skills().map_err(serde::de::Error::custom)?;
+        Ok(reply)
     }
 }
 
@@ -397,7 +416,7 @@ mod tests {
     use super::*;
     use crate::{
         Frame, FrameError,
-        wire_shape::fixtures::{description, receipt},
+        wire_shape::fixtures::{catalog, description, receipt, skill},
         write_frame,
     };
     use serde_json::{Value, json};
@@ -407,16 +426,55 @@ mod tests {
     }
 
     #[test]
+    fn describe_sends_the_complete_index_and_checks_it_on_decode() {
+        let catalog = catalog();
+        let reply = |skills| {
+            let mut bytes = Vec::new();
+            write_frame(
+                &mut bytes,
+                &Frame {
+                    request_id: 2,
+                    message: Response::DescribeOk(DescribeOk::new(catalog.clone(), skills)),
+                },
+            )
+            .unwrap();
+            bytes
+        };
+        let mut live = skill();
+        live.description = "实时说明".into();
+        let bytes = reply(vec![live.clone()]);
+        let frame = crate::read_frame::<_, Response>(&mut &bytes[..])
+            .unwrap()
+            .unwrap();
+        let Response::DescribeOk(updated) = frame.message else {
+            panic!("应返回操作目录");
+        };
+        assert_eq!(updated.catalog(), &catalog);
+        assert_eq!(updated.skills()[0].description, "实时说明");
+
+        live.description = "文".repeat(1024);
+        let bytes = reply(vec![live; 6]);
+        let raw = crate::read_frame::<_, Value>(&mut &bytes[..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.message["skills"].as_array().unwrap().len(), 6);
+        let err = crate::read_frame::<_, Response>(&mut &bytes[..]).unwrap_err();
+        assert!(err.to_string().contains("16384"), "{err}");
+    }
+
+    #[test]
     fn describe_validates_directory_on_decode() {
         let Response::DescribeOk(ok) = serde_json::from_value(describe()).unwrap() else {
             panic!("应返回操作目录")
         };
         assert_eq!(
-            ok.environment_summary().handles()[0].path.as_deref(),
+            ok.catalog().environment_summary().handles()[0]
+                .path
+                .as_deref(),
             Some(std::path::Path::new("/home/lin/project"))
         );
-        assert_eq!(ok.ops()[0].method, "write");
-        assert_eq!(ok.records()[0].name, "Entry");
+        assert_eq!(ok.catalog().ops()[0].method, "write");
+        assert_eq!(ok.catalog().records()[0].name, "Entry");
         assert_eq!(ok.skills()[0].path, "review/SKILL.md");
 
         let base = describe();

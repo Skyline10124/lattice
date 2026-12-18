@@ -155,10 +155,11 @@ mod tests {
     }
 
     fn digest(directory: &DescribeOk, auth: &Value) -> CatalogDigest {
+        let catalog = directory.catalog();
         catalog_digest(
-            directory.ops(),
-            directory.records(),
-            directory.environment_summary(),
+            catalog.ops(),
+            catalog.records(),
+            catalog.environment_summary(),
             auth,
         )
     }
@@ -168,7 +169,7 @@ mod tests {
         let directory = description();
         let auth = json!({});
         let expected = digest(&directory, &auth);
-        assert_eq!(&expected, directory.catalog_digest());
+        assert_eq!(&expected, directory.catalog().digest());
         assert_ne!(digest(&directory, &json!({"write":false})), expected);
         for (path, value, changes) in [
             ("/ops/0/docs", json!("写文件"), true),

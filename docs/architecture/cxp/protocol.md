@@ -41,7 +41,7 @@ status: active
 
 ## 目录与形状校验
 
-CXP 节点从配置、授权与操作声明推出环境简述，随 `describe_ok` 发布。环境简述只随配置、授权与 CXP 节点版本变化。调用方保存目录，后续调用带上其中的摘要。
+CXP 节点从配置、授权与操作声明构造静态目录 `Catalog`，包含目录摘要、环境简述、私有路径、操作与记录声明。每次 `describe` 将静态目录和本次技能索引组合为 `DescribeOk`，在线上仍为同层字段。调用方保存通过校验的完整回复，后续调用带上静态目录的摘要。
 
 ```text
 EnvironmentSummary = { handles: [Handle], seams: [Seam] }
@@ -56,7 +56,7 @@ ReturnType = Unit | Direct(Ty) | Result { ok: Ty 或 null }
 
 `Ty` 和 `ReturnType` 使用外部标签，无数据的变体编码为名称字符串，带数据的变体以名称为对象键，例如 `{"Result":{"ok":{"List":{"Record":"Entry"}}}}`。说明文字 `docs` 可缺省，空值编码为 `null`。目录句柄的 `path` 给出真实路径，无值时省略。`private_paths` 是 CXP 节点的私有路径列表。技能条目的 `path` 表示相对句柄根的技能文件路径。
 
-构造与解码共用下表的检查，任一项失败即拒绝整个目录。标识符匹配 `[A-Za-z_][A-Za-z0-9_]*` 并排除 [Starlark 关键字](../../../crates/lattice-cxp/src/node.rs)。所有枚举只接受已定义的取值。
+静态目录的构造与解码共用下表的静态字段检查。节点在单帧限制内完整发送本次技能索引，接收端解码时核对索引大小和句柄引用。任一项失败即拒绝整个目录。标识符匹配 `[A-Za-z_][A-Za-z0-9_]*` 并排除 [Starlark 关键字](../../../crates/lattice-cxp/src/node.rs)。所有枚举只接受已定义的取值。
 
 | 对象 | 条件 |
 | --- | --- |

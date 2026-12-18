@@ -8,6 +8,6 @@ authors.workspace = true
 description = "LATTICE 上下文交换协议的消息、帧编解码与形状校验"
 
 [dependencies]
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

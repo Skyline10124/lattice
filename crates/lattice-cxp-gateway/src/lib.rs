@@ -170,6 +170,7 @@ impl CxpMount {
                 }
                 let private = other
                     .description
+                    .catalog()
                     .private_paths()
                     .iter()
                     .map(PathBuf::as_path);
@@ -188,6 +189,7 @@ impl CxpMount {
 
     fn paths(&self) -> impl Iterator<Item = &Path> {
         self.description
+            .catalog()
             .environment_summary()
             .handles()
             .iter()

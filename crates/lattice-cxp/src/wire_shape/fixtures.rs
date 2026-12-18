@@ -5,11 +5,11 @@
 
 use super::CaseBook;
 use crate::{
-    CXP_VERSION, CallId, Capabilities, CatalogDigest, Change, DescribeOk, EffectEntry, EffectKind,
-    EnvironmentSummary, ExecuteOutcome, FieldDecl, Frame, Handle, Mode, OpDecl, OutcomeKind,
-    ParamDecl, Receipt, ReceiptLookup, ReceiptOutcome, ReceiptSummary, RecordDecl, RejectCode,
-    Request, Residue, Response, ReturnType, Seam, SeamDirection, SeamPolicy, SkillEntry, ToolError,
-    Ty,
+    CXP_VERSION, CallId, Capabilities, Catalog, CatalogDigest, Change, DescribeOk, EffectEntry,
+    EffectKind, EnvironmentSummary, ExecuteOutcome, FieldDecl, Frame, Handle, Mode, OpDecl,
+    OutcomeKind, ParamDecl, Receipt, ReceiptLookup, ReceiptOutcome, ReceiptSummary, RecordDecl,
+    RejectCode, Request, Residue, Response, ReturnType, Seam, SeamDirection, SeamPolicy,
+    SkillEntry, ToolError, Ty,
 };
 use serde_json::json;
 
@@ -96,7 +96,7 @@ fn write_op() -> OpDecl {
     }
 }
 
-fn skill() -> SkillEntry {
+pub(crate) fn skill() -> SkillEntry {
     SkillEntry {
         name: "review".into(),
         description: "审查代码".into(),
@@ -105,16 +105,19 @@ fn skill() -> SkillEntry {
     }
 }
 
-pub(crate) fn description() -> DescribeOk {
-    DescribeOk::new(
+pub(crate) fn catalog() -> Catalog {
+    Catalog::new(
         digest(),
         EnvironmentSummary::new(vec![directory(), process()], vec![seam()]).unwrap(),
         vec!["/home/lin/.state".into()],
         vec![write_op()],
         vec![record()],
-        vec![skill()],
     )
     .unwrap()
+}
+
+pub(crate) fn description() -> DescribeOk {
+    DescribeOk::new(catalog(), vec![skill()])
 }
 
 fn change() -> Change {
@@ -158,26 +161,26 @@ fn succeeded() -> ExecuteOutcome {
 
 fn structs(book: &mut CaseBook) {
     let full = description();
-    let minimal = DescribeOk::new(
+    let empty = Catalog::new(
         CatalogDigest::parse("503b7d125949e82b4ded58a8a60bfc3714a4076b4f43845a26af2cea3d6ad50f")
             .unwrap(),
         EnvironmentSummary::new(vec![], vec![]).unwrap(),
         vec![],
         vec![],
         vec![],
-        vec![],
     )
     .unwrap();
+    let minimal = DescribeOk::new(empty, vec![]);
     book.insert_struct_pair("describe_ok", &full, &minimal);
     book.insert_struct_pair(
         "environment_summary",
-        full.environment_summary(),
-        minimal.environment_summary(),
+        full.catalog().environment_summary(),
+        minimal.catalog().environment_summary(),
     );
     book.insert_struct_pair(
         "catalog_digest",
-        full.catalog_digest(),
-        minimal.catalog_digest(),
+        full.catalog().digest(),
+        minimal.catalog().digest(),
     );
     book.insert_struct_pair("handle", &directory(), &process());
     book.insert_struct_pair(

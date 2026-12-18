@@ -17,7 +17,7 @@ fn check_without_content(s: SubcallSettlement, outcome: Outcome, effects: Effect
 
 #[test]
 fn failure_preserves_error_and_distinguishes_missing_from_empty_effects() {
-    let desc = description(None, vec![]);
+    let catalog = catalog(None, vec![], vec![EffectKind::Write]);
     let error = lattice_cxp::ToolError::new("拒绝", "操作失败");
     let expected = Outcome::Failed {
         error: Some(ToolError {
@@ -30,7 +30,7 @@ fn failure_preserves_error_and_distinguishes_missing_from_empty_effects() {
         receipt_summary: None,
     };
     check_without_content(
-        settle::executed(&desc, execution),
+        settle::executed(&catalog, execution),
         expected.clone(),
         Effects::Unavailable,
     );
@@ -40,7 +40,7 @@ fn failure_preserves_error_and_distinguishes_missing_from_empty_effects() {
         ..receipt()
     };
     check_without_content(
-        settle::receipt(&desc, &id(0), r),
+        settle::receipt(&catalog, &id(0), r),
         expected,
         Effects::Complete { entries: vec![] },
     );
@@ -53,7 +53,7 @@ fn reported_indeterminate_preserves_available_effects() {
         receipt_summary: Some(ReceiptSummary::from_receipt(&receipt())),
     };
     check_without_content(
-        settle::executed(&description(None, vec![]), execution),
+        settle::executed(&catalog(None, vec![], vec![]), execution),
         Outcome::Indeterminate,
         Effects::Complete { entries: vec![] },
     );
@@ -79,7 +79,7 @@ fn expired_keeps_only_outcome_kind() {
 
 #[test]
 fn effects_drop_diffs_and_preserve_both_sources_of_truncation() {
-    let desc = description_with_effects(
+    let catalog = catalog(
         None,
         vec![],
         vec![EffectKind::Write, EffectKind::Exec, EffectKind::Emit],
@@ -142,13 +142,13 @@ fn effects_drop_diffs_and_preserve_both_sources_of_truncation() {
                 receipt_summary: Some(ReceiptSummary::from_receipt(&r)),
             };
             check_without_content(
-                settle::executed(&desc, result),
+                settle::executed(&catalog, result),
                 Outcome::Deadline,
                 expected.clone(),
             );
         }
         check_without_content(
-            settle::receipt(&desc, &id(0), r),
+            settle::receipt(&catalog, &id(0), r),
             Outcome::Deadline,
             expected,
         );

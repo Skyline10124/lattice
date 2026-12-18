@@ -7,9 +7,9 @@ mod settlement;
 
 use super::*;
 use lattice_cxp::{
-    CXP_VERSION, CallId, Capabilities, CatalogDigest, EffectKind, EnvironmentSummary, Frame,
-    Handle, Mode, Receipt, ReceiptOutcome, Request, Response, decode_frame_body, decode_frame_len,
-    write_frame,
+    CXP_VERSION, CallId, Capabilities, Catalog, CatalogDigest, EffectKind, EnvironmentSummary,
+    Frame, Handle, Mode, Receipt, ReceiptOutcome, Request, Response, decode_frame_body,
+    decode_frame_len, write_frame,
 };
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::{
@@ -53,14 +53,10 @@ fn receipt() -> Receipt {
 }
 
 fn description(path: Option<&Path>, private: Vec<PathBuf>) -> DescribeOk {
-    description_with_effects(path, private, vec![EffectKind::Write])
+    DescribeOk::new(catalog(path, private, vec![EffectKind::Write]), vec![])
 }
 
-fn description_with_effects(
-    path: Option<&Path>,
-    private: Vec<PathBuf>,
-    effects: Vec<EffectKind>,
-) -> DescribeOk {
+fn catalog(path: Option<&Path>, private: Vec<PathBuf>, effects: Vec<EffectKind>) -> Catalog {
     let handle = Handle {
         name: "fs".into(),
         kind: "Files".into(),
@@ -69,11 +65,10 @@ fn description_with_effects(
         attributes: Default::default(),
         path: path.map(Path::to_owned),
     };
-    DescribeOk::new(
+    Catalog::new(
         digest(),
         EnvironmentSummary::new(vec![handle], vec![]).unwrap(),
         private,
-        vec![],
         vec![],
         vec![],
     )

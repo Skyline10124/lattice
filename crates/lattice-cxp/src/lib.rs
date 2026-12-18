@@ -25,8 +25,8 @@ pub use environment::{
 };
 pub use frame::{Frame, FrameError, decode_frame_body, decode_frame_len, read_frame, write_frame};
 pub use message::{
-    CXP_VERSION, CallId, Capabilities, DescribeOk, ExecuteOutcome, MAX_OUTPUT_LIMIT, OutcomeKind,
-    ProtocolVersion, ReceiptLookup, RejectCode, Request, Response, ToolError,
+    CXP_VERSION, CallId, Capabilities, Catalog, DescribeOk, ExecuteOutcome, MAX_OUTPUT_LIMIT,
+    OutcomeKind, ProtocolVersion, ReceiptLookup, RejectCode, Request, Response, ToolError,
 };
 pub use node::{MAX_NODE_NAMES, NodeName, RESERVED_NODE_NAMES, node_socket_path, parse_node_names};
 pub use receipt::{Change, EffectEntry, Receipt, ReceiptOutcome, ReceiptSummary, Residue};
