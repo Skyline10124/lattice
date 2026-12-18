@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use serde_json::json;
+use lattice_cxp::SkillEntry;
 
 #[test]
 fn defaults_are_read_fresh_and_sorted() {
@@ -183,9 +183,16 @@ async fn oversized_skill_index_identifies_node() {
     let (result, ()) = tokio::join!(f.gateway.open(&names, deadline()), async {
         let mut peer = Peer::hello(&listener, NODE, 100).await;
         assert_eq!(peer.request(2).await, Request::Describe);
-        let mut value = json!(Response::DescribeOk(description(None, vec![])));
-        value["skills"] = json!([{"name":"demo","handle":"fs","description":"x".repeat(16384),"path":"SKILL.md"}]);
-        peer.send(2, value).await;
+        let skills = (0..6)
+            .map(|i| SkillEntry {
+                name: format!("s{i}"),
+                description: "文".repeat(1024),
+                handle: "fs".into(),
+                path: format!("s{i}/SKILL.md"),
+            })
+            .collect();
+        let reply = DescribeOk::new(catalog(None, vec![], vec![]), skills);
+        peer.send(2, Response::DescribeOk(reply)).await;
     });
     let message = result.err().unwrap().to_string();
     assert!(

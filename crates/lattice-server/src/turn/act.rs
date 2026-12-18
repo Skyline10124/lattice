@@ -123,17 +123,18 @@ impl ToolExecutor for ActExecutor {
         let mut identities = Vec::with_capacity(mounts.len());
         for mount in &mounts {
             let desc = mount.description();
+            let catalog = desc.catalog();
             script_mounts.push(ActMount {
                 name: mount.name().clone(),
-                handles: desc.environment_summary().handles().to_vec(),
-                ops: desc.ops().to_vec(),
-                records: desc.records().to_vec(),
+                handles: catalog.environment_summary().handles().to_vec(),
+                ops: catalog.ops().to_vec(),
+                records: catalog.records().to_vec(),
                 skills: desc.skills().to_vec(),
             });
             identities.push(json!({
                 "name": mount.name(),
                 "node_id": mount.node_id(),
-                "catalog_digest": desc.catalog_digest(),
+                "catalog_digest": catalog.digest(),
             }));
         }
         let mut child = spawn(path).map_err(|e| reject(&e))?;

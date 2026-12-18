@@ -44,7 +44,7 @@ impl CxpMount {
             .as_millis();
         let request = Request::Execute {
             call_id: call_id.clone(),
-            catalog_digest: self.description.catalog_digest().clone(),
+            catalog_digest: self.description.catalog().digest().clone(),
             handle: handle.into(),
             method: method.into(),
             arguments,
@@ -68,7 +68,9 @@ impl CxpMount {
             .await;
         let mut active = Some(conn);
         let settlement = match reply {
-            Ok(Response::ExecuteResult { outcome }) => settle::executed(&self.description, outcome),
+            Ok(Response::ExecuteResult { outcome }) => {
+                settle::executed(self.description.catalog(), outcome)
+            }
             Ok(Response::Rejected {
                 code: code @ (RejectCode::CatalogMismatch | RejectCode::InvalidRequest),
                 message,
@@ -192,7 +194,7 @@ impl CxpMount {
                 }
                 ReceiptLookup::Expired { outcome } => return settle::expired(outcome),
                 ReceiptLookup::Settled { receipt } => {
-                    return settle::receipt(&self.description, id, receipt);
+                    return settle::receipt(self.description.catalog(), id, receipt);
                 }
             }
         }

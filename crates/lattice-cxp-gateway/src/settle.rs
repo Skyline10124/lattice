@@ -7,8 +7,8 @@ use lattice_conversation::{
     SubcallChange, SubcallEffect, SubcallEffects, SubcallOutcome, ToolError, canonical_json,
 };
 use lattice_cxp::{
-    CallId, DescribeOk, EffectEntry, EffectKind, ExecuteOutcome, OutcomeKind, Receipt,
-    ReceiptOutcome, ReceiptSummary, Residue,
+    CallId, Catalog, EffectEntry, EffectKind, ExecuteOutcome, OutcomeKind, Receipt, ReceiptOutcome,
+    ReceiptSummary, Residue,
 };
 use serde_json::Value;
 
@@ -60,8 +60,8 @@ fn without_details(kind: OutcomeKind) -> SubcallOutcome {
     }
 }
 
-fn permitted(description: &DescribeOk, entries: &[EffectEntry]) -> bool {
-    let handles = description.environment_summary().handles();
+fn permitted(catalog: &Catalog, entries: &[EffectEntry]) -> bool {
+    let handles = catalog.environment_summary().handles();
     entries.iter().all(|entry| {
         handles
             .iter()
@@ -69,7 +69,7 @@ fn permitted(description: &DescribeOk, entries: &[EffectEntry]) -> bool {
     })
 }
 
-pub(crate) fn executed(description: &DescribeOk, result: ExecuteOutcome) -> SubcallSettlement {
+pub(crate) fn executed(catalog: &Catalog, result: ExecuteOutcome) -> SubcallSettlement {
     let (outcome, summary) = match result {
         ExecuteOutcome::Succeeded {
             content,
@@ -89,17 +89,15 @@ pub(crate) fn executed(description: &DescribeOk, result: ExecuteOutcome) -> Subc
         } => (ReceiptOutcome::Indeterminate { reason }, receipt_summary),
     };
     let effects = match summary {
-        Some(s) if permitted(description, s.effects()) => effects(&s, false),
+        Some(s) if permitted(catalog, s.effects()) => effects(&s, false),
         Some(_) => return indeterminate(),
         None => SubcallEffects::Unavailable,
     };
     settled(outcome, effects)
 }
 
-pub(crate) fn receipt(description: &DescribeOk, id: &CallId, r: Receipt) -> SubcallSettlement {
-    if r.call_id != *id
-        || &r.catalog_digest != description.catalog_digest()
-        || !permitted(description, &r.effects)
+pub(crate) fn receipt(catalog: &Catalog, id: &CallId, r: Receipt) -> SubcallSettlement {
+    if r.call_id != *id || &r.catalog_digest != catalog.digest() || !permitted(catalog, &r.effects)
     {
         return indeterminate();
     }
