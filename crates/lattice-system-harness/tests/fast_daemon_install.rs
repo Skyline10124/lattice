@@ -360,6 +360,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={daemon_exec} --state-root {state_root_exec} --drain-timeout {drain}\n\
 TimeoutStopSec={stop}\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -753,7 +754,7 @@ fn fast_daemon_install_writes_unit_and_enables_service() {
         );
         if unit_body != expected {
             return Err(format!(
-                "默认 unit 内容与 ADR 0011 第 3 节不一致：\n实际：\n{unit_body}\n预期：\n{expected}"
+                "默认 unit 内容与预期不符：\n实际：\n{unit_body}\n预期：\n{expected}"
             ));
         }
 
@@ -1878,6 +1879,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={root_str}/bin-$HOME-100%%p/lattice-daemon --state-root {root_str}/plain-state --drain-timeout 60s\n\
 TimeoutStopSec=90s\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -1932,6 +1934,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart=\"{root_str}/bin $HOME 100%%p/lattice-daemon\" --state-root {root_str}/plain-state --drain-timeout 60s\n\
 TimeoutStopSec=90s\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -2028,6 +2031,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={root_str}/escape-base/install-bin/lattice-daemon --state-root \"{root_str}/state dir \\\"quote\\\" 'single' \\\\back\\ttab %%i $$USER\" --drain-timeout 60s\n\
 TimeoutStopSec=90s\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\

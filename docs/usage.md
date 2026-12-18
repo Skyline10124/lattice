@@ -83,6 +83,8 @@ lattice models refresh
 
 ## 后台
 
+[安装脚本](../README.md#安装)将 `lattice`、`lattice-daemon` 和 `lattice-act` 安装到同一目录（默认 `$HOME/.local/bin`），然后执行 `lattice daemon install`。
+
 ```sh
 # 安装并启动用户级服务 lattice.service；注销后保持运行需开启 linger
 lattice daemon install

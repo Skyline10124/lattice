@@ -9,7 +9,7 @@ fail() {
 
 restore_installation() {
     restore_failed=0
-    for binary in lattice lattice-daemon; do
+    for binary in lattice lattice-daemon lattice-act; do
         # 暂存源消失表示 rename 已完成；无需依赖可能被信号打断的标记更新。
         if [ -f "$staging_dir/$binary" ]; then
             continue
@@ -36,7 +36,7 @@ cleanup() {
 }
 
 verify_checksum() {
-    # 清单还包含另外两个文件；必须找到当前文件，不能用 --ignore-missing 跳过它。
+    # 清单包含多个文件；必须找到当前文件，不能用 --ignore-missing 跳过它。
     awk -v name="$1" '$2 == name { print; count++ } END { if (count != 1) exit 1 }' \
         "$download_dir/SHA256SUMS" > "$download_dir/check.sha256" \
         || fail "校验清单必须恰好包含一条 $1 的 SHA-256。"
@@ -102,9 +102,9 @@ EOF
             || fail "下载 $file 失败，请检查网络后重试。"
     done
     verify_checksum "$archive"
-    tar -xzf "$download_dir/$archive" -C "$download_dir" lattice lattice-daemon \
+    tar -xzf "$download_dir/$archive" -C "$download_dir" lattice lattice-daemon lattice-act \
         || fail "无法解压 nightly 安装包。"
-    for binary in lattice lattice-daemon; do
+    for binary in lattice lattice-daemon lattice-act; do
         [ -f "$download_dir/$binary" ] && [ ! -L "$download_dir/$binary" ] \
             || fail "安装包中的 $binary 必须是普通文件。"
         verify_checksum "$binary"
@@ -112,24 +112,29 @@ EOF
 
     mkdir -p -- "$install_dir"
     install_dir=$(CDPATH= cd -- "$install_dir" && pwd -P)
-    for binary in lattice lattice-daemon; do
+    for binary in lattice lattice-daemon lattice-act; do
         [ ! -d "$install_dir/$binary" ] || fail "安装目标是目录：$install_dir/$binary"
     done
     # 暂存文件与目标位于同一文件系统；重命名不截断仍被旧进程使用的可执行文件。
     staging_dir=$(mktemp -d "$install_dir/.lattice-install.XXXXXX")
-    install -m 755 -- "$download_dir/lattice" "$download_dir/lattice-daemon" "$staging_dir/"
-    for binary in lattice lattice-daemon; do
-        "$staging_dir/$binary" --help >/dev/null \
+    install -m 755 -- "$download_dir/lattice" "$download_dir/lattice-daemon" "$download_dir/lattice-act" "$staging_dir/"
+    for binary in lattice lattice-daemon lattice-act; do
+        case "$binary" in
+            lattice-act) probe=--build-id ;;
+            *) probe=--help ;;
+        esac
+        "$staging_dir/$binary" "$probe" >/dev/null \
             || fail "$binary 无法运行；nightly 要求 glibc 2.39 或更新版本。"
     done
-    for binary in lattice lattice-daemon; do
+    for binary in lattice lattice-daemon lattice-act; do
         if [ -e "$install_dir/$binary" ] || [ -L "$install_dir/$binary" ]; then
             ln -P -- "$install_dir/$binary" "$staging_dir/previous-$binary"
         fi
     done
     replace_pending=1
-    mv -fT -- "$staging_dir/lattice-daemon" "$install_dir/lattice-daemon"
-    mv -fT -- "$staging_dir/lattice" "$install_dir/lattice"
+    for binary in lattice-act lattice-daemon lattice; do
+        mv -fT -- "$staging_dir/$binary" "$install_dir/$binary"
+    done
     replace_pending=0
 
     # 服务单元、重启和协议核验统一由 CLI 负责；保留它的诊断与退出码。
